@@ -569,8 +569,14 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                     fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
                   }}
                   onEnded={() => {
+                    const endedId = np.item.id;
                     if (desktopOutputsVideoAudio) {
-                      fireflyApi.reportVideoEnded(np.item.id);
+                      fireflyApi.reportVideoEnded(endedId);
+                    } else {
+                      // Give OBS overlay priority if open; fallback after 1.5s so playback never stalls if OBS isn't open
+                      window.setTimeout(() => {
+                        fireflyApi.reportVideoEnded(endedId);
+                      }, 1500);
                     }
                   }}
                 />

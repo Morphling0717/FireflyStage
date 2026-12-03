@@ -442,15 +442,38 @@ impl MediaProvider for BilibiliVideoProvider {
             {
                 if let Ok(json) = resp.json::<serde_json::Value>().await {
                     if let Some(durl) = json["data"]["durl"].as_array() {
-                        if let Some(u) = durl.first().and_then(|d| d["url"].as_str()) {
-                            if !u.is_empty() {
-                                urls.push(MediaUrl {
-                                    url: u.to_string(),
-                                    quality: Quality::Video720p,
-                                    stream_kind: MediaKind::Video,
-                                    headers: headers.clone(),
-                                    mime_type: Some("video/mp4".into()),
-                                });
+                        if let Some(first) = durl.first() {
+                            let mut raw_urls: Vec<String> = Vec::new();
+                            if let Some(u) = first["url"].as_str().filter(|s| !s.is_empty()) {
+                                raw_urls.push(u.to_string());
+                            }
+                            if let Some(backups) = first["backup_url"].as_array() {
+                                for b in backups {
+                                    if let Some(u) = b.as_str().filter(|s| !s.is_empty()) {
+                                        raw_urls.push(u.to_string());
+                                    }
+                                }
+                            }
+                            raw_urls.sort_by_key(|u| {
+                                if u.contains("akamaized.net") {
+                                    2u8
+                                } else if u.contains("mcdn.bilivideo") {
+                                    1u8
+                                } else {
+                                    0u8
+                                }
+                            });
+                            let mut seen = std::collections::HashSet::new();
+                            for u in raw_urls {
+                                if seen.insert(u.clone()) {
+                                    urls.push(MediaUrl {
+                                        url: u,
+                                        quality: Quality::Video720p,
+                                        stream_kind: MediaKind::Video,
+                                        headers: headers.clone(),
+                                        mime_type: Some("video/mp4".into()),
+                                    });
+                                }
                             }
                         }
                     }

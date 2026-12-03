@@ -1,12 +1,14 @@
 //! Live online integration smoke test for Windows real-machine verification.
 //! Run manually with: `cargo test -p firefly-core --test live_smoke -- --ignored --nocapture`
 
+use firefly_core::decoder::SymphoniaSource;
 use firefly_core::mpv::probe_mpv;
 use firefly_core::player::list_audio_output_devices;
 use firefly_core::updater::{check_github_release, DEFAULT_GITHUB_REPO};
 use firefly_liveroom::{ConnectionState, LiveRoomEvent, LiveRoomManager};
 use firefly_miaosic::providers::qq::QQMusicProvider;
 use firefly_miaosic::{MediaProvider, MediaRegistry, Quality};
+use rodio::Source;
 use std::time::Duration;
 
 #[tokio::test]
@@ -184,4 +186,62 @@ async fn live_probe_all_providers_and_services() {
     }
     mgr.disconnect();
     println!("直播间握手结论: connected={connected}");
+}
+
+/// Decode every single PCM sample from 0.0s to EOF across a JSON list of cached files
+/// (`FIREFLY_AUDIT_LIST`) using `SymphoniaSource` to verify zero mid-stream truncation.
+#[test]
+#[ignore]
+fn audit_cached_audio_full_decode() {
+    let list_path = std::env::var("FIREFLY_AUDIT_LIST")
+        .expect("set FIREFLY_AUDIT_LIST to cached_audit_list.json");
+    let raw = std::fs::read_to_string(&list_path).expect("read audit list json");
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&raw).expect("parse audit list");
+
+    let mut all_ok = true;
+    for entry in &entries {
+        let label = entry["label"].as_str().unwrap_or("?");
+        let path_str = entry["path"].as_str().unwrap_or("");
+        let meta_dur = entry["metaDur"].as_f64().unwrap_or(0.0);
+        let p = std::path::Path::new(path_str);
+        if !p.is_file() {
+            println!("FAIL | {label} | file missing: {path_str}");
+            all_ok = false;
+            continue;
+        }
+        let src = SymphoniaSource::open(p).expect("open cached audio with SymphoniaSource");
+        let sr = src.sample_rate() as f64;
+        let ch = src.channels() as usize;
+        let header_dur = src.total_duration().map(|d| d.as_secs_f64()).unwrap_or(0.0);
+
+        let mut total_samples: u64 = 0;
+        let mut non_zero_tail: u64 = 0;
+        for s in src {
+            total_samples += 1;
+            if s.abs() > 1e-4 {
+                non_zero_tail = total_samples;
+            }
+        }
+        let actual_secs = (total_samples as f64) / (sr * ch as f64);
+        let active_secs = (non_zero_tail as f64) / (sr * ch as f64);
+        let diff = (actual_secs - meta_dur).abs();
+        let ok = actual_secs >= (meta_dur - 3.0).max(30.0) && active_secs >= actual_secs * 0.75;
+        if !ok {
+            all_ok = false;
+        }
+        println!(
+            "{} | {:<32} | sr={:.0}Hz ch={} | decoded={:.2}s (header={:.2}s, meta={:.0}s, diff={:.2}s) | lastAudio={:.1}s | samples={}",
+            if ok { "PASS" } else { "FAIL" },
+            label,
+            sr,
+            ch,
+            actual_secs,
+            header_dur,
+            meta_dur,
+            diff,
+            active_secs,
+            total_samples
+        );
+    }
+    assert!(all_ok, "One or more cached tracks failed full sample-by-sample decode integrity check");
 }

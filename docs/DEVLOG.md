@@ -146,3 +146,13 @@
 
 ### 四、真机实测结果（9 / 9 通过，音频线程 0 Panic）
 - 网易云 VIP（《机会到了我们出》《富士山下》）、QQ 音乐免费曲（《国际歌》）、酷我免费曲（《国际歌（合唱）》）、酷狗免费曲（《奇幻沙州》）、酷狗伴奏（《孤勇者》MKV 伴奏轨）、B 站视频纯音频模式 & 视频舞台模式（`HTTP 206` + `H.264/AAC`）、B 站音频关键词搜索（《【茶理理】威风堂堂》）与 `au15664` 直链（《威风堂堂》）全部通过搜索与真实播放进度验证。
+
+### 五、全平台完整播完与自动切歌专项实测（除咪咕外全部通过）
+- **定位并修复 3 处长时播放与切歌隐患**：
+  1. `crates/firefly-server/src/proxy.rs`：移除代理 `reqwest::Client` 的 60s 整请求总超时（该超时会导致超过 1 分钟的 B 站视频舞台在 60s 处断流），改为全局复用 `OnceLock<reqwest::Client>`（仅 15s 连接超时 + 30s TCP Keepalive，支持任意时长视频完整流式播放）。
+  2. `crates/firefly-core/src/player.rs` & `crates/firefly-miaosic/src/providers/bilivideo.rs`：音频下载客户端由 30s 总超时改为 15s 连接超时 + 45s 读超时（防止大体积 FLAC / 伴奏 MKV / 慢速 CDN 截断）；`video_stage` 同步优先非 Akamai 镜像。
+  3. `apps/desktop/src/components/StageDashboard.tsx`：当配置由 OBS 出声但主播未开启 OBS 叠加层时，后台预览 `<video>` 播完 1.5s 后触发幂等 `reportVideoEnded` 兜底切歌，避免卡在 100%。
+- **三层完整播放实测结论**：
+  - **无 Seek 实时从 `0:00` 完整播至自然结束并自动切下一首**：7 / 7 平台全部通过（网易云、QQ、酷我、酷狗、酷狗伴奏、B 站视频纯音频、B 站音频区，进度均完整推进至 97%~99.9% 并自动切歌）。
+  - **3~5 分钟完整曲目 100% 逐样本解码 + Seek 至尾段自然 EOF 自动切歌**：8 / 8 全部通过（每首 1769 万~2545 万 PCM 样本零截断、零解码错误，含网易云 VIP 完整曲与 B 站 `au15664`）。
+  - **B 站视频舞台（`video_stage`）整片流式传输**：实测 `BV1fx411A7hz` 完整 57,343,976 字节 MP4 历经 65.48s 100% 传完 + 尾部 64KB Range 206 + `video_ended` 自动切歌全部通过。

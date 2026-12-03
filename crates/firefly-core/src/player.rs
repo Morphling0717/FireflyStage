@@ -133,7 +133,9 @@ impl NativeAudioPlayer {
             .expect("spawn firefly audio thread");
 
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(45))
+            .tcp_keepalive(Duration::from_secs(30))
             .build()
             .expect("build audio downloader http client");
 

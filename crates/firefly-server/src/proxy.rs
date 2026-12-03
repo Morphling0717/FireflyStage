@@ -3,8 +3,22 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use firefly_core::FireflyEngine;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+fn shared_proxy_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        // IMPORTANT: Do NOT set a total `.timeout()` here!
+        // HTML5 `<video>` streams a 5-60 min MP4 continuously over a single HTTP 206 response;
+        // a total request timeout (e.g. 60s) kills playback mid-video!
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .build()
+            .expect("build shared proxy client")
+    })
+}
 
 /// Anti-hotlink Range-supporting streaming media proxy for Bilibili / NetEase / QQ streams.
 /// Injects required `Referer`, `User-Agent`, and `Cookie` headers transparently so OBS `<video>`
@@ -33,10 +47,7 @@ pub async fn proxy_media_handler(
         }
     }
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .expect("build proxy client");
+    let client = shared_proxy_client();
 
     let mut upstream_req = client.get(&media_url.url);
     for (k, v) in &media_url.headers {
