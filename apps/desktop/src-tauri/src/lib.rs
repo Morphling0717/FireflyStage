@@ -1,4 +1,5 @@
 mod commands;
+mod smtc;
 
 use commands::AppState;
 use firefly_core::FireflyEngine;
@@ -102,6 +103,19 @@ pub fn run() {
             }
             let _ = tray_builder.build(app);
 
+            // Initialize Windows SMTC / OS Media Transport Controls
+            #[cfg(target_os = "windows")]
+            let hwnd_ptr = app
+                .get_webview_window("main")
+                .and_then(|w| w.hwnd().ok())
+                .map(|h| h.0 as *mut std::ffi::c_void);
+            #[cfg(not(target_os = "windows"))]
+            let hwnd_ptr: Option<*mut std::ffi::c_void> = None;
+
+            if let Some(smtc_ctrl) = smtc::SmtcController::init(Arc::clone(&engine), hwnd_ptr) {
+                app.manage(smtc_ctrl);
+            }
+
             app.manage(AppState { engine });
             Ok(())
         })
@@ -129,6 +143,9 @@ pub fn run() {
             commands::update_config,
             commands::connect_room,
             commands::disconnect_room,
+            commands::connect_room_profile,
+            commands::disconnect_room_slot,
+            commands::remove_room_profile,
             commands::inject_mock_danmaku,
             commands::get_auth_statuses,
             commands::qr_login_start,
@@ -147,6 +164,8 @@ pub fn run() {
             commands::set_active_playlist,
             commands::import_playlist_to,
             commands::add_media_to_playlist,
+            commands::probe_mpv,
+            commands::check_for_updates,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FireflyStage desktop application");

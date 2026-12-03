@@ -6,3 +6,4 @@ pub mod local;
 pub mod migu;
 pub mod netease;
 pub mod qq;
+pub mod qq_qrc;

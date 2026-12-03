@@ -18,6 +18,7 @@ const BILI_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537
 
 #[derive(Debug, Clone)]
 pub struct BilibiliRoomTarget {
+    pub slot_id: String,
     pub room_id: u64,
     pub cookie: Option<String>,
 }
@@ -283,6 +284,7 @@ pub fn spawn_bilibili_room_task(
             }
 
             let _ = tx.send(LiveRoomEvent::StatusChanged {
+                slot_id: target.slot_id.clone(),
                 room_id: target.room_id,
                 state: ConnectionState::Connecting,
                 message: Some("正在获取直播间弹幕服务器...".into()),
@@ -293,6 +295,7 @@ pub fn spawn_bilibili_room_task(
                 Err(err) => {
                     tracing::warn!(room_id = target.room_id, %err, "Failed to resolve danmu server");
                     let _ = tx.send(LiveRoomEvent::StatusChanged {
+                        slot_id: target.slot_id.clone(),
                         room_id: target.room_id,
                         state: ConnectionState::Reconnecting,
                         message: Some(format!("连接失败，{backoff_secs}s 后重试: {err}")),
@@ -324,6 +327,7 @@ pub fn spawn_bilibili_room_task(
                 Err(err) => {
                     tracing::warn!(room_id = info.real_room_id, %err, "WebSocket handshake failed");
                     let _ = tx.send(LiveRoomEvent::StatusChanged {
+                        slot_id: target.slot_id.clone(),
                         room_id: target.room_id,
                         state: ConnectionState::Reconnecting,
                         message: Some(format!("WSS 握手失败，{backoff_secs}s 后重试")),
@@ -358,7 +362,8 @@ pub fn spawn_bilibili_room_task(
 
             backoff_secs = 2;
             let _ = tx.send(LiveRoomEvent::StatusChanged {
-                room_id: target.room_id,
+                slot_id: target.slot_id.clone(),
+                room_id: info.real_room_id,
                 state: ConnectionState::Connected,
                 message: Some(format!("已连接直播间 {}", info.real_room_id)),
             });
@@ -371,6 +376,7 @@ pub fn spawn_bilibili_room_task(
                     _ = stop_rx.changed() => {
                         let _ = write.close().await;
                         let _ = tx.send(LiveRoomEvent::StatusChanged {
+                            slot_id: target.slot_id.clone(),
                             room_id: target.room_id,
                             state: ConnectionState::Disconnected,
                             message: Some("已手动断开连接".into()),
@@ -419,6 +425,7 @@ pub fn spawn_bilibili_room_task(
                 break;
             }
             let _ = tx.send(LiveRoomEvent::StatusChanged {
+                slot_id: target.slot_id.clone(),
                 room_id: target.room_id,
                 state: ConnectionState::Reconnecting,
                 message: Some(format!("连接断开，{backoff_secs}s 后自动重连")),
@@ -431,6 +438,7 @@ pub fn spawn_bilibili_room_task(
         }
 
         let _ = tx.send(LiveRoomEvent::StatusChanged {
+            slot_id: target.slot_id.clone(),
             room_id: target.room_id,
             state: ConnectionState::Disconnected,
             message: None,

@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Check, Copy, ExternalLink, Sparkles } from "lucide-react";
+import { Check, Copy, ExternalLink, Film, Music2, Sparkles } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
 import type { NowPlaying, OverlayConfig, QueueItem, StageSnapshot } from "../types";
 import { ObsOverlayView } from "./ObsOverlayView";
@@ -11,15 +11,17 @@ interface OverlayStudioProps {
 const THEMES = [
   { id: "firefly", name: "萤火微光", desc: "暮夜深靛 + 暖琥珀微粒（默认）", accent: "#f5b95f" },
   { id: "glass", name: "极简毛玻璃", desc: "通透雾面玻璃 + 纯净排版", accent: "#e2e8f0" },
-  { id: "vinyl", name: "黑胶唱片机", desc: "旋转圆盘封面 + 暖调复古", accent: "#fb923c" },
-  { id: "cyber", name: "赛博霓虹", desc: "冷青光晕边框 + 电竞 HUD", accent: "#22d3ee" },
+  { id: "vinyl", name: "黑胶唱片机", desc: "旋转圆盘 + 唱臂复古", accent: "#fb923c" },
+  { id: "cyber", name: "赛博霓虹", desc: "冷青扫描线 + 电竞 HUD", accent: "#22d3ee" },
+  { id: "sakura", name: "樱花和风", desc: "柔和樱粉微光 + 飘落樱瓣", accent: "#f472b6" },
+  { id: "bar", name: "游戏极简条", desc: "超薄单行横条 · 零遮挡画面", accent: "#34d399" },
 ];
 
 const ACCENT_PRESETS = ["#f5b95f", "#63c7ff", "#f472b6", "#34d399", "#a78bfa", "#fb7185"];
 
-const DEMO_NOW_PLAYING: NowPlaying = {
+const DEMO_AUDIO_NOW_PLAYING: NowPlaying = {
   item: {
-    id: "demo",
+    id: "demo-audio",
     media: {
       title: "夜に駆ける (Into The Night)",
       artist: "YOASOBI",
@@ -48,6 +50,32 @@ const DEMO_NOW_PLAYING: NowPlaying = {
     next: [{ time: 98, text: "思い付く限り眩しい明日を" }],
   },
   lyric_trans: { time: 94, text: "向着喧嚣日常里无法展露笑颜的你" },
+};
+
+const DEMO_VIDEO_NOW_PLAYING: NowPlaying = {
+  item: {
+    id: "demo-video",
+    media: {
+      title: "【4K60FPS】周杰伦 - 晴天 Live 现场版",
+      artist: "Bilibili Music",
+      artists: ["Bilibili Music"],
+      album: "Bilibili",
+      cover: { url: "" },
+      duration_secs: 270,
+      media_kind: "video",
+      meta: { provider: "bilibili-video", identifier: "BV1GJ411x7h7" },
+    },
+    requester: { uid: "2", name: "熬夜观众A", is_admin: false, guard_level: 3 },
+    playback_mode: "video_stage",
+    priority: "guard",
+    requested_at_ms: 0,
+    is_idle: false,
+  },
+  effective_mode: "video_stage",
+  proxy_url: null,
+  duration_secs: 270,
+  position_secs: 76,
+  lyrics: [],
 };
 
 const DEMO_QUEUE: QueueItem[] = [
@@ -91,6 +119,7 @@ const DEMO_QUEUE: QueueItem[] = [
 
 export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [useDemoData, setUseDemoData] = useState(true);
+  const [demoScene, setDemoScene] = useState<"audio" | "video">("audio");
   const [copied, setCopied] = useState(false);
 
   const overlay = snapshot.config.overlay;
@@ -109,7 +138,8 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     setTimeout(() => setCopied(false), 1800);
   };
 
-  const previewNowPlaying = useDemoData && !snapshot.now_playing ? DEMO_NOW_PLAYING : snapshot.now_playing;
+  const demoNow = demoScene === "video" ? DEMO_VIDEO_NOW_PLAYING : DEMO_AUDIO_NOW_PLAYING;
+  const previewNowPlaying = useDemoData && !snapshot.now_playing ? demoNow : snapshot.now_playing;
   const previewQueue = useDemoData && snapshot.queue.length === 0 ? DEMO_QUEUE : snapshot.queue;
   const previewStatus = useDemoData && !snapshot.now_playing ? "playing" : snapshot.status;
 
@@ -154,17 +184,39 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
       <div className="grid flex-1 grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Live Transparent Preview Canvas */}
         <div className="glass-panel flex flex-col rounded-3xl p-5 xl:col-span-7">
-          <div className="mb-3 flex items-center justify-between">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <span className="text-sm font-semibold text-white">所见即所得实时预览（棋盘格代表透明背景）</span>
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
-              <input
-                type="checkbox"
-                checked={useDemoData}
-                onChange={(e) => setUseDemoData(e.target.checked)}
-                className="accent-amber-400"
-              />
-              无播放时展示演示数据
-            </label>
+            <div className="flex items-center gap-3">
+              {useDemoData && !snapshot.now_playing && (
+                <div className="inline-flex rounded-lg border border-white/10 bg-black/30 p-0.5 text-[11px]">
+                  <button
+                    onClick={() => setDemoScene("audio")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
+                      demoScene === "audio" ? "bg-amber-400/20 text-amber-200" : "text-slate-400"
+                    }`}
+                  >
+                    <Music2 className="h-3 w-3" /> 听歌演示
+                  </button>
+                  <button
+                    onClick={() => setDemoScene("video")}
+                    className={`inline-flex items-center gap-1 rounded-md px-2 py-1 ${
+                      demoScene === "video" ? "bg-sky-400/20 text-sky-200" : "text-slate-400"
+                    }`}
+                  >
+                    <Film className="h-3 w-3" /> BV 画面演示
+                  </button>
+                </div>
+              )}
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={useDemoData}
+                  onChange={(e) => setUseDemoData(e.target.checked)}
+                  className="accent-amber-400"
+                />
+                演示数据
+              </label>
+            </div>
           </div>
 
           <div className="checkerboard-bg flex min-h-[440px] flex-1 items-start justify-start overflow-auto rounded-2xl border border-white/10 p-6">
@@ -184,8 +236,8 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
         {/* Customization Controls */}
         <div className="glass-panel space-y-5 rounded-3xl p-5 xl:col-span-5">
           <div>
-            <div className="mb-2.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              视觉主题皮肤
+            <div className="mb-2.5 text-xs font-semibold tracking-wider uppercase text-slate-400">
+              视觉主题皮肤（6 套精选）
             </div>
             <div className="grid grid-cols-2 gap-2.5">
               {THEMES.map((t) => (
@@ -217,7 +269,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   key={c}
                   onClick={() => updateOverlay({ accent_color: c })}
                   className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${
-                    overlay.accent_color === c ? "border-white scale-110" : "border-transparent"
+                    overlay.accent_color === c ? "scale-110 border-white" : "border-transparent"
                   }`}
                   style={{ backgroundColor: c }}
                 />
@@ -232,7 +284,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           </div>
 
           {/* Sliders */}
-          <div className="space-y-3.5">
+          <div className="space-y-3">
             <div>
               <div className="mb-1 flex justify-between text-xs text-slate-300">
                 <span>面板不透明度</span>
@@ -265,20 +317,37 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               />
             </div>
 
-            <div>
-              <div className="mb-1 flex justify-between text-xs text-slate-300">
-                <span>卡片圆角</span>
-                <span className="font-mono text-amber-300">{overlay.corner_radius}px</span>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="mb-1 flex justify-between text-xs text-slate-300">
+                  <span>卡片圆角</span>
+                  <span className="font-mono text-amber-300">{overlay.corner_radius}px</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={32}
+                  step={2}
+                  value={overlay.corner_radius}
+                  onChange={(e) => updateOverlay({ corner_radius: Number(e.target.value) })}
+                  className="w-full accent-amber-400"
+                />
               </div>
-              <input
-                type="range"
-                min={0}
-                max={32}
-                step={2}
-                value={overlay.corner_radius}
-                onChange={(e) => updateOverlay({ corner_radius: Number(e.target.value) })}
-                className="w-full accent-amber-400"
-              />
+              <div>
+                <div className="mb-1 flex justify-between text-xs text-slate-300">
+                  <span>字体缩放</span>
+                  <span className="font-mono text-amber-300">{(overlay.font_scale ?? 1).toFixed(2)}x</span>
+                </div>
+                <input
+                  type="range"
+                  min={0.85}
+                  max={1.25}
+                  step={0.05}
+                  value={overlay.font_scale ?? 1}
+                  onChange={(e) => updateOverlay({ font_scale: Number(e.target.value) })}
+                  className="w-full accent-amber-400"
+                />
+              </div>
             </div>
           </div>
 
@@ -313,6 +382,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               { key: "show_translation" as const, label: "显示歌词翻译" },
               { key: "show_queue" as const, label: "显示待播队列" },
               { key: "show_requester" as const, label: "显示点播观众" },
+              { key: "enable_animations" as const, label: "粒子与入场动效" },
             ].map((item) => (
               <label
                 key={item.key}
@@ -321,7 +391,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                 <span>{item.label}</span>
                 <input
                   type="checkbox"
-                  checked={overlay[item.key]}
+                  checked={item.key === "enable_animations" ? overlay.enable_animations !== false : Boolean(overlay[item.key])}
                   onChange={(e) => updateOverlay({ [item.key]: e.target.checked })}
                   className="accent-amber-400"
                 />

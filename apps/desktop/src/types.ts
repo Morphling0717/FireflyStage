@@ -6,6 +6,65 @@ export type ConnectionState = "disconnected" | "connecting" | "connected" | "rec
 export type BlacklistKind = "keyword" | "title" | "user_uid" | "bvid";
 export type VideoAudioOutput = "obs_overlay" | "desktop_preview";
 export type PlayOrderMode = "sequential" | "shuffle" | "repeat_one";
+export type AudioBackendKind = "native_rodio" | "mpv_ipc";
+
+export interface LoudnessConfig {
+  enabled: boolean;
+  target_lufs: number;
+  min_gain_db: number;
+  max_gain_db: number;
+}
+
+export interface MpvProbeResult {
+  available: boolean;
+  version?: string | null;
+  path: string;
+  message: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version?: string | null;
+  has_update: boolean;
+  release_name?: string | null;
+  release_notes?: string | null;
+  html_url?: string | null;
+  asset_download_url?: string | null;
+  published_at?: string | null;
+  checked_at_ms: number;
+  status_message: string;
+}
+
+export type RoomConnectionKind =
+  | {
+      kind: "bilibili_direct";
+      room_id: number;
+      cookie_override?: string | null;
+    }
+  | {
+      kind: "bilibili_open_live";
+      auth_code: string;
+      access_key_id: string;
+      access_key_secret: string;
+      app_id: number;
+      endpoint?: string | null;
+    };
+
+export interface SavedRoomProfile {
+  id: string;
+  label: string;
+  auto_connect: boolean;
+  target: RoomConnectionKind;
+}
+
+export interface RoomStatusInfo {
+  id: string;
+  label: string;
+  kind: "bilibili_direct" | "bilibili_open_live" | string;
+  room_id?: number | null;
+  state: ConnectionState;
+  message?: string | null;
+}
 
 export interface AudioDeviceInfo {
   name: string;
@@ -113,6 +172,8 @@ export interface NowPlaying {
   proxy_url?: string | null;
   duration_secs: number;
   position_secs: number;
+  measured_lufs?: number | null;
+  loudness_gain_db?: number | null;
   lyrics: Lyrics[];
   lyric_now?: LyricContext | null;
   lyric_trans?: LyricLine | null;
@@ -157,7 +218,7 @@ export interface QiegeConfig {
 }
 
 export interface OverlayConfig {
-  theme: "firefly" | "glass" | "vinyl" | "cyber" | string;
+  theme: "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | "bar" | string;
   opacity: number;
   scale: number;
   corner_radius: number;
@@ -168,6 +229,8 @@ export interface OverlayConfig {
   max_visible_queue: number;
   show_requester: boolean;
   video_layout: "fullscreen" | "card" | "pip" | string;
+  font_scale?: number;
+  enable_animations?: boolean;
 }
 
 export interface TextInfoConfig {
@@ -192,6 +255,13 @@ export interface AppConfig {
   use_idle_playlist: boolean;
   play_next_on_error: boolean;
   local_music_dirs: string[];
+  saved_rooms: SavedRoomProfile[];
+  audio_backend: AudioBackendKind;
+  mpv_path: string;
+  mpv_extra_args: string;
+  loudness: LoudnessConfig;
+  smtc_enabled: boolean;
+  auto_check_updates: boolean;
   diange: DiangeConfig;
   qiege: QiegeConfig;
   yinliang: YinliangConfig;
@@ -220,6 +290,9 @@ export interface StageSnapshot {
   room_id?: number | null;
   room_state: ConnectionState;
   room_message?: string | null;
+  rooms: RoomStatusInfo[];
+  active_audio_backend: AudioBackendKind;
+  last_update_check?: UpdateCheckResult | null;
   vote_skip_count: number;
   config: AppConfig;
 }
@@ -228,6 +301,7 @@ export interface ProviderAuthStatus {
   provider: string;
   display_name: string;
   supports_qr_login: boolean;
+  qr_channels?: string[];
   supports_cookie: boolean;
   supports_video: boolean;
   logged_in: boolean;
@@ -238,6 +312,8 @@ export interface QrLoginSession {
   provider: string;
   url: string;
   key: string;
+  channel?: string | null;
+  image_data_url?: string | null;
 }
 
 export interface QrLoginPollResult {
@@ -269,7 +345,9 @@ export type EngineEvent =
         message?: string | null;
       };
     }
+  | { event: "rooms_updated"; data: RoomStatusInfo[] }
   | { event: "config_updated"; data: AppConfig }
+  | { event: "update_checked"; data: UpdateCheckResult }
   | { event: "toast"; data: ToastNotice };
 
 export function formatTime(secs?: number | null): string {

@@ -1,5 +1,7 @@
 import React from "react";
 import {
+  ArrowUpCircle,
+  Cpu,
   LayoutDashboard,
   Palette,
   Radio,
@@ -7,7 +9,12 @@ import {
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
-import type { ConnectionState } from "../types";
+import type {
+  AudioBackendKind,
+  ConnectionState,
+  RoomStatusInfo,
+  UpdateCheckResult,
+} from "../types";
 
 export type NavTab = "stage" | "search" | "overlay" | "room" | "rules";
 
@@ -16,16 +23,21 @@ interface SidebarProps {
   onSelect: (tab: NavTab) => void;
   roomState: ConnectionState;
   roomId?: number | null;
+  rooms: RoomStatusInfo[];
   queueCount: number;
   serverPort: number;
+  audioBackend: AudioBackendKind;
+  lastUpdate?: UpdateCheckResult | null;
+  checkingUpdate: boolean;
+  onCheckUpdate: () => void;
 }
 
 const NAV_ITEMS: { id: NavTab; label: string; desc: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "stage", label: "舞台总控", desc: "播放 · 审片 · 队列", icon: LayoutDashboard },
-  { id: "search", label: "搜歌点播", desc: "网易云 · QQ · BV", icon: Search },
-  { id: "overlay", label: "OBS 视觉工坊", desc: "主题 · 实时预览", icon: Palette },
-  { id: "room", label: "直播间与账号", desc: "弹幕 · 扫码登录", icon: Radio },
-  { id: "rules", label: "规则与黑名单", desc: "权限 · 防搞事", icon: ShieldCheck },
+  { id: "search", label: "搜歌点播", desc: "全 9 源 · BV · 歌单", icon: Search },
+  { id: "overlay", label: "OBS 视觉工坊", desc: "6 套主题 · 实时预览", icon: Palette },
+  { id: "room", label: "直播间与账号", desc: "多房 · OpenBLive · 扫码", icon: Radio },
+  { id: "rules", label: "规则与引擎", desc: "防搞事 · R128 · mpv", icon: ShieldCheck },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -33,21 +45,37 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onSelect,
   roomState,
   roomId,
+  rooms,
   queueCount,
   serverPort,
+  audioBackend,
+  lastUpdate,
+  checkingUpdate,
+  onCheckUpdate,
 }) => {
-  const statusDot =
-    roomState === "connected"
-      ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
+  const connectedCount = rooms.filter((r) => r.state === "connected").length;
+  const effectiveConnected = connectedCount > 0 || roomState === "connected";
+
+  const statusDot = effectiveConnected
+    ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
+    : roomState === "connecting" || roomState === "reconnecting"
+    ? "bg-amber-400 animate-pulse"
+    : "bg-slate-600";
+
+  const roomLabel =
+    connectedCount > 1
+      ? `已挂载 ${connectedCount} 个直播间`
+      : effectiveConnected
+      ? `直播间 ${roomId || rooms.find((r) => r.state === "connected")?.room_id || "已连接"}`
       : roomState === "connecting" || roomState === "reconnecting"
-      ? "bg-amber-400 animate-pulse"
-      : "bg-slate-600";
+      ? "弹幕重连中..."
+      : "未连接直播间";
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0d18]/90 px-3.5 py-5 backdrop-blur-xl">
+    <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0d18]/92 px-3.5 py-5 backdrop-blur-xl">
       {/* Brand Header */}
       <div className="mb-6 flex items-center gap-3 px-2">
-        <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300/25 via-amber-500/20 to-sky-400/20 border border-amber-300/30 shadow-[0_0_24px_rgba(245,185,95,0.22)]">
+        <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl border border-amber-300/30 bg-gradient-to-br from-amber-300/25 via-amber-500/20 to-sky-400/20 shadow-[0_0_24px_rgba(245,185,95,0.22)]">
           <Sparkles className="h-5 w-5 text-amber-300" />
           <span className="animate-firefly absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-amber-300 shadow-[0_0_10px_#fcd34d]" />
         </div>
@@ -71,7 +99,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               onClick={() => onSelect(item.id)}
               className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left transition-all duration-200 ${
                 isActive
-                  ? "bg-gradient-to-r from-amber-400/18 via-amber-300/10 to-transparent border border-amber-300/25 text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
+                  ? "border border-amber-300/25 bg-gradient-to-r from-amber-400/18 via-amber-300/10 to-transparent text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
                   : "border border-transparent text-slate-400 hover:bg-white/[0.04] hover:text-slate-100"
               }`}
             >
@@ -88,6 +116,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {queueCount}
                     </span>
                   )}
+                  {item.id === "room" && connectedCount > 0 && (
+                    <span className="rounded-full bg-emerald-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
+                      {connectedCount}
+                    </span>
+                  )}
                 </div>
                 <div className="truncate text-[11px] text-slate-500">{item.desc}</div>
               </div>
@@ -96,22 +129,45 @@ export const Sidebar: React.FC<SidebarProps> = ({
         })}
       </nav>
 
-      {/* Bottom Live Status Pill */}
+      {/* Bottom Live Status & Version Pill */}
       <div className="mt-4 space-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3">
         <div className="flex items-center gap-2 text-xs">
-          <span className={`h-2 w-2 rounded-full ${statusDot}`} />
-          <span className="font-medium text-slate-200">
-            {roomState === "connected"
-              ? `直播间 ${roomId}`
-              : roomState === "connecting" || roomState === "reconnecting"
-              ? "弹幕重连中..."
-              : "未连接直播间"}
-          </span>
+          <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`} />
+          <span className="truncate font-medium text-slate-200">{roomLabel}</span>
         </div>
         <div className="flex items-center justify-between text-[11px] text-slate-400">
           <span>OBS 服务端口</span>
           <span className="font-mono text-amber-300/90">:{serverPort}</span>
         </div>
+        <div className="flex items-center justify-between text-[11px] text-slate-400">
+          <span className="inline-flex items-center gap-1">
+            <Cpu className="h-3 w-3 text-sky-400" /> 音频内核
+          </span>
+          <span className="font-mono text-sky-300/90">
+            {audioBackend === "mpv_ipc" ? "mpv IPC" : "Rust 原生"}
+          </span>
+        </div>
+        <button
+          onClick={onCheckUpdate}
+          disabled={checkingUpdate}
+          className={`mt-1 flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[11px] transition-colors ${
+            lastUpdate?.has_update
+              ? "border-amber-300/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25"
+              : "border-white/[0.07] bg-white/[0.03] text-slate-400 hover:border-white/15 hover:text-slate-200"
+          }`}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            <ArrowUpCircle className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+            {checkingUpdate
+              ? "检查更新中..."
+              : lastUpdate?.has_update
+              ? `新版本 v${lastUpdate.latest_version}`
+              : "v0.1.0 · 检查更新"}
+          </span>
+          {lastUpdate?.has_update && (
+            <span className="h-1.5 w-1.5 rounded-full bg-amber-300 shadow-[0_0_8px_#fcd34d]" />
+          )}
+        </button>
       </div>
     </aside>
   );

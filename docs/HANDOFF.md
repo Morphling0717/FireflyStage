@@ -201,15 +201,15 @@ cargo tauri dev
 2. 验证 Windows WebView2 与 OBS CEF 下 BV 视频流编解码兼容性（如遇到非 H.264 编码或未登录低码率问题，在 `bilivideo.rs` 增加编码过滤或 DASH/MP4 降级策略）。
 3. 将 `@tauri-apps/cli` 规范写入 `apps/desktop/package.json`，并校准 `.github/workflows/release.yml` 中的 `pnpm` 版本后试跑一次云端 Windows 构建。
 
-### P1 — 补齐 `AynaLivePlayer + miaosic` 剩余进阶特性
-1. **QQ 音乐深度增强**：QQ / 微信扫码登录、动态 QIMEI 生成、QRC 加密歌词解密（`crates/firefly-miaosic/src/providers/qq.rs`）。
-2. **直播间进阶能力**：同时挂载多个直播间 + 接入 B 站直播开放平台官方身份码（`openblive`），解决公网 WSS 风控与高稳定性诉求（`crates/firefly-liveroom`）。
-3. **Windows 桌面生态集成**：Windows SMTC 系统媒体传输控制（支持键盘多媒体快捷键切歌/暂停及系统音控弹窗）+ GitHub Release 自动检查更新。
+### P1 — 补齐 `AynaLivePlayer + miaosic` 剩余进阶特性（✅ 已编码完成，待联网实测）
+1. **QQ 音乐深度增强**：✅ QQ / 微信双渠道扫码登录、动态 QIMEI 生成与持久化、QRC 加密歌词 3DES+Zlib 解密（`crates/firefly-miaosic/src/providers/qq.rs`、`qq_qrc.rs`）。
+2. **直播间进阶能力**：✅ 同时挂载多个直播间 + 接入 B 站直播开放平台官方身份码（`openblive` v2 HMAC-SHA256 / 心跳 / 场次释放，`crates/firefly-liveroom/src/openblive.rs`）。
+3. **Windows 桌面生态集成**：✅ Windows SMTC 系统媒体传输控制（`apps/desktop/src-tauri/src/smtc.rs`）+ GitHub Release 自动检查更新（`crates/firefly-core/src/updater.rs`）。
 
 ### P2 — 体验打磨与发版
-1. 可选 `mpv` IPC 外部播放器后端 + EBU R128 响度均衡（避免不同平台歌声音量忽大忽小）。
-2. 根据主播真实开播体验微调 UI 细节、动效与 OBS 皮肤。
-3. 打 `v0.1.0` Tag，通过 GitHub Actions 发布首个正式 Windows 安装包。
+1. ✅ 可选 `mpv` IPC 外部播放器后端（Windows Named Pipe / Unix Socket）+ 纯 Rust ITU-R BS.1770-4 / EBU R128 响度均衡（`crates/firefly-core/src/{loudness.rs, mpv.rs, player.rs}`）。
+2. ✅ 主控台队列拖拽排序、全局快捷键、实时 R128 徽标、动效润色与 6 套 OBS 皮肤（新增「樱花和风」与「游戏极简横条」）。
+3. ⏳ 待 Windows 真机联调通过后，打 `v0.1.0` Tag，通过 GitHub Actions 发布首个正式 Windows 安装包。
 
 ---
 

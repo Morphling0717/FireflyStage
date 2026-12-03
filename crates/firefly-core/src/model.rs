@@ -1,5 +1,6 @@
-use crate::config::AppConfig;
-use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveUser};
+use crate::config::{AppConfig, AudioBackendKind};
+use crate::updater::UpdateCheckResult;
+use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveUser, RoomStatusInfo};
 use firefly_miaosic::{LyricContext, LyricLine, Lyrics, MediaInfo};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -105,6 +106,10 @@ pub struct NowPlaying {
     pub proxy_url: Option<String>,
     pub duration_secs: f64,
     pub position_secs: f64,
+    #[serde(default)]
+    pub measured_lufs: Option<f32>,
+    #[serde(default)]
+    pub loudness_gain_db: Option<f32>,
     pub lyrics: Vec<Lyrics>,
     pub lyric_now: Option<LyricContext>,
     pub lyric_trans: Option<LyricLine>,
@@ -163,6 +168,14 @@ pub struct StageSnapshot {
     pub room_id: Option<u64>,
     pub room_state: ConnectionState,
     pub room_message: Option<String>,
+    /// Concurrent mounted rooms (Direct WSS & OpenBLive)
+    #[serde(default)]
+    pub rooms: Vec<RoomStatusInfo>,
+    /// Currently active audio backend in use
+    #[serde(default)]
+    pub active_audio_backend: AudioBackendKind,
+    #[serde(default)]
+    pub last_update_check: Option<UpdateCheckResult>,
     pub vote_skip_count: usize,
     pub config: AppConfig,
 }

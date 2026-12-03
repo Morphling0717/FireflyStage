@@ -1,10 +1,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
   ArrowUpToLine,
   Ban,
   Eye,
   EyeOff,
   Film,
+  GripVertical,
   Headphones,
   History,
   ListMusic,
@@ -46,6 +50,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
   const [mockText, setMockText] = useState("点歌 夜曲");
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [newPlName, setNewPlName] = useState("");
+  const [dragIndex, setDragIndex] = useState<number | null>(null);
+  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
   const loadDevices = async () => {
@@ -112,12 +118,44 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
   const renderQueueRow = (item: QueueItem, idx: number, listKind: "queue" | "idle" | "history") => {
     const badge = providerBadge(item.media.meta.provider);
     const isBili = item.media.media_kind === "video";
+    const isDraggable = listKind === "queue";
+    const isDropTarget = isDraggable && dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
     return (
       <div
         key={`${listKind}-${item.id}-${idx}`}
-        className="group flex items-center gap-3 rounded-xl border border-white/[0.05] bg-white/[0.025] px-3 py-2.5 transition-all hover:border-amber-300/20 hover:bg-white/[0.05]"
+        draggable={isDraggable}
+        onDragStart={() => isDraggable && setDragIndex(idx)}
+        onDragOver={(e) => {
+          if (!isDraggable) return;
+          e.preventDefault();
+          setDragOverIndex(idx);
+        }}
+        onDragLeave={() => {
+          if (dragOverIndex === idx) setDragOverIndex(null);
+        }}
+        onDrop={(e) => {
+          if (!isDraggable) return;
+          e.preventDefault();
+          if (dragIndex !== null && dragIndex !== idx) {
+            fireflyApi.reorderQueue(dragIndex, idx);
+          }
+          setDragIndex(null);
+          setDragOverIndex(null);
+        }}
+        onDragEnd={() => {
+          setDragIndex(null);
+          setDragOverIndex(null);
+        }}
+        className={`group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all ${
+          isDropTarget
+            ? "border-amber-300/60 bg-amber-400/12"
+            : "border-white/[0.05] bg-white/[0.025] hover:border-amber-300/20 hover:bg-white/[0.05]"
+        }`}
       >
-        <div className="w-6 shrink-0 text-center font-mono text-xs tabular-nums text-slate-500">
+        {isDraggable && (
+          <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-600 group-hover:text-slate-400" />
+        )}
+        <div className="w-5 shrink-0 text-center font-mono text-xs tabular-nums text-slate-500">
           {idx + 1}
         </div>
         <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
@@ -186,12 +224,30 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           )}
 
           {listKind === "queue" && idx > 0 && (
+            <>
+              <button
+                onClick={() => fireflyApi.reorderQueue(idx, idx - 1)}
+                title="上移一位"
+                className="rounded-lg p-1 text-slate-500 hover:bg-white/10 hover:text-slate-200"
+              >
+                <ArrowUp className="h-3.5 w-3.5" />
+              </button>
+              <button
+                onClick={() => fireflyApi.promoteQueueItem(item.id)}
+                title="置顶下一首播放"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
+              >
+                <ArrowUpToLine className="h-4 w-4" />
+              </button>
+            </>
+          )}
+          {listKind === "queue" && idx < snapshot.queue.length - 1 && (
             <button
-              onClick={() => fireflyApi.promoteQueueItem(item.id)}
-              title="置顶下一首播放"
-              className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
+              onClick={() => fireflyApi.reorderQueue(idx, idx + 1)}
+              title="下移一位"
+              className="rounded-lg p-1 text-slate-500 hover:bg-white/10 hover:text-slate-200"
             >
-              <ArrowUpToLine className="h-4 w-4" />
+              <ArrowDown className="h-3.5 w-3.5" />
             </button>
           )}
           {listKind === "queue" && (
@@ -231,10 +287,14 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Hero Player Deck */}
         <div className={`glass-panel relative overflow-hidden rounded-3xl p-6 ${isVideoActive ? "xl:col-span-7" : "xl:col-span-12"}`}>
-          <div className="pointer-events-none absolute -right-12 -top-12 h-48 w-48 rounded-full bg-amber-400/10 blur-3xl" />
+          <div
+            className={`pointer-events-none absolute -right-12 -top-12 h-48 w-48 rounded-full bg-amber-400/15 blur-3xl ${
+              snapshot.status === "playing" ? "animate-stage-breathe" : ""
+            }`}
+          />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/25 bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200">
                 <Sparkles className="h-3.5 w-3.5" />
                 {snapshot.status === "playing"
@@ -245,6 +305,17 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                   ? "已暂停"
                   : "舞台待命"}
               </span>
+              {snapshot.config.loudness?.enabled && np?.measured_lufs != null && (
+                <span
+                  className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-500/12 px-2.5 py-1 font-mono text-[11px] text-emerald-200"
+                  title="ITU-R BS.1770-4 / EBU R128 自动响度测算与实时补偿增益"
+                >
+                  <Activity className="h-3 w-3" />
+                  R128 {np.measured_lufs.toFixed(1)} LUFS (
+                  {(np.loudness_gain_db ?? 0) >= 0 ? "+" : ""}
+                  {(np.loudness_gain_db ?? 0).toFixed(1)} dB)
+                </span>
+              )}
               {snapshot.vote_skip_count > 0 && (
                 <span className="rounded-full border border-rose-400/30 bg-rose-500/15 px-2.5 py-1 text-xs text-rose-200">
                   投票切歌 {snapshot.vote_skip_count}/{snapshot.config.qiege.vote_skip_threshold}
@@ -459,6 +530,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                   </span>
                 </div>
               </div>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span>快捷键：Space 播放/暂停 · Alt+→ 切下一首 · Alt+↑↓ 调音量 · M 静音 · 队列支持拖拽排序</span>
+              {snapshot.config.smtc_enabled && (
+                <span className="text-slate-400">Windows SMTC 系统媒体键已启用</span>
+              )}
             </div>
           </div>
         </div>

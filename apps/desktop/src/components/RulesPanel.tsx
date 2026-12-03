@@ -1,6 +1,9 @@
 import React, { useState } from "react";
 import {
+  Activity,
+  ArrowUpCircle,
   Ban,
+  Cpu,
   FileText,
   FolderOpen,
   Layers,
@@ -12,23 +15,54 @@ import {
   Volume2,
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
-import { providerBadge, type AppConfig, type BlacklistKind, type StageSnapshot } from "../types";
+import {
+  providerBadge,
+  type AppConfig,
+  type AudioBackendKind,
+  type BlacklistKind,
+  type MpvProbeResult,
+  type StageSnapshot,
+} from "../types";
 
 interface RulesPanelProps {
   snapshot: StageSnapshot;
+  onCheckUpdate?: () => void;
+  checkingUpdate?: boolean;
 }
 
-export const RulesPanel: React.FC<RulesPanelProps> = ({ snapshot }) => {
+export const RulesPanel: React.FC<RulesPanelProps> = ({
+  snapshot,
+  onCheckUpdate,
+  checkingUpdate = false,
+}) => {
   const [blKind, setBlKind] = useState<BlacklistKind>("keyword");
   const [blValue, setBlValue] = useState("");
   const [blReason, setBlReason] = useState("");
   const [blExact, setBlExact] = useState(false);
   const [newLocalDir, setNewLocalDir] = useState("");
+  const [mpvProbe, setMpvProbe] = useState<MpvProbeResult | null>(null);
+  const [probingMpv, setProbingMpv] = useState(false);
 
   const cfg = snapshot.config;
 
   const patchConfig = (next: AppConfig) => {
     fireflyApi.updateConfig(next);
+  };
+
+  const handleProbeMpv = async () => {
+    setProbingMpv(true);
+    try {
+      const res = await fireflyApi.probeMpv(cfg.mpv_path);
+      setMpvProbe(res);
+    } catch (e) {
+      setMpvProbe({
+        available: false,
+        path: cfg.mpv_path,
+        message: String(e),
+      });
+    } finally {
+      setProbingMpv(false);
+    }
   };
 
   const addBlacklist = async () => {
@@ -676,6 +710,233 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({ snapshot }) => {
               />
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Audio Engine (Native Rodio vs mpv IPC), EBU R128 Loudness & Desktop Integration */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+        {/* Audio Backend & mpv IPC */}
+        <div className="glass-panel space-y-4 rounded-3xl p-6 xl:col-span-5">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Cpu className="h-4 w-4 text-sky-400" />
+              <h3 className="text-sm font-bold text-white">音频播放内核（原生 / mpv IPC）</h3>
+            </div>
+            <span className="rounded-full border border-sky-400/30 bg-sky-400/15 px-2.5 py-0.5 font-mono text-[11px] text-sky-200">
+              当前：{snapshot.active_audio_backend === "mpv_ipc" ? "mpv IPC" : "Rust 原生"}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            {(
+              [
+                {
+                  id: "native_rodio" as AudioBackendKind,
+                  title: "Rust 原生内核",
+                  desc: "零外部依赖 · rodio + symphonia",
+                },
+                {
+                  id: "mpv_ipc" as AudioBackendKind,
+                  title: "外部 mpv IPC",
+                  desc: "Named Pipe · FFmpeg loudnorm",
+                },
+              ] as const
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                onClick={() => patchConfig({ ...cfg, audio_backend: opt.id })}
+                className={`rounded-2xl border p-3 text-left transition-all ${
+                  cfg.audio_backend === opt.id
+                    ? "border-amber-300/45 bg-amber-400/15 text-white"
+                    : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                }`}
+              >
+                <div className="font-semibold">{opt.title}</div>
+                <div className="mt-0.5 text-[11px] text-slate-400">{opt.desc}</div>
+              </button>
+            ))}
+          </div>
+
+          <div className="space-y-2.5 text-xs">
+            <div>
+              <label className="mb-1 block text-slate-400">mpv 可执行文件路径（默认 PATH 中的 mpv）</label>
+              <div className="flex gap-2">
+                <input
+                  value={cfg.mpv_path}
+                  onChange={(e) => patchConfig({ ...cfg, mpv_path: e.target.value })}
+                  placeholder="例如：mpv 或 C:\Tools\mpv\mpv.exe"
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none focus:border-sky-400/40"
+                />
+                <button
+                  onClick={handleProbeMpv}
+                  disabled={probingMpv}
+                  className="shrink-0 rounded-xl border border-sky-400/35 bg-sky-400/15 px-3 py-1.5 text-xs font-medium text-sky-200 hover:bg-sky-400/25"
+                >
+                  {probingMpv ? "检测中..." : "检测 mpv"}
+                </button>
+              </div>
+              {mpvProbe && (
+                <div
+                  className={`mt-1.5 rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                    mpvProbe.available
+                      ? "border-emerald-400/30 bg-emerald-500/10 text-emerald-200"
+                      : "border-rose-400/30 bg-rose-500/10 text-rose-200"
+                  }`}
+                >
+                  {mpvProbe.message}
+                </div>
+              )}
+            </div>
+            <div>
+              <label className="mb-1 block text-slate-400">mpv 附加启动参数（可选，空格分隔）</label>
+              <input
+                value={cfg.mpv_extra_args}
+                onChange={(e) => patchConfig({ ...cfg, mpv_extra_args: e.target.value })}
+                placeholder="例如：--cache=yes --demuxer-max-bytes=32M"
+                className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* EBU R128 Loudness Normalization */}
+        <div className="glass-panel space-y-4 rounded-3xl p-6 xl:col-span-4">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-emerald-400" />
+              <h3 className="text-sm font-bold text-white">EBU R128 响度均衡</h3>
+            </div>
+            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={cfg.loudness.enabled}
+                onChange={(e) =>
+                  patchConfig({
+                    ...cfg,
+                    loudness: { ...cfg.loudness, enabled: e.target.checked },
+                  })
+                }
+                className="accent-emerald-400"
+              />
+              启用
+            </label>
+          </div>
+          <p className="text-xs text-slate-400">
+            按 ITU-R BS.1770-4 标准自动测算每首歌的综合响度并带防削波峰值保护，避免不同平台歌曲音量忽大忽小。
+          </p>
+
+          <div className="space-y-3 text-xs">
+            <div>
+              <div className="mb-1 flex justify-between text-slate-300">
+                <span>目标响度（推荐流媒体 -14 LUFS）</span>
+                <span className="font-mono text-emerald-300">
+                  {cfg.loudness.target_lufs.toFixed(1)} LUFS
+                </span>
+              </div>
+              <input
+                type="range"
+                min={-23}
+                max={-9}
+                step={0.5}
+                value={cfg.loudness.target_lufs}
+                onChange={(e) =>
+                  patchConfig({
+                    ...cfg,
+                    loudness: { ...cfg.loudness, target_lufs: Number(e.target.value) },
+                  })
+                }
+                className="w-full accent-emerald-400"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <div className="mb-1 flex justify-between text-slate-300">
+                  <span>最大增益上限</span>
+                  <span className="font-mono text-amber-300">+{cfg.loudness.max_gain_db.toFixed(0)} dB</span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={12}
+                  step={1}
+                  value={cfg.loudness.max_gain_db}
+                  onChange={(e) =>
+                    patchConfig({
+                      ...cfg,
+                      loudness: { ...cfg.loudness, max_gain_db: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full accent-amber-400"
+                />
+              </div>
+              <div>
+                <div className="mb-1 flex justify-between text-slate-300">
+                  <span>最大衰减下限</span>
+                  <span className="font-mono text-sky-300">{cfg.loudness.min_gain_db.toFixed(0)} dB</span>
+                </div>
+                <input
+                  type="range"
+                  min={-18}
+                  max={-3}
+                  step={1}
+                  value={cfg.loudness.min_gain_db}
+                  onChange={(e) =>
+                    patchConfig({
+                      ...cfg,
+                      loudness: { ...cfg.loudness, min_gain_db: Number(e.target.value) },
+                    })
+                  }
+                  className="w-full accent-sky-400"
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Windows Desktop Ecosystem (SMTC + Auto Update) */}
+        <div className="glass-panel flex flex-col justify-between space-y-4 rounded-3xl p-6 xl:col-span-3">
+          <div className="space-y-3">
+            <div className="flex items-center gap-2">
+              <ArrowUpCircle className="h-4 w-4 text-amber-300" />
+              <h3 className="text-sm font-bold text-white">桌面生态与更新</h3>
+            </div>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
+              <div>
+                <div className="font-medium">Windows SMTC 媒体控制</div>
+                <div className="text-[11px] text-slate-400">支持键盘多媒体键与系统音控弹窗</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={cfg.smtc_enabled}
+                onChange={(e) => patchConfig({ ...cfg, smtc_enabled: e.target.checked })}
+                className="accent-amber-400"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
+              <div>
+                <div className="font-medium">启动自动检查更新</div>
+                <div className="text-[11px] text-slate-400">静默查询 GitHub Release</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={cfg.auto_check_updates}
+                onChange={(e) => patchConfig({ ...cfg, auto_check_updates: e.target.checked })}
+                className="accent-amber-400"
+              />
+            </label>
+          </div>
+
+          <button
+            onClick={onCheckUpdate}
+            disabled={checkingUpdate || !onCheckUpdate}
+            className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-300/35 bg-amber-400/15 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/25 disabled:opacity-60"
+          >
+            <ArrowUpCircle className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
+            {checkingUpdate ? "正在检查 GitHub Release..." : "立即检查新版本"}
+          </button>
         </div>
       </div>
     </div>

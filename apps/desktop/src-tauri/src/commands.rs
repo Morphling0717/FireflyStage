@@ -2,8 +2,11 @@ use firefly_core::config::{AppConfig, PlayOrderMode};
 use firefly_core::model::{
     BlacklistEntry, BlacklistKind, PlaybackMode, QueueItem, SavedPlaylist, StageSnapshot,
 };
+use firefly_core::mpv::MpvProbeResult;
 use firefly_core::player::AudioDeviceInfo;
+use firefly_core::updater::UpdateCheckResult;
 use firefly_core::FireflyEngine;
+use firefly_liveroom::SavedRoomProfile;
 use firefly_miaosic::{MediaInfo, ProviderAuthStatus, QrLoginPollResult, QrLoginSession};
 use std::sync::Arc;
 use tauri::State;
@@ -171,6 +174,21 @@ pub fn disconnect_room(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn connect_room_profile(state: State<'_, AppState>, profile: SavedRoomProfile) {
+    state.engine.connect_room_profile(profile);
+}
+
+#[tauri::command]
+pub fn disconnect_room_slot(state: State<'_, AppState>, slot_id: String) {
+    state.engine.disconnect_room_slot(&slot_id);
+}
+
+#[tauri::command]
+pub fn remove_room_profile(state: State<'_, AppState>, slot_id: String) {
+    state.engine.remove_room_profile(&slot_id);
+}
+
+#[tauri::command]
 pub fn inject_mock_danmaku(
     state: State<'_, AppState>,
     username: String,
@@ -192,10 +210,11 @@ pub async fn get_auth_statuses(state: State<'_, AppState>) -> Result<Vec<Provide
 pub async fn qr_login_start(
     state: State<'_, AppState>,
     provider: String,
+    channel: Option<String>,
 ) -> Result<QrLoginSession, String> {
     state
         .engine
-        .qr_login_start(&provider)
+        .qr_login_start_channel(&provider, channel.as_deref())
         .await
         .map_err(|e| e.to_string())
 }
@@ -320,4 +339,14 @@ pub fn add_media_to_playlist(
     state
         .engine
         .add_media_to_playlist(playlist_id.as_deref(), media);
+}
+
+#[tauri::command]
+pub fn probe_mpv(state: State<'_, AppState>, path: Option<String>) -> MpvProbeResult {
+    state.engine.probe_mpv(path.as_deref())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    Ok(state.engine.check_for_updates().await)
 }

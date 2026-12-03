@@ -1,5 +1,9 @@
+use crate::config::{AudioBackendKind, LoudnessConfig};
+use crate::loudness::{self, LoudnessAnalysis};
+use crate::mpv::MpvIpcPlayer;
 use anyhow::{anyhow, Result};
 use firefly_miaosic::MediaUrl;
+use parking_lot::Mutex;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
@@ -76,6 +80,7 @@ pub enum PlayerBackendEvent {
     Started {
         track_id: String,
         duration_secs: Option<f64>,
+        loudness: Option<LoudnessAnalysis>,
     },
     Position {
         track_id: String,
@@ -95,6 +100,7 @@ enum AudioCommand {
         track_id: String,
         path: PathBuf,
         volume: f32,
+        loudness: LoudnessConfig,
     },
     Pause,
     Resume,
@@ -102,9 +108,10 @@ enum AudioCommand {
     SetVolume(f32),
     Seek(Duration),
     SetOutputDevice(Option<String>),
+    UpdateLoudness(LoudnessConfig),
 }
 
-/// Pluggable, zero-dependency native Rust audio player powered by `rodio` + `symphonia`.
+/// Pluggable, zero-dependency native Rust audio player powered by `rodio` + `symphonia` + EBU R128.
 /// Runs on a dedicated OS thread because platform audio `OutputStream` is `!Send`.
 pub struct NativeAudioPlayer {
     cmd_tx: mpsc::Sender<AudioCommand>,
@@ -193,11 +200,12 @@ impl NativeAudioPlayer {
         }
     }
 
-    pub fn play_file(&self, track_id: String, path: PathBuf, volume: f32) {
+    pub fn play_file(&self, track_id: String, path: PathBuf, volume: f32, loudness: LoudnessConfig) {
         let _ = self.cmd_tx.send(AudioCommand::PlayFile {
             track_id,
             path,
             volume,
+            loudness,
         });
     }
 
@@ -223,6 +231,207 @@ impl NativeAudioPlayer {
 
     pub fn set_output_device(&self, device_name: Option<String>) {
         let _ = self.cmd_tx.send(AudioCommand::SetOutputDevice(device_name));
+    }
+
+    pub fn update_loudness(&self, loudness: LoudnessConfig) {
+        let _ = self.cmd_tx.send(AudioCommand::UpdateLoudness(loudness));
+    }
+}
+
+struct BackendSelection {
+    kind: AudioBackendKind,
+    mpv: Option<MpvIpcPlayer>,
+    mpv_path: String,
+    mpv_extra_args: String,
+}
+
+/// Unified audio controller coordinating zero-dep `NativeAudioPlayer` (rodio + EBU R128)
+/// and optional external `MpvIpcPlayer` with live backend switching.
+pub struct AudioController {
+    native: NativeAudioPlayer,
+    event_tx: tokio_mpsc::UnboundedSender<PlayerBackendEvent>,
+    backend: Mutex<BackendSelection>,
+}
+
+impl AudioController {
+    pub fn spawn(
+        cache_dir: PathBuf,
+        initial_device: Option<String>,
+        initial_backend: AudioBackendKind,
+        mpv_path: String,
+        mpv_extra_args: String,
+        initial_loudness: LoudnessConfig,
+        event_tx: tokio_mpsc::UnboundedSender<PlayerBackendEvent>,
+    ) -> Self {
+        let native = NativeAudioPlayer::spawn(cache_dir, initial_device.clone(), event_tx.clone());
+        let (effective_kind, mpv_opt) = if initial_backend == AudioBackendKind::MpvIpc {
+            match MpvIpcPlayer::spawn(
+                mpv_path.clone(),
+                mpv_extra_args.clone(),
+                initial_device,
+                initial_loudness,
+                event_tx.clone(),
+            ) {
+                Ok(m) => (AudioBackendKind::MpvIpc, Some(m)),
+                Err(err) => {
+                    tracing::warn!(%err, "Failed to start mpv IPC backend on boot; falling back to NativeRodio");
+                    (AudioBackendKind::NativeRodio, None)
+                }
+            }
+        } else {
+            (AudioBackendKind::NativeRodio, None)
+        };
+
+        Self {
+            native,
+            event_tx,
+            backend: Mutex::new(BackendSelection {
+                kind: effective_kind,
+                mpv: mpv_opt,
+                mpv_path,
+                mpv_extra_args,
+            }),
+        }
+    }
+
+    pub fn active_backend(&self) -> AudioBackendKind {
+        self.backend.lock().kind
+    }
+
+    pub async fn prepare_audio_file(&self, track_id: &str, media: &MediaUrl) -> Result<PathBuf> {
+        self.native.prepare_audio_file(track_id, media).await
+    }
+
+    /// Hot-switch between `NativeRodio` and `MpvIpc` backends (or restart mpv if path/args changed).
+    pub fn configure_backend(
+        &self,
+        desired: AudioBackendKind,
+        mpv_path: String,
+        mpv_extra_args: String,
+        device: Option<String>,
+        loudness: LoudnessConfig,
+    ) -> Result<AudioBackendKind> {
+        let mut guard = self.backend.lock();
+        let needs_restart = desired == AudioBackendKind::MpvIpc
+            && (guard.kind != AudioBackendKind::MpvIpc
+                || guard.mpv.is_none()
+                || guard.mpv_path != mpv_path
+                || guard.mpv_extra_args != mpv_extra_args);
+
+        if desired == AudioBackendKind::NativeRodio {
+            if let Some(old) = guard.mpv.take() {
+                old.shutdown();
+            }
+            guard.kind = AudioBackendKind::NativeRodio;
+            guard.mpv_path = mpv_path;
+            guard.mpv_extra_args = mpv_extra_args;
+            return Ok(AudioBackendKind::NativeRodio);
+        }
+
+        if needs_restart {
+            self.native.stop();
+            if let Some(old) = guard.mpv.take() {
+                old.shutdown();
+            }
+            match MpvIpcPlayer::spawn(
+                mpv_path.clone(),
+                mpv_extra_args.clone(),
+                device,
+                loudness,
+                self.event_tx.clone(),
+            ) {
+                Ok(mpv) => {
+                    guard.mpv = Some(mpv);
+                    guard.kind = AudioBackendKind::MpvIpc;
+                    guard.mpv_path = mpv_path;
+                    guard.mpv_extra_args = mpv_extra_args;
+                    return Ok(AudioBackendKind::MpvIpc);
+                }
+                Err(err) => {
+                    guard.kind = AudioBackendKind::NativeRodio;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(guard.kind)
+    }
+
+    pub fn play_file(&self, track_id: String, path: PathBuf, volume: f32, loudness: LoudnessConfig) {
+        let guard = self.backend.lock();
+        if guard.kind == AudioBackendKind::MpvIpc {
+            if let Some(mpv) = guard.mpv.as_ref() {
+                self.native.stop();
+                mpv.play_file(track_id, path, volume, loudness);
+                return;
+            }
+        }
+        drop(guard);
+        self.native.play_file(track_id, path, volume, loudness);
+    }
+
+    pub fn pause(&self) {
+        let guard = self.backend.lock();
+        if guard.kind == AudioBackendKind::MpvIpc {
+            if let Some(mpv) = guard.mpv.as_ref() {
+                mpv.pause();
+                return;
+            }
+        }
+        self.native.pause();
+    }
+
+    pub fn resume(&self) {
+        let guard = self.backend.lock();
+        if guard.kind == AudioBackendKind::MpvIpc {
+            if let Some(mpv) = guard.mpv.as_ref() {
+                mpv.resume();
+                return;
+            }
+        }
+        self.native.resume();
+    }
+
+    pub fn stop(&self) {
+        self.native.stop();
+        let guard = self.backend.lock();
+        if let Some(mpv) = guard.mpv.as_ref() {
+            mpv.stop();
+        }
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        self.native.set_volume(volume);
+        let guard = self.backend.lock();
+        if let Some(mpv) = guard.mpv.as_ref() {
+            mpv.set_volume(volume);
+        }
+    }
+
+    pub fn seek(&self, pos: Duration) {
+        let guard = self.backend.lock();
+        if guard.kind == AudioBackendKind::MpvIpc {
+            if let Some(mpv) = guard.mpv.as_ref() {
+                mpv.seek(pos);
+                return;
+            }
+        }
+        self.native.seek(pos);
+    }
+
+    pub fn set_output_device(&self, device_name: Option<String>) {
+        self.native.set_output_device(device_name.clone());
+        let guard = self.backend.lock();
+        if let Some(mpv) = guard.mpv.as_ref() {
+            mpv.set_output_device(device_name);
+        }
+    }
+
+    pub fn update_loudness(&self, loudness: LoudnessConfig) {
+        self.native.update_loudness(loudness);
+        let guard = self.backend.lock();
+        if let Some(mpv) = guard.mpv.as_ref() {
+            mpv.update_loudness(loudness);
+        }
     }
 }
 
@@ -258,7 +467,7 @@ fn guess_extension(media: &MediaUrl) -> &'static str {
 fn start_sink_on_handle(
     handle: &OutputStreamHandle,
     path: &PathBuf,
-    volume: f32,
+    effective_volume: f32,
     seek_to: Option<Duration>,
     start_paused: bool,
 ) -> std::result::Result<(Sink, Option<f64>), String> {
@@ -266,7 +475,7 @@ fn start_sink_on_handle(
     let source = Decoder::new(BufReader::new(file)).map_err(|e| format!("音频解码失败: {e}"))?;
     let duration_secs = source.total_duration().map(|d| d.as_secs_f64());
     let new_sink = Sink::try_new(handle).map_err(|e| format!("创建音频播放 Sink 失败: {e}"))?;
-    new_sink.set_volume(volume.clamp(0.0, 1.5));
+    new_sink.set_volume(effective_volume.clamp(0.0, 2.5));
     new_sink.append(source);
     if let Some(pos) = seek_to {
         let _ = new_sink.try_seek(pos);
@@ -290,8 +499,19 @@ fn audio_thread_loop(
     let mut current_track_id: Option<String> = None;
     let mut current_path: Option<PathBuf> = None;
     let mut current_volume: f32 = 0.75;
+    let mut current_loudness_cfg = LoudnessConfig::default();
+    let mut current_analysis: Option<LoudnessAnalysis> = None;
     let mut paused = false;
     let mut last_tick = Instant::now();
+
+    let effective_vol = |base: f32, cfg: LoudnessConfig, analysis: Option<LoudnessAnalysis>| -> f32 {
+        if cfg.enabled {
+            let gain = analysis.map(|a| a.linear_gain).unwrap_or(1.0);
+            (base * gain).clamp(0.0, 2.5)
+        } else {
+            base.clamp(0.0, 1.5)
+        }
+    };
 
     loop {
         match cmd_rx.recv_timeout(Duration::from_millis(200)) {
@@ -299,6 +519,7 @@ fn audio_thread_loop(
                 track_id,
                 path,
                 volume,
+                loudness: loud_cfg,
             }) => {
                 if let Some(old) = sink.take() {
                     old.stop();
@@ -306,6 +527,8 @@ fn audio_thread_loop(
                 current_track_id = None;
                 current_path = None;
                 current_volume = volume;
+                current_loudness_cfg = loud_cfg;
+                current_analysis = None;
                 paused = false;
 
                 let Some(handle) = stream_handle.as_ref() else {
@@ -316,15 +539,38 @@ fn audio_thread_loop(
                     continue;
                 };
 
-                match start_sink_on_handle(handle, &path, volume, None, false) {
+                // Measure EBU R128 integrated loudness before playback (fast scan up to 90s)
+                let analysis = if loud_cfg.enabled {
+                    loudness::analyze_audio_file(
+                        &path,
+                        loud_cfg.target_lufs,
+                        loud_cfg.min_gain_db,
+                        loud_cfg.max_gain_db,
+                        90,
+                    )
+                } else {
+                    None
+                };
+                if let Some(a) = analysis {
+                    tracing::info!(
+                        lufs = format!("{:.1}", a.integrated_lufs),
+                        gain_db = format!("{:+.1}", a.applied_gain_db),
+                        "EBU R128 loudness analyzed"
+                    );
+                }
+                let eff_vol = effective_vol(volume, loud_cfg, analysis);
+
+                match start_sink_on_handle(handle, &path, eff_vol, None, false) {
                     Ok((new_sink, duration_secs)) => {
                         sink = Some(new_sink);
                         current_track_id = Some(track_id.clone());
                         current_path = Some(path);
+                        current_analysis = analysis;
                         last_tick = Instant::now();
                         let _ = event_tx.send(PlayerBackendEvent::Started {
                             track_id,
                             duration_secs,
+                            loudness: analysis,
                         });
                     }
                     Err(msg) => {
@@ -340,24 +586,43 @@ fn audio_thread_loop(
                 if let Some(old) = sink.take() {
                     old.stop();
                 }
-                // Drop previous stream before opening the new device
                 let _ = _stream_guard.take();
                 let _ = stream_handle.take();
                 let (new_stream, new_handle, _) = open_output_stream(device_name.as_deref());
                 _stream_guard = new_stream;
                 stream_handle = new_handle;
 
-                // Seamlessly resume active track on the newly selected audio device!
                 if let (Some(handle), Some(path), Some(_tid)) = (
                     stream_handle.as_ref(),
                     current_path.as_ref(),
                     current_track_id.as_ref(),
                 ) {
+                    let eff_vol =
+                        effective_vol(current_volume, current_loudness_cfg, current_analysis);
                     if let Ok((new_sink, _)) =
-                        start_sink_on_handle(handle, path, current_volume, resume_pos, paused)
+                        start_sink_on_handle(handle, path, eff_vol, resume_pos, paused)
                     {
                         sink = Some(new_sink);
                     }
+                }
+            }
+            Ok(AudioCommand::UpdateLoudness(cfg)) => {
+                current_loudness_cfg = cfg;
+                if let Some(a) = current_analysis {
+                    current_analysis = Some(loudness::compute_safe_gain(
+                        a.integrated_lufs,
+                        a.sample_peak,
+                        cfg.target_lufs,
+                        cfg.min_gain_db,
+                        cfg.max_gain_db,
+                    ));
+                }
+                if let Some(s) = sink.as_ref() {
+                    s.set_volume(effective_vol(
+                        current_volume,
+                        current_loudness_cfg,
+                        current_analysis,
+                    ));
                 }
             }
             Ok(AudioCommand::Pause) => {
@@ -378,12 +643,17 @@ fn audio_thread_loop(
                 }
                 current_track_id = None;
                 current_path = None;
+                current_analysis = None;
                 paused = false;
             }
             Ok(AudioCommand::SetVolume(vol)) => {
                 current_volume = vol;
                 if let Some(s) = sink.as_ref() {
-                    s.set_volume(vol);
+                    s.set_volume(effective_vol(
+                        current_volume,
+                        current_loudness_cfg,
+                        current_analysis,
+                    ));
                 }
             }
             Ok(AudioCommand::Seek(pos)) => {
@@ -400,6 +670,7 @@ fn audio_thread_loop(
                 sink = None;
                 current_track_id = None;
                 current_path = None;
+                current_analysis = None;
                 let _ = event_tx.send(PlayerBackendEvent::Finished { track_id: tid });
             } else if !paused && last_tick.elapsed() >= Duration::from_millis(250) {
                 last_tick = Instant::now();

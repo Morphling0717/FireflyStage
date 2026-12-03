@@ -1,7 +1,9 @@
 pub mod bilibili;
+pub mod openblive;
 pub mod protocol;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -94,6 +96,62 @@ pub enum ConnectionState {
     Reconnecting,
 }
 
+/// Connection method for a mounted live room slot (Direct Bilibili WSS or Official OpenBLive).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RoomConnectionKind {
+    BilibiliDirect {
+        room_id: u64,
+        #[serde(default)]
+        cookie_override: Option<String>,
+    },
+    BilibiliOpenLive {
+        auth_code: String,
+        access_key_id: String,
+        access_key_secret: String,
+        app_id: i64,
+        #[serde(default)]
+        endpoint: Option<String>,
+    },
+}
+
+impl RoomConnectionKind {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::BilibiliDirect { .. } => "bilibili_direct",
+            Self::BilibiliOpenLive { .. } => "bilibili_open_live",
+        }
+    }
+
+    pub fn initial_room_id(&self) -> Option<u64> {
+        match self {
+            Self::BilibiliDirect { room_id, .. } => Some(*room_id),
+            Self::BilibiliOpenLive { .. } => None,
+        }
+    }
+}
+
+/// Persisted multi-room profile stored in `AppConfig`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedRoomProfile {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub auto_connect: bool,
+    pub target: RoomConnectionKind,
+}
+
+/// Runtime status of a mounted live room slot exposed to the UI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomStatusInfo {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub room_id: Option<u64>,
+    pub state: ConnectionState,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LiveRoomEvent {
@@ -102,18 +160,25 @@ pub enum LiveRoomEvent {
     GuardBuy(GuardEvent),
     SuperChat(SuperChatEvent),
     StatusChanged {
+        #[serde(default)]
+        slot_id: String,
         room_id: u64,
         state: ConnectionState,
         message: Option<String>,
     },
 }
 
-/// High-level handle managing a live room connection + mock danmaku injection for testing.
+struct ActiveRoomHandle {
+    stop_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+    room_id: u64,
+}
+
+/// High-level multi-room manager supporting concurrent Direct WSS & OpenBLive connections
+/// plus offline mock danmaku injection for testing.
 pub struct LiveRoomManager {
     tx: broadcast::Sender<LiveRoomEvent>,
-    stop_tx: Option<watch::Sender<bool>>,
-    task: Option<JoinHandle<()>>,
-    current_room_id: Option<u64>,
+    slots: HashMap<String, ActiveRoomHandle>,
 }
 
 impl Default for LiveRoomManager {
@@ -127,9 +192,7 @@ impl LiveRoomManager {
         let (tx, _) = broadcast::channel(512);
         Self {
             tx,
-            stop_tx: None,
-            task: None,
-            current_room_id: None,
+            slots: HashMap::new(),
         }
     }
 
@@ -138,41 +201,123 @@ impl LiveRoomManager {
     }
 
     pub fn current_room_id(&self) -> Option<u64> {
-        self.current_room_id
+        self.slots
+            .get("primary")
+            .or_else(|| self.slots.values().next())
+            .map(|h| h.room_id)
     }
 
-    pub fn connect(&mut self, room_id: u64, cookie: Option<String>) {
-        self.disconnect();
+    pub fn active_slot_ids(&self) -> Vec<String> {
+        self.slots.keys().cloned().collect()
+    }
+
+    /// Connect or replace a specific room slot (supports concurrent multi-room mounting!).
+    pub fn connect_slot(
+        &mut self,
+        slot_id: String,
+        kind: RoomConnectionKind,
+        default_cookie: Option<String>,
+    ) {
+        self.disconnect_slot(&slot_id);
         let (stop_tx, stop_rx) = watch::channel(false);
-        let handle = bilibili::spawn_bilibili_room_task(
-            bilibili::BilibiliRoomTarget { room_id, cookie },
-            self.tx.clone(),
-            stop_rx,
+        let initial_room_id = kind.initial_room_id().unwrap_or(0);
+
+        let handle = match kind {
+            RoomConnectionKind::BilibiliDirect {
+                room_id,
+                cookie_override,
+            } => bilibili::spawn_bilibili_room_task(
+                bilibili::BilibiliRoomTarget {
+                    slot_id: slot_id.clone(),
+                    room_id,
+                    cookie: cookie_override.or(default_cookie),
+                },
+                self.tx.clone(),
+                stop_rx,
+            ),
+            RoomConnectionKind::BilibiliOpenLive {
+                auth_code,
+                access_key_id,
+                access_key_secret,
+                app_id,
+                endpoint,
+            } => openblive::spawn_openblive_room_task(
+                openblive::OpenBLiveTarget {
+                    slot_id: slot_id.clone(),
+                    auth_code,
+                    access_key_id,
+                    access_key_secret,
+                    app_id,
+                    endpoint,
+                },
+                self.tx.clone(),
+                stop_rx,
+            ),
+        };
+
+        self.slots.insert(
+            slot_id,
+            ActiveRoomHandle {
+                stop_tx,
+                task: handle,
+                room_id: initial_room_id,
+            },
         );
-        self.stop_tx = Some(stop_tx);
-        self.task = Some(handle);
-        self.current_room_id = Some(room_id);
     }
 
-    pub fn disconnect(&mut self) {
-        if let Some(stop_tx) = self.stop_tx.take() {
-            let _ = stop_tx.send(true);
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        if let Some(room_id) = self.current_room_id.take() {
+    pub fn disconnect_slot(&mut self, slot_id: &str) {
+        if let Some(handle) = self.slots.remove(slot_id) {
+            let _ = handle.stop_tx.send(true);
+            // Allow graceful shutdown for OpenBLive `/v2/app/end`; abort after a short delay if needed
+            let task = handle.task;
+            if tokio::runtime::Handle::try_current().is_ok() {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    task.abort();
+                });
+            } else {
+                task.abort();
+            }
             let _ = self.tx.send(LiveRoomEvent::StatusChanged {
-                room_id,
+                slot_id: slot_id.to_string(),
+                room_id: handle.room_id,
                 state: ConnectionState::Disconnected,
                 message: Some("已断开直播间".into()),
             });
         }
     }
 
+    pub fn disconnect_all(&mut self) {
+        let keys: Vec<String> = self.slots.keys().cloned().collect();
+        for k in keys {
+            self.disconnect_slot(&k);
+        }
+    }
+
+    /// Legacy single-room connect helper (mounts onto `"primary"` slot).
+    pub fn connect(&mut self, room_id: u64, cookie: Option<String>) {
+        self.connect_slot(
+            "primary".into(),
+            RoomConnectionKind::BilibiliDirect {
+                room_id,
+                cookie_override: cookie,
+            },
+            None,
+        );
+    }
+
+    /// Legacy single-room disconnect helper (disconnects `"primary"`, or all if no primary).
+    pub fn disconnect(&mut self) {
+        if self.slots.contains_key("primary") {
+            self.disconnect_slot("primary");
+        } else {
+            self.disconnect_all();
+        }
+    }
+
     /// Inject a simulated danmaku message (super handy for testing commands & OBS preview offline!).
     pub fn inject_mock_danmaku(&self, user: LiveUser, text: impl Into<String>) {
-        let room_id = self.current_room_id.unwrap_or(0);
+        let room_id = self.current_room_id().unwrap_or(0);
         let _ = self.tx.send(LiveRoomEvent::Danmaku(DanmakuMessage {
             room_id,
             text: text.into(),
@@ -181,3 +326,5 @@ impl LiveRoomManager {
         }));
     }
 }
+
+use std::time::Duration;

@@ -461,6 +461,7 @@ impl MediaProvider for NeteaseProvider {
             provider: self.name().into(),
             display_name: self.display_name().into(),
             supports_qr_login: true,
+            qr_channels: vec!["default".into()],
             supports_cookie: true,
             supports_video: false,
             logged_in: false,
@@ -499,6 +500,8 @@ impl MediaProvider for NeteaseProvider {
             provider: self.name().into(),
             url: format!("https://music.163.com/login?codekey={key}"),
             key,
+            channel: None,
+            image_data_url: None,
         })
     }
 

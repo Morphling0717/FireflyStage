@@ -1,29 +1,60 @@
 use crate::error::{MiaosicError, Result};
 use crate::lyric::{parse_lrc, parse_lrc_auto_lang, Lyrics};
+use crate::providers::qq_qrc::{decode_qrc_hex, normalize_qrc_to_lrc};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
-    ProviderAuthStatus, Quality,
+    ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
 };
+use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use md5::{Digest, Md5};
+use num_bigint::BigUint;
 use parking_lot::RwLock;
 use rand::Rng;
 use regex::Regex;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
+
+type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
 const QQ_ENDPOINT: &str = "https://u.y.qq.com/cgi-bin/musics.fcg";
 const QQ_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
 const DEFAULT_QIMEI36: &str = "6c9d3cd110abca9b16311cee10001e717614";
+const QQ_VERSION_STR: &str = "13.2.5.8";
 const QQ_VERSION_CODE: i64 = 13020508;
+
+const QIMEI_PUBLIC_KEY_B64: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDEIxgwoutfwoJxcGQeedgP7FG9qaIuS0qzfR8gWkrkTZKM2iWHn2ajQpBRZjMSoSf6+KJGvar2ORhBfpDXyVtZCKpqLQ+FLkpncClKVIrBwv6PHyUvuCb0rIarmgDnzkfQAqVufEtR64iazGDKatvJ9y6B9NMbHddGSAUmRTCrHQIDAQAB";
+const QIMEI_SECRET: &str = "ZdJqM15EeO2zWc08";
+const QIMEI_APP_KEY: &str = "0AND0HD6FE4HY80F";
+const WX_APPID: &str = "wx48db31d50e334801";
 
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct QQCredential {
+    #[serde(default)]
     pub uin: String,
+    #[serde(default)]
     pub music_key: String,
+    #[serde(default)]
     pub login_type: i32,
+    #[serde(default)]
+    pub open_id: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub refresh_key: String,
+    #[serde(default)]
+    pub encrypt_uin: String,
+    #[serde(default)]
+    pub union_id: String,
+    #[serde(default)]
+    pub expired_at: i64,
+    #[serde(default)]
+    pub created_at: i64,
 }
 
 impl QQCredential {
@@ -40,12 +71,88 @@ impl QQCredential {
             2
         }
     }
+
+    pub fn is_expired(&self) -> bool {
+        if self.expired_at <= 0 {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        // Refresh 5 minutes before expiry if created_at + expired_at or absolute timestamp
+        if self.expired_at > 1_600_000_000 {
+            now + 300 >= self.expired_at
+        } else if self.created_at > 0 {
+            now + 300 >= self.created_at + self.expired_at
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct QQDevice {
+    pub brand: String,
+    pub model: String,
+    pub device: String,
+    pub imei: String,
+    pub android_id: String,
+    pub boot_id: String,
+    pub proc_version: String,
+    pub os_release: String,
+    pub os_sdk: u32,
+    #[serde(default)]
+    pub qimei16: String,
+    #[serde(default)]
+    pub qimei36: String,
+}
+
+impl Default for QQDevice {
+    fn default() -> Self {
+        Self::generate()
+    }
+}
+
+impl QQDevice {
+    pub fn generate() -> Self {
+        let mut rng = rand::thread_rng();
+        let rand_suffix: String = (0..8)
+            .map(|_| {
+                const CS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+                CS[rng.gen_range(0..CS.len())] as char
+            })
+            .collect();
+        let android_id: String = (0..16)
+            .map(|_| format!("{:x}", rng.gen_range(0..16u8)))
+            .collect();
+        Self {
+            brand: "Xiaomi".into(),
+            model: "MI 6".into(),
+            device: "sagit".into(),
+            imei: generate_luhn_imei(),
+            android_id,
+            boot_id: uuid::Uuid::new_v4().to_string(),
+            proc_version: format!("Linux 5.4.0-54-generic-{rand_suffix} (android-build@google.com)"),
+            os_release: "10".into(),
+            os_sdk: 29,
+            qimei16: String::new(),
+            qimei36: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct QQPersistedSession {
+    credential: QQCredential,
+    #[serde(default)]
+    device: Option<QQDevice>,
 }
 
 pub struct QQMusicProvider {
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
+    wx_poll_client: reqwest::Client,
     cred: RwLock<QQCredential>,
-    qimei36: RwLock<String>,
+    device: RwLock<QQDevice>,
+    qimei_fetched: AtomicBool,
 }
 
 fn mid_regex() -> &'static Regex {
@@ -63,6 +170,208 @@ fn song_url_regex() -> &'static Regex {
 fn playlist_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"ryqq/playlist/(\d+)").expect("valid qq playlist regex"))
+}
+
+fn ptui_cb_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"ptuiCB\('(\d+)','[^']*','(.*?)','[^']*','(.*?)',\s*'(.*?)'\)")
+            .expect("valid ptuiCB regex")
+    })
+}
+
+fn wx_uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"uuid=([^"&'\s]+)"#).expect("valid wx uuid regex"))
+}
+
+fn wx_poll_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"window\.wx_errcode=(\d+);window\.wx_code='([^']*)'")
+            .expect("valid wx poll regex")
+    })
+}
+
+/// Generate a valid 15-digit IMEI with Luhn check digit (matching `miaosic/providers/qq/device.go`).
+pub fn generate_luhn_imei() -> String {
+    let mut rng = rand::thread_rng();
+    let mut digits = [0u32; 14];
+    let mut sum = 0u32;
+    for (i, slot) in digits.iter_mut().enumerate() {
+        let mut num = rng.gen_range(0..10u32);
+        if (i + 2) % 2 == 0 {
+            num *= 2;
+            if num >= 10 {
+                num = (num % 10) + 1;
+            }
+        }
+        sum += num;
+        *slot = num;
+    }
+    let ctrl = (sum * 9) % 10;
+    let mut out = String::with_capacity(15);
+    for d in digits {
+        out.push(char::from_digit(d % 10, 10).unwrap_or('0'));
+    }
+    out.push(char::from_digit(ctrl, 10).unwrap_or('0'));
+    out
+}
+
+/// Tencent `hash33` used for QQ `ptqrtoken` (seed 0) and `g_tk` (seed 5381).
+pub fn qq_hash33(s: &str, seed: u64) -> i64 {
+    let mut val = seed;
+    for &b in s.as_bytes() {
+        val = val.wrapping_shl(5).wrapping_add(val).wrapping_add(b as u64);
+    }
+    (val & 0x7fff_ffff) as i64
+}
+
+fn md5_hex_parts(parts: &[&str]) -> String {
+    let mut h = Md5::new();
+    for p in parts {
+        h.update(p.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+// ---- Pure-Rust ASN.1 DER RSA Public Key parser + PKCS#1 v1.5 encryption for QIMEI ----
+
+fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    if data.len() < 2 {
+        return None;
+    }
+    let tag = data[0];
+    let len_byte = data[1];
+    let (len, header_len) = if len_byte & 0x80 == 0 {
+        (len_byte as usize, 2usize)
+    } else {
+        let num_bytes = (len_byte & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 || data.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut l = 0usize;
+        for &b in &data[2..2 + num_bytes] {
+            l = (l << 8) | (b as usize);
+        }
+        (l, 2 + num_bytes)
+    };
+    if data.len() < header_len + len {
+        return None;
+    }
+    Some((tag, &data[header_len..header_len + len], &data[header_len + len..]))
+}
+
+pub fn parse_spki_rsa_pubkey(der_b64: &str) -> Result<(BigUint, BigUint)> {
+    let der = BASE64
+        .decode(der_b64.trim())
+        .map_err(|e| MiaosicError::Crypto(format!("invalid QIMEI pubkey base64: {e}")))?;
+    let (tag, outer_seq, _) =
+        read_der_tlv(&der).ok_or_else(|| MiaosicError::Crypto("invalid DER outer seq".into()))?;
+    if tag != 0x30 {
+        return Err(MiaosicError::Crypto("expected DER SEQUENCE".into()));
+    }
+    // Skip AlgorithmIdentifier
+    let (_, _, rest) = read_der_tlv(outer_seq)
+        .ok_or_else(|| MiaosicError::Crypto("missing AlgorithmIdentifier".into()))?;
+    // Read BIT STRING
+    let (bs_tag, bit_str, _) =
+        read_der_tlv(rest).ok_or_else(|| MiaosicError::Crypto("missing BIT STRING".into()))?;
+    if bs_tag != 0x03 || bit_str.is_empty() {
+        return Err(MiaosicError::Crypto("invalid BIT STRING".into()));
+    }
+    let (rsa_tag, rsa_seq, _) = read_der_tlv(&bit_str[1..])
+        .ok_or_else(|| MiaosicError::Crypto("invalid RSAPublicKey seq".into()))?;
+    if rsa_tag != 0x30 {
+        return Err(MiaosicError::Crypto("expected RSAPublicKey SEQUENCE".into()));
+    }
+    let (n_tag, n_bytes, rest2) =
+        read_der_tlv(rsa_seq).ok_or_else(|| MiaosicError::Crypto("missing RSA modulus".into()))?;
+    let (e_tag, e_bytes, _) =
+        read_der_tlv(rest2).ok_or_else(|| MiaosicError::Crypto("missing RSA exponent".into()))?;
+    if n_tag != 0x02 || e_tag != 0x02 {
+        return Err(MiaosicError::Crypto("expected INTEGER for RSA n/e".into()));
+    }
+    let n = BigUint::from_bytes_be(n_bytes);
+    let e = BigUint::from_bytes_be(e_bytes);
+    Ok((n, e))
+}
+
+/// Standard RFC 8017 RSAES-PKCS1-v1_5 public-key encryption (no external `rsa` crate needed).
+pub fn rsa_pkcs1_v15_encrypt(plaintext: &[u8], der_b64: &str) -> Result<Vec<u8>> {
+    let (n, e) = parse_spki_rsa_pubkey(der_b64)?;
+    let k = ((n.bits() + 7) / 8) as usize;
+    if plaintext.len() + 11 > k {
+        return Err(MiaosicError::Crypto("plaintext too long for RSA key".into()));
+    }
+    let ps_len = k - plaintext.len() - 3;
+    let mut em = Vec::with_capacity(k);
+    em.push(0x00);
+    em.push(0x02);
+    let mut rng = rand::thread_rng();
+    for _ in 0..ps_len {
+        let mut b = 0u8;
+        while b == 0 {
+            b = rng.gen();
+        }
+        em.push(b);
+    }
+    em.push(0x00);
+    em.extend_from_slice(plaintext);
+
+    let m = BigUint::from_bytes_be(&em);
+    let c = m.modpow(&e, &n);
+    let mut out = c.to_bytes_be();
+    if out.len() < k {
+        let mut padded = vec![0u8; k - out.len()];
+        padded.extend_from_slice(&out);
+        out = padded;
+    }
+    Ok(out)
+}
+
+pub fn qimei_aes_cbc_encrypt(key_16: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    if key_16.len() != 16 {
+        return Err(MiaosicError::Crypto("AES-128 key must be 16 bytes".into()));
+    }
+    let mut buf = vec![0u8; plaintext.len() + 16];
+    buf[..plaintext.len()].copy_from_slice(plaintext);
+    let ct = Aes128CbcEnc::new_from_slices(key_16, key_16)
+        .map_err(|e| MiaosicError::Crypto(format!("AES init failed: {e}")))?
+        .encrypt_padded_mut::<Pkcs7>(&mut buf, plaintext.len())
+        .map_err(|e| MiaosicError::Crypto(format!("AES encrypt failed: {e}")))?;
+    Ok(ct.to_vec())
+}
+
+fn qimei_random_beacon_id() -> String {
+    let mut rng = rand::thread_rng();
+    let time_month = format!("{}-01", chrono::Utc::now().format("%Y-%m"));
+    let rand1: u32 = rng.gen_range(100_000..1_000_000);
+    let rand2: u32 = rng.gen_range(100_000_000..1_000_000_000);
+
+    let mut parts = Vec::with_capacity(40);
+    for i in 1..=40 {
+        match i {
+            1 | 2 | 13 | 14 | 17 | 18 | 21 | 22 | 25 | 26 | 29 | 30 | 33 | 34 | 37 | 38 => {
+                parts.push(format!("k{i}:{time_month}{rand1}.{rand2}"));
+            }
+            3 => parts.push("k3:0000000000000000".into()),
+            4 => {
+                let mut buf = [0u8; 8];
+                rng.fill(&mut buf);
+                parts.push(format!("k4:{}", hex::encode(buf)));
+            }
+            _ => parts.push(format!("k{i}:{}", rng.gen_range(0..10_000u32))),
+        }
+    }
+    parts.join(";")
+}
+
+fn random_hex(len: usize) -> String {
+    let mut rng = rand::thread_rng();
+    (0..len)
+        .map(|_| format!("{:x}", rng.gen_range(0..16u8)))
+        .collect()
 }
 
 /// Native Rust port of QQ Music `zzb` request signing (compatible with miaosic/providers/qq).
@@ -114,11 +423,34 @@ fn random_search_id() -> String {
     (t + n + r).to_string()
 }
 
-fn random_guid() -> String {
-    let mut rng = rand::thread_rng();
-    (0..32)
-        .map(|_| format!("{:x}", rng.gen_range(0..16u8)))
-        .collect()
+fn extract_set_cookie(resp: &reqwest::Response, target_name: &str) -> Option<String> {
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                if let Some((k, v)) = first.trim().split_once('=') {
+                    if k.trim() == target_name && !v.trim().is_empty() {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn collect_set_cookies_header(resp: &reqwest::Response) -> String {
+    let mut pairs = Vec::new();
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                let trimmed = first.trim();
+                if !trimmed.is_empty() {
+                    pairs.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    pairs.join("; ")
 }
 
 impl Default for QQMusicProvider {
@@ -134,10 +466,562 @@ impl QQMusicProvider {
             .user_agent(QQ_UA)
             .build()
             .expect("build qq reqwest client");
+        let no_redirect_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .user_agent(QQ_UA)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("build qq no-redirect client");
+        let wx_poll_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .user_agent(QQ_UA)
+            .build()
+            .expect("build qq wx poll client");
         Self {
             client,
+            no_redirect_client,
+            wx_poll_client,
             cred: RwLock::new(QQCredential::default()),
-            qimei36: RwLock::new(DEFAULT_QIMEI36.to_string()),
+            device: RwLock::new(QQDevice::generate()),
+            qimei_fetched: AtomicBool::new(false),
+        }
+    }
+
+    pub fn current_qimei36(&self) -> String {
+        let dev = self.device.read();
+        if !dev.qimei36.is_empty() {
+            dev.qimei36.clone()
+        } else {
+            DEFAULT_QIMEI36.to_string()
+        }
+    }
+
+    /// Dynamically fetch a fresh Tencent QIMEI (`q16`/`q36`) via RSA + AES-128-CBC hybrid encryption.
+    pub async fn fetch_dynamic_qimei(&self) -> Result<(String, String)> {
+        let device = self.device.read().clone();
+        let uptime_offset = rand::thread_rng().gen_range(60..14_400i64);
+        let uptime = (chrono::Utc::now() - chrono::Duration::seconds(uptime_offset))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+
+        let reserved = serde_json::json!({
+            "harmony": "0",
+            "clone": "0",
+            "containe": "",
+            "oz": "UhYmelwouA+V2nPWbOvLTgN2/m8jwGB+yUB5v9tysQg=",
+            "oo": "Xecjt+9S1+f8Pz2VLSxgpw==",
+            "kelong": "0",
+            "uptimes": uptime,
+            "multiUser": "0",
+            "bod": device.brand,
+            "dv": device.device,
+            "firstLevel": "",
+            "manufact": device.brand,
+            "name": device.model,
+            "host": "se.infra",
+            "kernel": device.proc_version,
+        });
+
+        let payload = serde_json::json!({
+            "androidId": device.android_id,
+            "platformId": 1,
+            "appKey": QIMEI_APP_KEY,
+            "appVersion": QQ_VERSION_STR,
+            "beaconIdSrc": qimei_random_beacon_id(),
+            "brand": device.brand,
+            "channelId": "10003505",
+            "cid": "",
+            "imei": device.imei,
+            "imsi": "",
+            "mac": "",
+            "model": device.model,
+            "networkType": "unknown",
+            "oaid": "",
+            "osVersion": format!("Android {},level {}", device.os_release, device.os_sdk),
+            "qimei": "",
+            "qimei36": "",
+            "sdkVersion": QQ_VERSION_STR,
+            "targetSdkVersion": "33",
+            "audit": "",
+            "userId": "{}",
+            "packageId": "com.tencent.qqmusic",
+            "deviceType": "Phone",
+            "sdkName": "",
+            "reserved": reserved.to_string(),
+        });
+
+        let crypt_key = random_hex(16);
+        let nonce = random_hex(16);
+        let ts_ms = chrono::Utc::now().timestamp_millis();
+        let ts_ms_str = ts_ms.to_string();
+        let ts_sec_str = (ts_ms / 1000).to_string();
+
+        let rsa_key = rsa_pkcs1_v15_encrypt(crypt_key.as_bytes(), QIMEI_PUBLIC_KEY_B64)?;
+        let key_b64 = BASE64.encode(rsa_key);
+
+        let payload_bytes = serde_json::to_vec(&payload)?;
+        let aes_params = qimei_aes_cbc_encrypt(crypt_key.as_bytes(), &payload_bytes)?;
+        let params_b64 = BASE64.encode(aes_params);
+
+        let extra = format!(r#"{{"appKey":"{QIMEI_APP_KEY}"}}"#);
+        let sign = md5_hex_parts(&[
+            &key_b64,
+            &params_b64,
+            &ts_ms_str,
+            &nonce,
+            QIMEI_SECRET,
+            &extra,
+        ]);
+        let header_sign = md5_hex_parts(&[
+            "qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH",
+            &ts_sec_str,
+        ]);
+
+        let body = serde_json::json!({
+            "app": 0,
+            "os": 1,
+            "qimeiParams": {
+                "key": key_b64,
+                "params": params_b64,
+                "time": ts_ms_str,
+                "nonce": nonce,
+                "sign": sign,
+                "extra": extra,
+            }
+        });
+
+        let resp_json: serde_json::Value = self
+            .client
+            .post("https://api.tencentmusic.com/tme/trpc/proxy")
+            .header("method", "GetQimei")
+            .header("service", "trpc.tme_datasvr.qimeiproxy.QimeiProxy")
+            .header("appid", "qimei_qq_android")
+            .header("sign", header_sign)
+            .header("user-agent", "QQMusic")
+            .header("timestamp", ts_sec_str)
+            .header("Content-Type", "application/json")
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let inner_str = resp_json["data"].as_str().unwrap_or_default();
+        let inner: serde_json::Value = serde_json::from_str(inner_str).map_err(|e| {
+            MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("invalid QIMEI inner payload: {e}"),
+            }
+        })?;
+        let q16 = inner["data"]["q16"].as_str().unwrap_or_default().to_string();
+        let q36 = inner["data"]["q36"].as_str().unwrap_or_default().to_string();
+        if q36.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "empty QIMEI36 returned".into(),
+            });
+        }
+        {
+            let mut dev = self.device.write();
+            dev.qimei16 = q16.clone();
+            dev.qimei36 = q36.clone();
+        }
+        tracing::info!(qimei36 = %q36, "Refreshed dynamic QQ Music QIMEI36");
+        Ok((q16, q36))
+    }
+
+    async fn ensure_qimei_once(&self) {
+        if self.qimei_fetched.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if !self.device.read().qimei36.is_empty() {
+            return;
+        }
+        if let Err(err) = self.fetch_dynamic_qimei().await {
+            tracing::debug!(%err, "Dynamic QIMEI fetch failed; using fallback QIMEI36");
+        }
+    }
+
+    /// Refresh QQ Music access token using persisted `refresh_key` and `refresh_token`.
+    pub async fn refresh_token(&self) -> Result<()> {
+        let cred = self.cred.read().clone();
+        if cred.refresh_key.is_empty() || cred.refresh_token.is_empty() || !cred.is_valid() {
+            return Err(MiaosicError::AuthRequired("QQ 音乐缺少 refresh_key / refresh_token".into()));
+        }
+        let musicid: i64 = cred.uin.parse().unwrap_or(0);
+        let data = self
+            .api_request_raw(
+                "music.login.LoginServer",
+                "Login",
+                serde_json::json!({
+                    "refresh_key": cred.refresh_key,
+                    "refresh_token": cred.refresh_token,
+                    "musickey": cred.music_key,
+                    "musicid": musicid,
+                }),
+            )
+            .await?;
+        self.apply_login_response(&data, cred.formatted_login_type())
+    }
+
+    fn apply_login_response(&self, resp: &serde_json::Value, fallback_login_type: i32) -> Result<()> {
+        let d = &resp["data"];
+        let musickey = d["musickey"].as_str().unwrap_or_default().to_string();
+        if musickey.is_empty() {
+            return Err(MiaosicError::AuthRequired("登录接口未返回有效 musickey".into()));
+        }
+        let uin = d["str_musicid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| d["musicid"].as_i64().filter(|&n| n > 0).map(|n| n.to_string()))
+            .unwrap_or_default();
+
+        let mut cred = self.cred.write();
+        cred.uin = uin;
+        cred.music_key = musickey;
+        cred.open_id = d["openid"].as_str().unwrap_or_default().to_string();
+        cred.refresh_token = d["refresh_token"].as_str().unwrap_or_default().to_string();
+        cred.access_token = d["access_token"].as_str().unwrap_or_default().to_string();
+        cred.refresh_key = d["refresh_key"].as_str().unwrap_or_default().to_string();
+        cred.encrypt_uin = d["encryptUin"].as_str().unwrap_or_default().to_string();
+        cred.union_id = d["unionid"].as_str().unwrap_or_default().to_string();
+        cred.expired_at = d["expired_at"].as_i64().unwrap_or(0);
+        let lt = d["loginType"].as_i64().unwrap_or(0) as i32;
+        cred.login_type = if lt != 0 { lt } else { fallback_login_type };
+        cred.created_at = chrono::Utc::now().timestamp();
+        Ok(())
+    }
+
+    async fn exchange_oauth_code(&self, code: &str, login_type: i32) -> Result<QrLoginPollResult> {
+        let (module, method, params) = if login_type == 1 {
+            // WeChat login
+            (
+                "music.login.LoginServer",
+                "Login",
+                serde_json::json!({
+                    "code": code,
+                    "strAppid": WX_APPID,
+                }),
+            )
+        } else {
+            // QQ Connect login
+            (
+                "QQConnectLogin.LoginServer",
+                "QQLogin",
+                serde_json::json!({
+                    "code": code,
+                }),
+            )
+        };
+
+        let data = self.api_request_raw(module, method, params).await?;
+        self.apply_login_response(&data, login_type)?;
+        let uin = self.cred.read().uin.clone();
+        let label = if login_type == 1 { "微信" } else { "QQ" };
+        Ok(QrLoginPollResult {
+            status: QrLoginStatus::Success,
+            message: format!("{label} 扫码登录成功"),
+            nickname: Some(format!("{label} UIN {uin}")),
+        })
+    }
+
+    async fn start_qq_qr(&self) -> Result<QrLoginSession> {
+        let t: f64 = rand::thread_rng().gen();
+        let resp = self
+            .client
+            .get("https://ssl.ptlogin2.qq.com/ptqrshow")
+            .query(&[
+                ("appid", "716027609"),
+                ("e", "2"),
+                ("l", "M"),
+                ("s", "3"),
+                ("d", "72"),
+                ("v", "4"),
+                ("t", &t.to_string()),
+                ("daid", "383"),
+                ("pt_3rd_aid", "100497308"),
+            ])
+            .header("Referer", "https://ssl.ptlogin2.qq.com/")
+            .send()
+            .await?;
+
+        let qrsig = extract_set_cookie(&resp, "qrsig").ok_or_else(|| {
+            MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "获取 QQ 登录二维码失败：未返回 qrsig".into(),
+            }
+        })?;
+        let png_bytes = resp.bytes().await?;
+        if png_bytes.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "QQ 登录二维码图像为空".into(),
+            });
+        }
+        let data_url = format!("data:image/png;base64,{}", BASE64.encode(&png_bytes));
+        Ok(QrLoginSession {
+            provider: self.name().into(),
+            url: String::new(),
+            key: qrsig,
+            channel: Some("qq".into()),
+            image_data_url: Some(data_url),
+        })
+    }
+
+    async fn poll_qq_qr(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        let ptqrtoken = qq_hash33(&session.key, 0).to_string();
+        let action = format!("0-0-{}", chrono::Utc::now().timestamp_millis());
+        let body = self
+            .client
+            .get("https://ssl.ptlogin2.qq.com/ptqrlogin")
+            .query(&[
+                ("u1", "https://graph.qq.com/oauth2.0/login_jump"),
+                ("ptqrtoken", ptqrtoken.as_str()),
+                ("ptredirect", "0"),
+                ("h", "1"),
+                ("t", "1"),
+                ("g", "1"),
+                ("from_ui", "1"),
+                ("ptlang", "2052"),
+                ("action", action.as_str()),
+                ("js_ver", "20102616"),
+                ("js_type", "1"),
+                ("pt_uistyle", "40"),
+                ("aid", "716027609"),
+                ("daid", "383"),
+                ("pt_3rd_aid", "100497308"),
+                ("has_onekey", "1"),
+            ])
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .header("Cookie", format!("qrsig={}", session.key))
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        let Some(caps) = ptui_cb_regex().captures(&body) else {
+            return Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: format!("无法解析 QQ 扫码响应: {}", body.chars().take(80).collect::<String>()),
+                nickname: None,
+            });
+        };
+
+        let code: i32 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(-1);
+        let jump_url = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+        let msg = caps.get(3).map(|m| m.as_str()).unwrap_or_default();
+
+        match code {
+            0 => self.authorize_qq_jump(jump_url).await,
+            66 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: "请使用手机 QQ 扫描二维码".into(),
+                nickname: None,
+            }),
+            67 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Scanned,
+                message: "已扫码，请在手机 QQ 上确认登录".into(),
+                nickname: None,
+            }),
+            65 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Expired,
+                message: "QQ 登录二维码已过期，请重新获取".into(),
+                nickname: None,
+            }),
+            68 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: "已取消 / 拒绝登录".into(),
+                nickname: None,
+            }),
+            _ => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: if msg.is_empty() {
+                    format!("等待确认 ({code})")
+                } else {
+                    msg.to_string()
+                },
+                nickname: None,
+            }),
+        }
+    }
+
+    async fn authorize_qq_jump(&self, jump_url: &str) -> Result<QrLoginPollResult> {
+        let jump_resp = self
+            .no_redirect_client
+            .get(jump_url)
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .send()
+            .await?;
+
+        let p_skey = extract_set_cookie(&jump_resp, "p_skey").ok_or_else(|| {
+            MiaosicError::AuthRequired("QQ OAuth 授权失败：未返回 p_skey".into())
+        })?;
+        let cookies_hdr = collect_set_cookies_header(&jump_resp);
+        let g_tk = qq_hash33(&p_skey, 5381).to_string();
+        let auth_time = chrono::Utc::now().timestamp_millis().to_string();
+        let ui = uuid::Uuid::new_v4().to_string();
+
+        let auth_resp = self
+            .no_redirect_client
+            .post("https://graph.qq.com/oauth2.0/authorize")
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .header("Cookie", cookies_hdr)
+            .form(&[
+                ("response_type", "code"),
+                ("client_id", "100497308"),
+                (
+                    "redirect_uri",
+                    "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
+                ),
+                ("scope", "get_user_info,get_app_friends"),
+                ("state", "state"),
+                ("switch", ""),
+                ("from_ptlogin", "1"),
+                ("src", "1"),
+                ("update_auth", "1"),
+                ("openapi", "1010_1030"),
+                ("g_tk", g_tk.as_str()),
+                ("auth_time", auth_time.as_str()),
+                ("ui", ui.as_str()),
+            ])
+            .send()
+            .await?;
+
+        let location = auth_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let parsed = url::Url::parse(location).map_err(|_| {
+            MiaosicError::AuthRequired("QQ OAuth 授权失败：缺少回调 Location".into())
+        })?;
+        let code = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .ok_or_else(|| MiaosicError::AuthRequired("QQ OAuth 回调未携带 code".into()))?;
+
+        self.exchange_oauth_code(&code, 2).await
+    }
+
+    async fn start_wechat_qr(&self) -> Result<QrLoginSession> {
+        let html = self
+            .client
+            .get("https://open.weixin.qq.com/connect/qrconnect")
+            .query(&[
+                ("appid", WX_APPID),
+                (
+                    "redirect_uri",
+                    "https://y.qq.com/portal/wx_redirect.html?login_type=2&surl=https://y.qq.com/",
+                ),
+                ("response_type", "code"),
+                ("scope", "snsapi_login"),
+                ("state", "STATE"),
+                (
+                    "href",
+                    "https://y.qq.com/mediastyle/music_v17/src/css/popup_wechat.css#wechat_redirect",
+                ),
+            ])
+            .header("Referer", "https://open.weixin.qq.com/connect/qrconnect")
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        let uuid = wx_uuid_regex()
+            .captures(&html)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .ok_or_else(|| MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "获取微信扫码登录 uuid 失败".into(),
+            })?;
+
+        // Also fetch official WeChat QR JPEG image so UI displays the authentic QR directly
+        let img_data_url = match self
+            .client
+            .get(format!("https://open.weixin.qq.com/connect/qrcode/{uuid}"))
+            .header("Referer", "https://open.weixin.qq.com/connect/qrconnect")
+            .send()
+            .await
+        {
+            Ok(resp) => match resp.bytes().await {
+                Ok(b) if !b.is_empty() => Some(format!("data:image/jpeg;base64,{}", BASE64.encode(&b))),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+
+        Ok(QrLoginSession {
+            provider: self.name().into(),
+            url: format!("https://open.weixin.qq.com/connect/confirm?uuid={uuid}"),
+            key: uuid,
+            channel: Some("wechat".into()),
+            image_data_url: img_data_url,
+        })
+    }
+
+    async fn poll_wechat_qr(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        let ts = chrono::Utc::now().timestamp_millis().to_string();
+        let resp = match self
+            .wx_poll_client
+            .get("https://lp.open.weixin.qq.com/connect/l/qrconnect")
+            .query(&[("uuid", session.key.as_str()), ("_", ts.as_str())])
+            .header("Referer", "https://open.weixin.qq.com/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                return Ok(QrLoginPollResult {
+                    status: QrLoginStatus::Pending,
+                    message: "请使用手机微信扫描二维码".into(),
+                    nickname: None,
+                });
+            }
+            Err(e) => return Err(MiaosicError::Http(e)),
+        };
+
+        let body = resp.text().await?;
+        let Some(caps) = wx_poll_regex().captures(&body) else {
+            return Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: "等待微信扫码状态...".into(),
+                nickname: None,
+            });
+        };
+
+        let code: i32 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
+        let wx_code = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+
+        match code {
+            405 => self.exchange_oauth_code(wx_code, 1).await,
+            408 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: "请使用手机微信扫描二维码".into(),
+                nickname: None,
+            }),
+            404 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Scanned,
+                message: "已扫码，请在微信上确认授权登录".into(),
+                nickname: None,
+            }),
+            402 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Expired,
+                message: "微信二维码已过期，请重新获取".into(),
+                nickname: None,
+            }),
+            403 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: "已取消微信授权".into(),
+                nickname: None,
+            }),
+            _ => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: format!("等待确认 (wx_errcode={code})"),
+                nickname: None,
+            }),
         }
     }
 
@@ -147,8 +1031,21 @@ impl QQMusicProvider {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value> {
+        self.ensure_qimei_once().await;
+        if self.cred.read().is_expired() {
+            let _ = self.refresh_token().await;
+        }
+        self.api_request_raw(module, method, params).await
+    }
+
+    async fn api_request_raw(
+        &self,
+        module: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
         let cred = self.cred.read().clone();
-        let qimei = self.qimei36.read().clone();
+        let qimei = self.current_qimei36();
 
         let mut comm = serde_json::json!({
             "ct": "11",
@@ -166,7 +1063,10 @@ impl QQMusicProvider {
         if cred.is_valid() {
             let lt = cred.formatted_login_type().to_string();
             if let Some(obj) = comm.as_object_mut() {
-                obj.insert("authst".into(), serde_json::Value::String(cred.music_key.clone()));
+                obj.insert(
+                    "authst".into(),
+                    serde_json::Value::String(cred.music_key.clone()),
+                );
                 obj.insert("qq".into(), serde_json::Value::String(cred.uin.clone()));
                 obj.insert("tmeLoginType".into(), serde_json::Value::String(lt.clone()));
             }
@@ -266,6 +1166,34 @@ impl QQMusicProvider {
                 "https://y.qq.com/music/photo_new/T002R500x500M000{album_mid}.jpg"
             ))
         }
+    }
+
+    fn decode_lyric_field(raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // 1. Try QRC encrypted hex decryption (crypt=1)
+        if let Ok(decrypted) = decode_qrc_hex(trimmed) {
+            let normalized = normalize_qrc_to_lrc(&decrypted);
+            if !normalized.trim().is_empty() {
+                return Some(normalized);
+            }
+        }
+        // 2. Fallback: Base64-encoded LRC (crypt=0)
+        if let Ok(bytes) = BASE64.decode(trimmed) {
+            if let Ok(s) = String::from_utf8(bytes) {
+                let normalized = normalize_qrc_to_lrc(&s);
+                if !normalized.trim().is_empty() {
+                    return Some(normalized);
+                }
+            }
+        }
+        // 3. Plain text LRC fallback
+        if trimmed.contains('[') {
+            return Some(normalize_qrc_to_lrc(trimmed));
+        }
+        None
     }
 }
 
@@ -392,7 +1320,7 @@ impl MediaProvider for QQMusicProvider {
                     "UrlGetVkey",
                     serde_json::json!({
                         "filename": [filename],
-                        "guid": random_guid(),
+                        "guid": random_hex(32),
                         "songmid": [meta.identifier],
                         "songtype": [0],
                     }),
@@ -430,24 +1358,25 @@ impl MediaProvider for QQMusicProvider {
 
         Err(MiaosicError::ExternalApi {
             provider: self.name().into(),
-            message: "未获取到 QQ 音乐直链（可能需要配置已登录的 QQ 音乐 Cookie 或为 VIP 曲目）".into(),
+            message: "未获取到 QQ 音乐直链（请扫码登录 QQ/微信或配置 Cookie，或曲目为 VIP 专享）".into(),
         })
     }
 
     async fn get_media_lyrics(&self, meta: &MediaMeta) -> Result<Vec<Lyrics>> {
+        // Request encrypted QRC/LRC + translation + romaji (matches miaosic crypt=1)
         let resp = self
             .api_request(
                 "music.musichallSong.PlayLyricInfo",
                 "GetPlayLyricInfo",
                 serde_json::json!({
                     "songMid": meta.identifier,
-                    "crypt": 0,
+                    "crypt": 1,
                     "ct": 11,
                     "cv": QQ_VERSION_CODE,
                     "lrc_t": 0,
-                    "qrc": 0,
+                    "qrc": 1,
                     "qrc_t": 0,
-                    "roma": 0,
+                    "roma": 1,
                     "roma_t": 0,
                     "trans": 1,
                     "trans_t": 0,
@@ -457,24 +1386,28 @@ impl MediaProvider for QQMusicProvider {
             .await?;
 
         let mut out = Vec::new();
-        if let Some(raw_b64) = resp["data"]["lyric"].as_str().filter(|s| !s.is_empty()) {
-            let decoded = BASE64
-                .decode(raw_b64)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| raw_b64.to_string());
-            if !decoded.trim().is_empty() {
-                out.push(parse_lrc_auto_lang(&decoded));
+        if let Some(raw) = resp["data"]["lyric"].as_str() {
+            if let Some(text) = Self::decode_lyric_field(raw) {
+                let parsed = parse_lrc_auto_lang(&text);
+                if !parsed.lines.is_empty() {
+                    out.push(parsed);
+                }
             }
         }
-        if let Some(raw_b64) = resp["data"]["trans"].as_str().filter(|s| !s.is_empty()) {
-            let decoded = BASE64
-                .decode(raw_b64)
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .unwrap_or_else(|| raw_b64.to_string());
-            if !decoded.trim().is_empty() {
-                out.push(parse_lrc("trans", &decoded));
+        if let Some(raw) = resp["data"]["trans"].as_str() {
+            if let Some(text) = Self::decode_lyric_field(raw) {
+                let parsed = parse_lrc("trans", &text);
+                if !parsed.lines.is_empty() {
+                    out.push(parsed);
+                }
+            }
+        }
+        if let Some(raw) = resp["data"]["roma"].as_str() {
+            if let Some(text) = Self::decode_lyric_field(raw) {
+                let parsed = parse_lrc("roma", &text);
+                if !parsed.lines.is_empty() {
+                    out.push(parsed);
+                }
             }
         }
         Ok(out)
@@ -561,24 +1494,57 @@ impl MediaProvider for QQMusicProvider {
         })
     }
 
+    fn supports_qr_login(&self) -> bool {
+        true
+    }
+
+    fn qr_login_channels(&self) -> Vec<String> {
+        vec!["qq".into(), "wechat".into()]
+    }
+
     fn supports_cookie(&self) -> bool {
         true
     }
 
     async fn auth_status(&self) -> ProviderAuthStatus {
         let cred = self.cred.read().clone();
+        let nickname = if cred.is_valid() {
+            let kind = if cred.formatted_login_type() == 1 {
+                "微信"
+            } else {
+                "QQ"
+            };
+            Some(format!("{kind} UIN {}", cred.uin))
+        } else {
+            None
+        };
         ProviderAuthStatus {
             provider: self.name().into(),
             display_name: self.display_name().into(),
-            supports_qr_login: false,
+            supports_qr_login: true,
+            qr_channels: self.qr_login_channels(),
             supports_cookie: true,
             supports_video: false,
             logged_in: cred.is_valid(),
-            nickname: if cred.is_valid() {
-                Some(format!("UIN {}", cred.uin))
-            } else {
-                None
-            },
+            nickname,
+        }
+    }
+
+    async fn qr_login_start(&self) -> Result<QrLoginSession> {
+        self.start_qq_qr().await
+    }
+
+    async fn qr_login_start_channel(&self, channel: Option<&str>) -> Result<QrLoginSession> {
+        match channel.unwrap_or("qq") {
+            "wechat" | "wx" => self.start_wechat_qr().await,
+            _ => self.start_qq_qr().await,
+        }
+    }
+
+    async fn qr_login_poll(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        match session.channel.as_deref().unwrap_or("qq") {
+            "wechat" | "wx" => self.poll_wechat_qr(session).await,
+            _ => self.poll_qq_qr(session).await,
         }
     }
 
@@ -613,14 +1579,26 @@ impl MediaProvider for QQMusicProvider {
     }
 
     fn save_session(&self) -> Option<String> {
-        let cred = self.cred.read();
-        if !cred.is_valid() {
+        let cred = self.cred.read().clone();
+        let dev = self.device.read().clone();
+        if !cred.is_valid() && dev.qimei36.is_empty() {
             return None;
         }
-        serde_json::to_string(&*cred).ok()
+        let persisted = QQPersistedSession {
+            credential: cred,
+            device: Some(dev),
+        };
+        serde_json::to_string(&persisted).ok()
     }
 
     fn restore_session(&self, session: &str) -> Result<()> {
+        if let Ok(parsed) = serde_json::from_str::<QQPersistedSession>(session) {
+            *self.cred.write() = parsed.credential;
+            if let Some(dev) = parsed.device {
+                *self.device.write() = dev;
+            }
+            return Ok(());
+        }
         if let Ok(parsed) = serde_json::from_str::<QQCredential>(session) {
             *self.cred.write() = parsed;
             return Ok(());
@@ -651,6 +1629,42 @@ mod tests {
         assert!(!sig.contains('+'));
         assert!(!sig.contains('='));
         assert!(sig.len() >= 30);
+    }
+
+    #[test]
+    fn qq_hash33_and_qimei_crypto_work() {
+        assert_eq!(qq_hash33("ab", 0), 3299);
+        assert_eq!(qq_hash33("a", 5381), 177670);
+        assert_eq!(qq_hash33("test_qrsig", 0), 850386917);
+
+        let (n, e) = parse_spki_rsa_pubkey(QIMEI_PUBLIC_KEY_B64).expect("parse QIMEI pubkey");
+        assert_eq!(n.bits(), 1024);
+        assert_eq!(e, BigUint::from(65537u32));
+
+        let encrypted =
+            rsa_pkcs1_v15_encrypt(b"0123456789abcdef", QIMEI_PUBLIC_KEY_B64).expect("rsa enc");
+        assert_eq!(encrypted.len(), 128);
+
+        let aes_ct = qimei_aes_cbc_encrypt(b"0123456789abcdef", br#"{"androidId":"abc"}"#)
+            .expect("aes enc");
+        assert_eq!(aes_ct.len() % 16, 0);
+        assert!(!aes_ct.is_empty());
+
+        let imei = generate_luhn_imei();
+        assert_eq!(imei.len(), 15);
+        assert!(imei.chars().all(|c| c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn decodes_encrypted_qrc_and_base64_lyrics() {
+        let sample = "[00:01.00]第一句\n[00:04.20]第二句";
+        let qrc_hex = crate::providers::qq_qrc::encode_qrc_hex(sample);
+        let decoded = QQMusicProvider::decode_lyric_field(&qrc_hex).expect("decode qrc");
+        assert_eq!(decoded, sample);
+
+        let b64 = BASE64.encode(sample);
+        let decoded_b64 = QQMusicProvider::decode_lyric_field(&b64).expect("decode b64");
+        assert_eq!(decoded_b64, sample);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use firefly_core::config::{AppConfig, PlayOrderMode};
 use firefly_core::event::EngineEvent;
 use firefly_core::model::{BlacklistKind, PlaybackMode};
 use firefly_core::FireflyEngine;
+use firefly_liveroom::SavedRoomProfile;
 use firefly_miaosic::{MediaInfo, QrLoginSession};
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -90,6 +91,14 @@ struct CookieBody {
 #[derive(Debug, Deserialize)]
 struct ProviderBody {
     provider: String,
+    #[serde(default)]
+    channel: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeMpvBody {
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +140,8 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/playlists/add_media", post(api_add_media_to_playlist))
         .route("/api/audio/devices", get(api_audio_devices))
         .route("/api/audio/device", post(api_set_audio_device))
+        .route("/api/audio/probe_mpv", post(api_probe_mpv))
+        .route("/api/system/check_update", get(api_check_update))
         .route("/api/local/rescan", post(api_rescan_local))
         .route("/api/player/next", post(api_play_next))
         .route("/api/player/toggle_pause", post(api_toggle_pause))
@@ -143,6 +154,9 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/blacklist/remove", post(api_remove_blacklist))
         .route("/api/room/connect", post(api_connect_room))
         .route("/api/room/disconnect", post(api_disconnect_room))
+        .route("/api/rooms/connect", post(api_connect_room_profile))
+        .route("/api/rooms/disconnect", post(api_disconnect_room_slot))
+        .route("/api/rooms/remove", post(api_remove_room_profile))
         .route("/api/room/mock_danmaku", post(api_mock_danmaku))
         .route("/api/auth/statuses", get(api_auth_statuses))
         .route("/api/auth/qr_start", post(api_qr_start))
@@ -495,6 +509,17 @@ async fn api_set_audio_device(
     StatusCode::NO_CONTENT
 }
 
+async fn api_probe_mpv(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<ProbeMpvBody>,
+) -> impl IntoResponse {
+    Json(engine.probe_mpv(body.path.as_deref()))
+}
+
+async fn api_check_update(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    Json(engine.check_for_updates().await)
+}
+
 async fn api_rescan_local(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     let count = engine.rescan_local_library();
     Json(serde_json::json!({ "dirs": count }))
@@ -598,6 +623,30 @@ async fn api_disconnect_room(State(engine): State<Arc<FireflyEngine>>) -> impl I
     StatusCode::NO_CONTENT
 }
 
+async fn api_connect_room_profile(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(profile): Json<SavedRoomProfile>,
+) -> impl IntoResponse {
+    engine.connect_room_profile(profile);
+    StatusCode::NO_CONTENT
+}
+
+async fn api_disconnect_room_slot(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    engine.disconnect_room_slot(&body.id);
+    StatusCode::NO_CONTENT
+}
+
+async fn api_remove_room_profile(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    engine.remove_room_profile(&body.id);
+    StatusCode::NO_CONTENT
+}
+
 async fn api_mock_danmaku(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<MockDanmakuBody>,
@@ -614,7 +663,10 @@ async fn api_qr_start(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<ProviderBody>,
 ) -> impl IntoResponse {
-    match engine.qr_login_start(&body.provider).await {
+    match engine
+        .qr_login_start_channel(&body.provider, body.channel.as_deref())
+        .await
+    {
         Ok(sess) => (StatusCode::OK, Json(sess)).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,

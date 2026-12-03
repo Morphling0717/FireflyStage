@@ -38,9 +38,10 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 url = "2.5"
 urlencoding = "2.1"
 
-# Crypto & compression (NetEase WEAPI, QQ Sign, Bilibili WBI & Danmaku)
+# Crypto & compression (NetEase WEAPI, QQ Sign/QIMEI/QRC, Bilibili WBI/OpenBLive & Danmaku)
 md-5 = "0.10"
 sha2 = "0.10"
+hmac = "0.12"
 aes = "0.8"
 cbc = "0.1"
 hex = "0.4"

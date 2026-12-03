@@ -106,11 +106,16 @@ pub struct Playlist {
     pub meta: MediaMeta,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QrLoginSession {
     pub provider: String,
     pub url: String,
     pub key: String,
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// Optional inline QR PNG/JPEG data URI (e.g. QQ ptqrshow direct PNG)
+    #[serde(default)]
+    pub image_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +140,9 @@ pub struct ProviderAuthStatus {
     pub provider: String,
     pub display_name: String,
     pub supports_qr_login: bool,
+    /// Available QR login channels (e.g. `["qq", "wechat"]` for QQ Music)
+    #[serde(default)]
+    pub qr_channels: Vec<String>,
     pub supports_cookie: bool,
     pub supports_video: bool,
     pub logged_in: bool,
@@ -192,6 +200,14 @@ pub trait MediaProvider: Send + Sync {
         false
     }
 
+    fn qr_login_channels(&self) -> Vec<String> {
+        if self.supports_qr_login() {
+            vec!["default".into()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn supports_cookie(&self) -> bool {
         false
     }
@@ -201,6 +217,7 @@ pub trait MediaProvider: Send + Sync {
             provider: self.name().to_string(),
             display_name: self.display_name().to_string(),
             supports_qr_login: self.supports_qr_login(),
+            qr_channels: self.qr_login_channels(),
             supports_cookie: self.supports_cookie(),
             supports_video: self.supports_video(),
             logged_in: false,
@@ -210,6 +227,10 @@ pub trait MediaProvider: Send + Sync {
 
     async fn qr_login_start(&self) -> Result<QrLoginSession> {
         Err(MiaosicError::NotSupported(self.name().to_string()))
+    }
+
+    async fn qr_login_start_channel(&self, _channel: Option<&str>) -> Result<QrLoginSession> {
+        self.qr_login_start().await
     }
 
     async fn qr_login_poll(&self, _session: &QrLoginSession) -> Result<QrLoginPollResult> {

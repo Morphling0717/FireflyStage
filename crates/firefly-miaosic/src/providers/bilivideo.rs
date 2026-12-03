@@ -665,6 +665,7 @@ impl MediaProvider for BilibiliVideoProvider {
             provider: self.name().into(),
             display_name: self.display_name().into(),
             supports_qr_login: true,
+            qr_channels: vec!["default".into()],
             supports_cookie: true,
             supports_video: true,
             logged_in: false,
@@ -718,6 +719,8 @@ impl MediaProvider for BilibiliVideoProvider {
                 .as_str()
                 .unwrap_or_default()
                 .into(),
+            channel: None,
+            image_data_url: None,
         })
     }
 

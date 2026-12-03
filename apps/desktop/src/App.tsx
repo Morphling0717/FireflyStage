@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { Download, ExternalLink, Sparkles, X } from "lucide-react";
 import { fireflyApi } from "./api/bridge";
 import { OverlayStudio } from "./components/OverlayStudio";
 import { RoomAccountPanel } from "./components/RoomAccountPanel";
@@ -6,12 +7,16 @@ import { RulesPanel } from "./components/RulesPanel";
 import { SearchRequestPanel } from "./components/SearchRequestPanel";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { StageDashboard } from "./components/StageDashboard";
-import type { EngineEvent, StageSnapshot, ToastNotice } from "./types";
+import type { EngineEvent, StageSnapshot, ToastNotice, UpdateCheckResult } from "./types";
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("stage");
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+  const [updateModal, setUpdateModal] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const snapshotRef = useRef<StageSnapshot | null>(null);
+  snapshotRef.current = snapshot;
 
   useEffect(() => {
     let mounted = true;
@@ -71,8 +76,14 @@ export const App: React.FC = () => {
               : prev,
           );
           break;
+        case "rooms_updated":
+          setSnapshot((prev) => (prev ? { ...prev, rooms: ev.data } : prev));
+          break;
         case "config_updated":
           setSnapshot((prev) => (prev ? { ...prev, config: ev.data } : prev));
+          break;
+        case "update_checked":
+          setSnapshot((prev) => (prev ? { ...prev, last_update_check: ev.data } : prev));
           break;
         case "toast":
           setToasts((prev) => [...prev.slice(-3), ev.data]);
@@ -88,6 +99,52 @@ export const App: React.FC = () => {
       unsub();
     };
   }, []);
+
+  // Streamer convenience keyboard shortcuts (inactive while typing in input/textarea/select)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+        return;
+      }
+      const snap = snapshotRef.current;
+      if (!snap) return;
+
+      if (e.code === "Space" && !e.altKey && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        if (snap.now_playing) {
+          fireflyApi.togglePause();
+        } else {
+          fireflyApi.playNext();
+        }
+      } else if (e.altKey && e.code === "ArrowRight") {
+        e.preventDefault();
+        fireflyApi.playNext();
+      } else if (e.altKey && e.code === "ArrowUp") {
+        e.preventDefault();
+        fireflyApi.setVolume(Math.min(1, snap.config.volume + 0.05));
+      } else if (e.altKey && e.code === "ArrowDown") {
+        e.preventDefault();
+        fireflyApi.setVolume(Math.max(0, snap.config.volume - 0.05));
+      } else if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        fireflyApi.setMuted(!snap.config.muted);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await fireflyApi.checkForUpdates();
+      setUpdateModal(res);
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
 
   if (!snapshot) {
     return (
@@ -105,8 +162,13 @@ export const App: React.FC = () => {
         onSelect={setTab}
         roomState={snapshot.room_state}
         roomId={snapshot.room_id}
+        rooms={snapshot.rooms ?? []}
         queueCount={snapshot.queue.length}
         serverPort={snapshot.config.server_port}
+        audioBackend={snapshot.active_audio_backend}
+        lastUpdate={snapshot.last_update_check}
+        checkingUpdate={checkingUpdate}
+        onCheckUpdate={handleCheckUpdate}
       />
 
       <main className="relative min-w-0 flex-1 overflow-hidden">
@@ -114,7 +176,9 @@ export const App: React.FC = () => {
         {tab === "search" && <SearchRequestPanel snapshot={snapshot} />}
         {tab === "overlay" && <OverlayStudio snapshot={snapshot} />}
         {tab === "room" && <RoomAccountPanel snapshot={snapshot} />}
-        {tab === "rules" && <RulesPanel snapshot={snapshot} />}
+        {tab === "rules" && (
+          <RulesPanel snapshot={snapshot} onCheckUpdate={handleCheckUpdate} checkingUpdate={checkingUpdate} />
+        )}
 
         {/* Floating Toast Stack */}
         {toasts.length > 0 && (
@@ -122,22 +186,84 @@ export const App: React.FC = () => {
             {toasts.map((t) => {
               const tone =
                 t.level === "error"
-                  ? "border-rose-400/40 bg-rose-950/85 text-rose-100"
+                  ? "border-rose-400/40 bg-rose-950/88 text-rose-100"
                   : t.level === "warning"
-                  ? "border-amber-400/40 bg-amber-950/85 text-amber-100"
+                  ? "border-amber-400/40 bg-amber-950/88 text-amber-100"
                   : t.level === "success"
-                  ? "border-emerald-400/40 bg-emerald-950/85 text-emerald-100"
-                  : "border-sky-400/35 bg-slate-900/90 text-slate-100";
+                  ? "border-emerald-400/40 bg-emerald-950/88 text-emerald-100"
+                  : "border-sky-400/35 bg-slate-900/92 text-slate-100";
               return (
                 <div
                   key={t.id}
-                  className={`rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-xl ${tone}`}
+                  className={`animate-toast-in rounded-2xl border px-4 py-3 shadow-2xl backdrop-blur-xl ${tone}`}
                 >
                   <div className="text-xs font-semibold">{t.title}</div>
                   {t.detail && <div className="mt-0.5 truncate text-[11px] opacity-85">{t.detail}</div>}
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {/* GitHub Release Update Modal */}
+        {updateModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+            <div className="glass-panel animate-toast-in w-full max-w-md rounded-3xl p-6">
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-amber-300/30 bg-amber-400/15 text-amber-300">
+                    <Sparkles className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-white">
+                      {updateModal.has_update ? "发现 FireflyStage 新版本" : "版本更新检查"}
+                    </h3>
+                    <p className="text-xs text-slate-400">{updateModal.status_message}</p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setUpdateModal(null)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              {updateModal.release_notes && (
+                <div className="mt-4 max-h-52 overflow-y-auto rounded-2xl border border-white/10 bg-black/35 p-3 text-xs whitespace-pre-wrap text-slate-300">
+                  {updateModal.release_notes}
+                </div>
+              )}
+
+              <div className="mt-5 flex items-center justify-end gap-2">
+                {updateModal.html_url && (
+                  <a
+                    href={updateModal.html_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-200 hover:bg-white/10"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" /> Release 页面
+                  </a>
+                )}
+                {updateModal.has_update && updateModal.asset_download_url && (
+                  <a
+                    href={updateModal.asset_download_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                  >
+                    <Download className="h-3.5 w-3.5" /> 下载 Windows 安装包
+                  </a>
+                )}
+                <button
+                  onClick={() => setUpdateModal(null)}
+                  className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-300 hover:bg-white/10"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
           </div>
         )}
       </main>

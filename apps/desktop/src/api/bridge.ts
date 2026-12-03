@@ -7,6 +7,7 @@ import type {
   BlacklistKind,
   EngineEvent,
   MediaInfo,
+  MpvProbeResult,
   PlaybackMode,
   PlayOrderMode,
   ProviderAuthStatus,
@@ -14,7 +15,9 @@ import type {
   QrLoginSession,
   QueueItem,
   SavedPlaylist,
+  SavedRoomProfile,
   StageSnapshot,
+  UpdateCheckResult,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -211,6 +214,30 @@ export const fireflyApi = {
     await apiJson("/api/room/disconnect", { method: "POST" });
   },
 
+  async connectRoomProfile(profile: SavedRoomProfile): Promise<void> {
+    if (isTauriRuntime()) return invoke("connect_room_profile", { profile });
+    await apiJson("/api/rooms/connect", {
+      method: "POST",
+      body: JSON.stringify(profile),
+    });
+  },
+
+  async disconnectRoomSlot(slotId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("disconnect_room_slot", { slotId });
+    await apiJson("/api/rooms/disconnect", {
+      method: "POST",
+      body: JSON.stringify({ id: slotId }),
+    });
+  },
+
+  async removeRoomProfile(slotId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("remove_room_profile", { slotId });
+    await apiJson("/api/rooms/remove", {
+      method: "POST",
+      body: JSON.stringify({ id: slotId }),
+    });
+  },
+
   async injectMockDanmaku(
     username: string,
     isAdmin: boolean,
@@ -236,11 +263,13 @@ export const fireflyApi = {
     return apiJson<ProviderAuthStatus[]>("/api/auth/statuses");
   },
 
-  async qrLoginStart(provider: string): Promise<QrLoginSession> {
-    if (isTauriRuntime()) return invoke<QrLoginSession>("qr_login_start", { provider });
+  async qrLoginStart(provider: string, channel?: string): Promise<QrLoginSession> {
+    if (isTauriRuntime()) {
+      return invoke<QrLoginSession>("qr_login_start", { provider, channel: channel ?? null });
+    }
     return apiJson<QrLoginSession>("/api/auth/qr_start", {
       method: "POST",
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify({ provider, channel: channel ?? null }),
     });
   },
 
@@ -354,6 +383,19 @@ export const fireflyApi = {
       method: "POST",
       body: JSON.stringify({ playlist_id: playlistId, media }),
     });
+  },
+
+  async probeMpv(path?: string): Promise<MpvProbeResult> {
+    if (isTauriRuntime()) return invoke<MpvProbeResult>("probe_mpv", { path: path ?? null });
+    return apiJson<MpvProbeResult>("/api/audio/probe_mpv", {
+      method: "POST",
+      body: JSON.stringify({ path: path ?? null }),
+    });
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) return invoke<UpdateCheckResult>("check_for_updates");
+    return apiJson<UpdateCheckResult>("/api/system/check_update");
   },
 
   subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {

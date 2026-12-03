@@ -1,5 +1,44 @@
+use firefly_liveroom::SavedRoomProfile;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBackendKind {
+    #[default]
+    NativeRodio,
+    MpvIpc,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct LoudnessConfig {
+    pub enabled: bool,
+    /// Target integrated loudness in LUFS (streaming standard: -14.0 LUFS)
+    pub target_lufs: f32,
+    /// Minimum attenuation floor in dB
+    pub min_gain_db: f32,
+    /// Maximum boost ceiling in dB
+    pub max_gain_db: f32,
+}
+
+impl Default for LoudnessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_lufs: -14.0,
+            min_gain_db: -12.0,
+            max_gain_db: 6.0,
+        }
+    }
+}
+
+fn default_mpv_path() -> String {
+    "mpv".to_string()
+}
+
+fn default_font_scale() -> f32 {
+    1.0
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -229,7 +268,7 @@ impl Default for QiegeConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayConfig {
-    /// Visual preset: "firefly" | "glass" | "vinyl" | "cyber"
+    /// Visual preset: "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | "bar"
     pub theme: String,
     pub opacity: f32,
     pub scale: f32,
@@ -242,6 +281,10 @@ pub struct OverlayConfig {
     pub show_requester: bool,
     /// Video stage layout: "fullscreen" | "card" | "pip"
     pub video_layout: String,
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
 }
 
 impl Default for OverlayConfig {
@@ -258,6 +301,8 @@ impl Default for OverlayConfig {
             max_visible_queue: 5,
             show_requester: true,
             video_layout: "card".into(),
+            font_scale: 1.0,
+            enable_animations: true,
         }
     }
 }
@@ -304,6 +349,27 @@ pub struct AppConfig {
     pub use_idle_playlist: bool,
     pub play_next_on_error: bool,
     pub local_music_dirs: Vec<String>,
+    /// Multi-room saved profiles (supports concurrent Direct WSS & OpenBLive identity codes)
+    #[serde(default)]
+    pub saved_rooms: Vec<SavedRoomProfile>,
+    /// Audio playback backend (`native_rodio` zero-dep default, or external `mpv_ipc`)
+    #[serde(default)]
+    pub audio_backend: AudioBackendKind,
+    /// Executable path for external `mpv` backend
+    #[serde(default = "default_mpv_path")]
+    pub mpv_path: String,
+    /// Optional extra CLI arguments passed to `mpv`
+    #[serde(default)]
+    pub mpv_extra_args: String,
+    /// EBU R128 loudness normalization settings
+    #[serde(default)]
+    pub loudness: LoudnessConfig,
+    /// Enable Windows SMTC / OS media transport controls
+    #[serde(default = "default_true")]
+    pub smtc_enabled: bool,
+    /// Automatically check GitHub Releases on startup
+    #[serde(default = "default_true")]
+    pub auto_check_updates: bool,
     pub diange: DiangeConfig,
     pub qiege: QiegeConfig,
     #[serde(default)]
@@ -329,6 +395,13 @@ impl Default for AppConfig {
             use_idle_playlist: true,
             play_next_on_error: true,
             local_music_dirs: Vec::new(),
+            saved_rooms: Vec::new(),
+            audio_backend: AudioBackendKind::NativeRodio,
+            mpv_path: default_mpv_path(),
+            mpv_extra_args: String::new(),
+            loudness: LoudnessConfig::default(),
+            smtc_enabled: true,
+            auto_check_updates: true,
             diange: DiangeConfig::default(),
             qiege: QiegeConfig::default(),
             yinliang: YinliangConfig::default(),

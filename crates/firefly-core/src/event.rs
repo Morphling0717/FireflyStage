@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::model::{NowPlaying, PlayerStatus, QueueItem, StageSnapshot, ToastNotice};
-use firefly_liveroom::{ConnectionState, DanmakuMessage};
+use crate::updater::UpdateCheckResult;
+use firefly_liveroom::{ConnectionState, DanmakuMessage, RoomStatusInfo};
 use firefly_miaosic::{LyricContext, LyricLine};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -24,7 +25,9 @@ pub enum EngineEvent {
         state: ConnectionState,
         message: Option<String>,
     },
+    RoomsUpdated(Vec<RoomStatusInfo>),
     ConfigUpdated(AppConfig),
+    UpdateChecked(UpdateCheckResult),
     Toast(ToastNotice),
 }
 

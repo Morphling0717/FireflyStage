@@ -90,5 +90,36 @@
 
 #### 尚未完成（留待 Windows 真机联调）
 - **尚未进行 8 个在线音源真实公网 API 联调**（各平台随时可能调整风控 Header、签名参数或返回字段）。
-- **尚未进行真实 B 站直播间 WSS 挂机测试**。
-- **尚未在 Windows 真实环境中验证 WebView2 `<video>` 播放、WASAPI 虚拟声卡热切换、系统托盘行为与 NSIS 安装包安装体验**。
+- **尚未进行真实 B 站直播间 WSS / OpenBLive 挂机测试**。
+- **尚未在 Windows 真实环境中验证 WebView2 `<video>` 播放、WASAPI 虚拟声卡热切换、SMTC 系统媒体键、系统托盘行为与 NSIS 安装包安装体验**。
+
+---
+
+## 2026-12-03 — P1 & P2 进阶特性全量落地
+
+在 Windows 开发环境就绪后，提前完成了交接手册中全部 P1 与 P2 工程特性（发版 Tag 留待真机联调后触发）：
+
+### 一、P1 — `AynaLivePlayer + miaosic` 进阶能力全补齐
+1. **QQ 音乐深度增强（`crates/firefly-miaosic/src/providers/qq.rs`、`qq_qrc.rs`）**
+   - 纯 Rust 实现 QQ 音乐 **QRC 加密歌词解密**（自定义 3DES + Zlib + XML 卡拉 OK 逐字时间戳转 LRC），支持正文/翻译/罗马音并自动降级兼容 Base64 LRC。
+   - 实现 **动态 QIMEI (`q16`/`q36`) 生成与刷新**（`QQDevice` 随机设备指纹 + Luhn 校验 IMEI + 纯 Rust DER 公钥解析与 RSAES-PKCS1-v1_5 + AES-128-CBC + MD5 请求签名，持久化至 SQLite）。
+   - 落地 **QQ 扫码 + 微信扫码双渠道登录**（`ptqrshow` / `ptqrlogin` / `hash33` / OAuth `p_skey` + 微信 `qrconnect` / `lp.open.weixin.qq.com` 轮询）与 `refresh_token` 自动续期。
+2. **多直播间并发挂载 + B 站直播开放平台官方身份码 `openblive`（`crates/firefly-liveroom/src/openblive.rs`、`lib.rs`）**
+   - 原生实现 OpenBLive v2 协议：`x-bili-*` HMAC-SHA256 签名、`/v2/app/start`、20s `/v2/app/heartbeat`、断开时优雅调用 `/v2/app/end`，完整解析 `LIVE_OPEN_PLATFORM_DM / SEND_GIFT / GUARD / SUPER_CHAT`。
+   - `LiveRoomManager` 升级为多槽位并发架构，支持同时挂载多个房间号直连与 OpenBLive 身份码，持久化至 `AppConfig.saved_rooms` 并支持启动自动重连。
+3. **Windows 桌面生态集成（`apps/desktop/src-tauri/src/smtc.rs`、`crates/firefly-core/src/updater.rs`）**
+   - 接入 `souvlaki` 实现 **Windows SMTC 系统媒体传输控制**，响应键盘多媒体键（播放/暂停/切歌/停止/进度/音量）并实时向系统音控弹窗同步曲目封面与进度。
+   - 新增 **GitHub Release 自动检查更新**（启动延迟 3s 静默检测 + 侧边栏/设置页手动检测弹窗 + 自动识别 Windows `.exe`/`.msi` 安装包链接）。
+
+### 二、P2 — 音频引擎进阶 & 主播开播体验打磨
+1. **纯 Rust EBU R128 响度均衡 + 可选外部 `mpv` IPC 后端（`crates/firefly-core/src/loudness.rs`、`mpv.rs`、`player.rs`）**
+   - 按 **ITU-R BS.1770-4** 双级 K 加权滤波器 + 双门限（-70 LUFS 绝对门 / -10 LU 相对门）纯 Rust 测算每首曲目的综合响度，并附带峰值防削波保护（True-Peak Ceiling），支持实时显示 `R128 LUFS / dB` 补偿徽标。
+   - 实现跨平台 `mpv` JSON IPC 后端（Windows Named Pipe / Unix Socket），自动附加 FFmpeg `loudnorm` 滤镜，支持与 Rust 原生 `rodio` 引擎热切换及一键路径探测（`probe_mpv`）。
+2. **UI 细节、动效与 OBS 视觉工坊升级（`apps/desktop/src/`）**
+   - OBS 叠加层扩充至 **6 套主题皮肤**：新增 **樱花和风（Sakura）**（飘落樱瓣微粒）与 **游戏极简条（Bar）**（超窄单行横条 HUD，不遮挡游戏画面），并强化黑胶唱臂、赛博扫描线、字体缩放、粒子开关及 BV 画面演示模式。
+   - 舞台主控台新增 **待播队列 HTML5 拖拽排序与上下微调**、**主播全局快捷键**（`Space` / `Alt+→` / `Alt+↑↓` / `M`）、实时 R128 响度徽标与平滑入场动效。
+
+### 三、当前验证状态
+- `cargo test -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server`：**30 / 30 全部通过**，0 错误 / 0 警告。
+- `cargo build -p firefly-stage-desktop`（Windows MSVC + `souvlaki` SMTC + 46 个 Tauri IPC 命令）：**0 错误 / 0 警告**。
+- `apps/desktop` `pnpm build`（`tsc && vite build`）：**0 错误**。

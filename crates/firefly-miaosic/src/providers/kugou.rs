@@ -666,6 +666,7 @@ impl MediaProvider for KugouProvider {
             provider: self.name().into(),
             display_name: self.display_name().into(),
             supports_qr_login: true,
+            qr_channels: vec!["default".into()],
             supports_cookie: true,
             supports_video: false,
             logged_in,
@@ -727,6 +728,8 @@ impl MediaProvider for KugouProvider {
             provider: self.name().into(),
             url: format!("https://h5.kugou.com/apps/loginQRCode/html/index.html?qrcode={key}"),
             key,
+            channel: None,
+            image_data_url: None,
         })
     }
 

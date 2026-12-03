@@ -490,6 +490,7 @@ impl MediaProvider for MiguProvider {
             provider: self.name().into(),
             display_name: self.display_name().into(),
             supports_qr_login: false,
+            qr_channels: Vec::new(),
             supports_cookie: true,
             supports_video: false,
             logged_in,

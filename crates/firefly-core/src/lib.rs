@@ -1,15 +1,21 @@
 pub mod config;
 pub mod event;
+pub mod loudness;
 pub mod model;
+pub mod mpv;
 pub mod player;
 pub mod plugins;
 pub mod storage;
+pub mod updater;
 
 use anyhow::{anyhow, Result};
 use config::{AppConfig, PlayOrderMode};
 use dashmap::DashMap;
 use event::{EngineEvent, EventBus};
-use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveRoomEvent, LiveRoomManager, LiveUser};
+use firefly_liveroom::{
+    ConnectionState, DanmakuMessage, LiveRoomEvent, LiveRoomManager, LiveUser, RoomConnectionKind,
+    RoomStatusInfo, SavedRoomProfile,
+};
 use firefly_miaosic::{
     LyricContext, LyricLine, Lyrics, MediaInfo, MediaKind, MediaRegistry, MediaUrl,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
@@ -18,8 +24,9 @@ use model::{
     BlacklistEntry, BlacklistKind, NowPlaying, PlaybackMode, PlayerStatus, QueueItem,
     RequestPriority, SavedPlaylist, StageSnapshot, ToastNotice,
 };
+use mpv::MpvProbeResult;
 use parking_lot::{Mutex, RwLock};
-use player::{AudioDeviceInfo, NativeAudioPlayer, PlayerBackendEvent};
+use player::{AudioController, AudioDeviceInfo, PlayerBackendEvent};
 use plugins::{diange, qiege, textinfo, yinliang};
 use rand::Rng;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -28,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use storage::Storage;
 use tokio::sync::mpsc as tokio_mpsc;
+use updater::UpdateCheckResult;
 use uuid::Uuid;
 
 /// In-memory registry mapping opaque proxy tokens to upstream `MediaUrl` (with Referer/Cookie headers).
@@ -69,6 +77,8 @@ struct EngineState {
     room_id: Option<u64>,
     room_state: ConnectionState,
     room_message: Option<String>,
+    room_statuses: HashMap<String, RoomStatusInfo>,
+    last_update_check: Option<UpdateCheckResult>,
 }
 
 pub struct FireflyEngine {
@@ -76,7 +86,7 @@ pub struct FireflyEngine {
     pub proxy_store: Arc<MediaProxyStore>,
     pub events: EventBus,
     storage: Arc<Storage>,
-    audio: Arc<NativeAudioPlayer>,
+    audio: Arc<AudioController>,
     liveroom: Mutex<LiveRoomManager>,
     state: RwLock<EngineState>,
 }
@@ -116,11 +126,30 @@ impl FireflyEngine {
         registry.restore_all_sessions(&sessions);
 
         let (audio_ev_tx, audio_ev_rx) = tokio_mpsc::unbounded_channel();
-        let audio = Arc::new(NativeAudioPlayer::spawn(
+        let audio = Arc::new(AudioController::spawn(
             base_dir.join("cache"),
             config.audio_output_device.clone(),
+            config.audio_backend,
+            config.mpv_path.clone(),
+            config.mpv_extra_args.clone(),
+            config.loudness,
             audio_ev_tx,
         ));
+
+        let mut initial_room_statuses = HashMap::new();
+        for prof in &config.saved_rooms {
+            initial_room_statuses.insert(
+                prof.id.clone(),
+                RoomStatusInfo {
+                    id: prof.id.clone(),
+                    label: prof.label.clone(),
+                    kind: prof.target.kind_name().into(),
+                    room_id: prof.target.initial_room_id(),
+                    state: ConnectionState::Disconnected,
+                    message: Some("未连接".into()),
+                },
+            );
+        }
 
         let liveroom = LiveRoomManager::new();
         let liveroom_rx = liveroom.subscribe();
@@ -149,21 +178,51 @@ impl FireflyEngine {
                 recent_danmaku: VecDeque::with_capacity(120),
                 room_state: ConnectionState::Disconnected,
                 room_message: None,
+                room_statuses: initial_room_statuses,
+                last_update_check: None,
             }),
         });
 
         engine.spawn_audio_event_loop(audio_ev_rx);
         engine.spawn_liveroom_event_loop(liveroom_rx);
 
-        // Auto-connect saved room if configured
-        let (auto_conn, saved_room) = {
+        // Auto-connect saved multi-room profiles (or legacy single room_id)
+        let (auto_conn, saved_room, saved_profiles, auto_updates) = {
             let st = engine.state.read();
-            (st.config.auto_connect_room, st.config.room_id)
+            (
+                st.config.auto_connect_room,
+                st.config.room_id,
+                st.config.saved_rooms.clone(),
+                st.config.auto_check_updates,
+            )
         };
-        if auto_conn {
+        let mut connected_any = false;
+        for prof in saved_profiles {
+            if prof.auto_connect {
+                engine.connect_room_profile(prof);
+                connected_any = true;
+            }
+        }
+        if !connected_any && auto_conn {
             if let Some(rid) = saved_room {
                 engine.connect_room(rid, None);
             }
+        }
+
+        // Background non-blocking GitHub Release update check
+        if auto_updates {
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                let res = eng.check_for_updates().await;
+                if res.has_update {
+                    eng.emit_toast(
+                        "info",
+                        "发现 FireflyStage 新版本",
+                        res.status_message.clone(),
+                    );
+                }
+            });
         }
 
         Ok(engine)
@@ -180,6 +239,7 @@ impl FireflyEngine {
                     PlayerBackendEvent::Started {
                         track_id,
                         duration_secs,
+                        loudness,
                     } => {
                         let mut changed = None;
                         let mut exceeded_reason = None;
@@ -194,6 +254,10 @@ impl FireflyEngine {
                                         if d > 0.0 {
                                             np.duration_secs = d;
                                         }
+                                    }
+                                    if let Some(l) = loudness {
+                                        np.measured_lufs = Some(l.integrated_lufs);
+                                        np.loudness_gain_db = Some(l.applied_gain_db);
                                     }
                                     let limit = match np.effective_mode {
                                         PlaybackMode::VideoStage => max_video,
@@ -292,20 +356,50 @@ impl FireflyEngine {
                         });
                     }
                     Ok(LiveRoomEvent::StatusChanged {
+                        slot_id,
                         room_id,
                         state,
                         message,
                     }) => {
-                        {
+                        let (agg_room_id, agg_state, agg_msg, rooms_list) = {
                             let mut st = engine.state.write();
-                            st.room_id = Some(room_id);
-                            st.room_state = state;
-                            st.room_message = message.clone();
-                        }
+                            let key = if slot_id.is_empty() {
+                                "primary".to_string()
+                            } else {
+                                slot_id
+                            };
+                            let entry = st.room_statuses.entry(key.clone()).or_insert_with(|| {
+                                RoomStatusInfo {
+                                    id: key.clone(),
+                                    label: if room_id > 0 {
+                                        format!("直播间 {room_id}")
+                                    } else {
+                                        "直播间".into()
+                                    },
+                                    kind: "bilibili_direct".into(),
+                                    room_id: if room_id > 0 { Some(room_id) } else { None },
+                                    state,
+                                    message: message.clone(),
+                                }
+                            });
+                            if room_id > 0 {
+                                entry.room_id = Some(room_id);
+                            }
+                            entry.state = state;
+                            entry.message = message.clone();
+
+                            let (rid, st_agg, msg_agg) = recompute_aggregate_room(&st.room_statuses);
+                            st.room_id = rid;
+                            st.room_state = st_agg;
+                            st.room_message = msg_agg.clone();
+                            let list = ordered_room_statuses(&st.config.saved_rooms, &st.room_statuses);
+                            (rid, st_agg, msg_agg, list)
+                        };
+                        engine.events.publish(EngineEvent::RoomsUpdated(rooms_list));
                         engine.events.publish(EngineEvent::RoomStatusChanged {
-                            room_id: Some(room_id),
-                            state,
-                            message,
+                            room_id: agg_room_id,
+                            state: agg_state,
+                            message: agg_msg,
                         });
                     }
                     Ok(LiveRoomEvent::Gift(g)) => {
@@ -377,6 +471,9 @@ impl FireflyEngine {
             room_id: st.room_id,
             room_state: st.room_state,
             room_message: st.room_message.clone(),
+            rooms: ordered_room_statuses(&st.config.saved_rooms, &st.room_statuses),
+            active_audio_backend: self.audio.active_backend(),
+            last_update_check: st.last_update_check.clone(),
             vote_skip_count: st.vote_skip_voters.len(),
             config: st.config.clone(),
         }
@@ -939,7 +1036,7 @@ impl FireflyEngine {
             }
         }
 
-        let (effective_mode, server_port, volume, muted) = {
+        let (effective_mode, server_port, volume, muted, loudness_cfg) = {
             let mut st = self.state.write();
             st.vote_skip_voters.clear();
             st.duration_skip_triggered = false;
@@ -959,6 +1056,8 @@ impl FireflyEngine {
                 proxy_url: None,
                 duration_secs: item.media.duration_secs.unwrap_or(0) as f64,
                 position_secs: 0.0,
+                measured_lufs: None,
+                loudness_gain_db: None,
                 lyrics: Vec::new(),
                 lyric_now: None,
                 lyric_trans: None,
@@ -968,6 +1067,7 @@ impl FireflyEngine {
                 st.config.server_port,
                 st.config.volume,
                 st.config.muted,
+                st.config.loudness,
             )
         };
         self.publish_full_snapshot();
@@ -1049,7 +1149,8 @@ impl FireflyEngine {
             }
 
             let actual_vol = if muted { 0.0 } else { volume };
-            self.audio.play_file(item.id.clone(), path, actual_vol);
+            self.audio
+                .play_file(item.id.clone(), path, actual_vol, loudness_cfg);
             self.publish_full_snapshot();
             Ok(())
         }
@@ -1440,7 +1541,7 @@ impl FireflyEngine {
         self.publish_full_snapshot();
     }
 
-    pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
+    pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<()> {
         let local_dirs: Vec<PathBuf> = new_cfg
             .local_music_dirs
             .iter()
@@ -1452,45 +1553,190 @@ impl FireflyEngine {
         let vol = if new_cfg.muted { 0.0 } else { new_cfg.volume };
         self.audio.set_volume(vol);
 
-        let device_changed = {
-            let mut st = self.state.write();
-            let changed = st.config.audio_output_device != new_cfg.audio_output_device;
-            st.config = new_cfg.clone();
-            self.storage.save_config(&st.config)?;
-            changed
+        let (device_changed, loudness_changed, backend_changed) = {
+            let st = self.state.read();
+            (
+                st.config.audio_output_device != new_cfg.audio_output_device,
+                st.config.loudness != new_cfg.loudness,
+                st.config.audio_backend != new_cfg.audio_backend
+                    || st.config.mpv_path != new_cfg.mpv_path
+                    || st.config.mpv_extra_args != new_cfg.mpv_extra_args,
+            )
         };
+
+        if backend_changed {
+            match self.audio.configure_backend(
+                new_cfg.audio_backend,
+                new_cfg.mpv_path.clone(),
+                new_cfg.mpv_extra_args.clone(),
+                new_cfg.audio_output_device.clone(),
+                new_cfg.loudness,
+            ) {
+                Ok(active) => {
+                    new_cfg.audio_backend = active;
+                    self.emit_toast(
+                        "success",
+                        "音频后端已切换",
+                        match active {
+                            config::AudioBackendKind::NativeRodio => "已切换至 Rust 原生音频引擎 (rodio + EBU R128)",
+                            config::AudioBackendKind::MpvIpc => "已切换至外部 mpv IPC 音频引擎 (含 loudnorm)",
+                        },
+                    );
+                }
+                Err(err) => {
+                    new_cfg.audio_backend = config::AudioBackendKind::NativeRodio;
+                    self.emit_toast(
+                        "warning",
+                        "mpv 后端启动失败，已回退原生内核",
+                        err.to_string(),
+                    );
+                }
+            }
+        }
+
         if device_changed {
             self.audio
                 .set_output_device(new_cfg.audio_output_device.clone());
+        }
+        if loudness_changed {
+            self.audio.update_loudness(new_cfg.loudness);
+        }
+
+        {
+            let mut st = self.state.write();
+            st.config = new_cfg.clone();
+            self.storage.save_config(&st.config)?;
         }
         self.events.publish(EngineEvent::ConfigUpdated(new_cfg));
         self.publish_full_snapshot();
         Ok(())
     }
 
-    pub fn connect_room(&self, room_id: u64, cookie_override: Option<String>) {
-        // Reuse logged-in Bilibili provider cookie if available for anti-risk stability!
-        let cookie = cookie_override.or_else(|| {
-            self.registry
-                .get("bilibili-video")
-                .and_then(|p| p.save_session())
-        });
+    pub fn probe_mpv(&self, path: Option<&str>) -> MpvProbeResult {
+        let target = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.state.read().config.mpv_path.clone());
+        mpv::probe_mpv(&target)
+    }
+
+    pub async fn check_for_updates(&self) -> UpdateCheckResult {
+        let current = env!("CARGO_PKG_VERSION");
+        let res = updater::check_github_release(current, updater::DEFAULT_GITHUB_REPO).await;
+        {
+            self.state.write().last_update_check = Some(res.clone());
+        }
+        self.events.publish(EngineEvent::UpdateChecked(res.clone()));
+        self.publish_full_snapshot();
+        res
+    }
+
+    /// Connect & persist a room profile (Direct WSS or OpenBLive), supporting concurrent multi-room mounting!
+    pub fn connect_room_profile(&self, mut profile: SavedRoomProfile) {
+        if profile.id.trim().is_empty() {
+            profile.id = Uuid::new_v4().simple().to_string();
+        }
+        if profile.label.trim().is_empty() {
+            profile.label = match &profile.target {
+                RoomConnectionKind::BilibiliDirect { room_id, .. } => format!("房间 {room_id}"),
+                RoomConnectionKind::BilibiliOpenLive { .. } => "OpenBLive 官方身份码".into(),
+            };
+        }
+        let default_cookie = self
+            .registry
+            .get("bilibili-video")
+            .and_then(|p| p.save_session());
+
         {
             let mut st = self.state.write();
-            st.room_id = Some(room_id);
-            st.config.room_id = Some(room_id);
+            if let Some(existing) = st.config.saved_rooms.iter_mut().find(|r| r.id == profile.id) {
+                *existing = profile.clone();
+            } else {
+                st.config.saved_rooms.push(profile.clone());
+            }
+            if let RoomConnectionKind::BilibiliDirect { room_id, .. } = &profile.target {
+                st.config.room_id = Some(*room_id);
+            }
             let _ = self.storage.save_config(&st.config);
+
+            st.room_statuses.insert(
+                profile.id.clone(),
+                RoomStatusInfo {
+                    id: profile.id.clone(),
+                    label: profile.label.clone(),
+                    kind: profile.target.kind_name().into(),
+                    room_id: profile.target.initial_room_id(),
+                    state: ConnectionState::Connecting,
+                    message: Some("正在建立连接...".into()),
+                },
+            );
+            let (rid, st_agg, msg_agg) = recompute_aggregate_room(&st.room_statuses);
+            st.room_id = rid;
+            st.room_state = st_agg;
+            st.room_message = msg_agg;
         }
-        self.liveroom.lock().connect(room_id, cookie);
+
+        self.liveroom
+            .lock()
+            .connect_slot(profile.id, profile.target, default_cookie);
         self.publish_full_snapshot();
     }
 
-    pub fn disconnect_room(&self) {
-        self.liveroom.lock().disconnect();
+    pub fn disconnect_room_slot(&self, slot_id: &str) {
+        self.liveroom.lock().disconnect_slot(slot_id);
         {
             let mut st = self.state.write();
+            if let Some(entry) = st.room_statuses.get_mut(slot_id) {
+                entry.state = ConnectionState::Disconnected;
+                entry.message = Some("已断开连接".into());
+            }
+            let (rid, st_agg, msg_agg) = recompute_aggregate_room(&st.room_statuses);
+            st.room_id = rid;
+            st.room_state = st_agg;
+            st.room_message = msg_agg;
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn remove_room_profile(&self, slot_id: &str) {
+        self.liveroom.lock().disconnect_slot(slot_id);
+        {
+            let mut st = self.state.write();
+            st.config.saved_rooms.retain(|r| r.id != slot_id);
+            st.room_statuses.remove(slot_id);
+            let _ = self.storage.save_config(&st.config);
+            let (rid, st_agg, msg_agg) = recompute_aggregate_room(&st.room_statuses);
+            st.room_id = rid;
+            st.room_state = st_agg;
+            st.room_message = msg_agg;
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn connect_room(&self, room_id: u64, cookie_override: Option<String>) {
+        let auto_connect = self.state.read().config.auto_connect_room;
+        self.connect_room_profile(SavedRoomProfile {
+            id: "primary".into(),
+            label: format!("主直播间 {room_id}"),
+            auto_connect,
+            target: RoomConnectionKind::BilibiliDirect {
+                room_id,
+                cookie_override,
+            },
+        });
+    }
+
+    pub fn disconnect_room(&self) {
+        self.liveroom.lock().disconnect_all();
+        {
+            let mut st = self.state.write();
+            for entry in st.room_statuses.values_mut() {
+                entry.state = ConnectionState::Disconnected;
+                entry.message = Some("已断开连接".into());
+            }
             st.room_state = ConnectionState::Disconnected;
-            st.room_message = Some("已断开连接".into());
+            st.room_message = Some("已断开全部直播间".into());
         }
         self.publish_full_snapshot();
     }
@@ -1544,11 +1790,21 @@ impl FireflyEngine {
     }
 
     pub async fn qr_login_start(&self, provider: &str) -> Result<QrLoginSession> {
+        self.qr_login_start_channel(provider, None).await
+    }
+
+    pub async fn qr_login_start_channel(
+        &self,
+        provider: &str,
+        channel: Option<&str>,
+    ) -> Result<QrLoginSession> {
         let p = self
             .registry
             .get(provider)
             .ok_or_else(|| anyhow!("未知音源: {provider}"))?;
-        p.qr_login_start().await.map_err(|e| anyhow!(e))
+        p.qr_login_start_channel(channel)
+            .await
+            .map_err(|e| anyhow!(e))
     }
 
     pub async fn qr_login_poll(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
@@ -1587,6 +1843,66 @@ impl FireflyEngine {
         self.persist_sessions();
         Ok(())
     }
+}
+
+fn ordered_room_statuses(
+    profiles: &[SavedRoomProfile],
+    statuses: &HashMap<String, RoomStatusInfo>,
+) -> Vec<RoomStatusInfo> {
+    let mut out = Vec::with_capacity(statuses.len().max(profiles.len()));
+    let mut seen = HashSet::new();
+    for prof in profiles {
+        seen.insert(prof.id.clone());
+        if let Some(st) = statuses.get(&prof.id) {
+            out.push(st.clone());
+        } else {
+            out.push(RoomStatusInfo {
+                id: prof.id.clone(),
+                label: prof.label.clone(),
+                kind: prof.target.kind_name().into(),
+                room_id: prof.target.initial_room_id(),
+                state: ConnectionState::Disconnected,
+                message: Some("未连接".into()),
+            });
+        }
+    }
+    for (id, st) in statuses {
+        if !seen.contains(id) {
+            out.push(st.clone());
+        }
+    }
+    out
+}
+
+fn recompute_aggregate_room(
+    statuses: &HashMap<String, RoomStatusInfo>,
+) -> (Option<u64>, ConnectionState, Option<String>) {
+    let connected: Vec<&RoomStatusInfo> = statuses
+        .values()
+        .filter(|s| s.state == ConnectionState::Connected)
+        .collect();
+    if !connected.is_empty() {
+        let first = connected[0];
+        let msg = if connected.len() > 1 {
+            Some(format!("已同时挂载 {} 个直播间", connected.len()))
+        } else {
+            first.message.clone()
+        };
+        return (first.room_id, ConnectionState::Connected, msg);
+    }
+    if let Some(connecting) = statuses.values().find(|s| {
+        s.state == ConnectionState::Connecting || s.state == ConnectionState::Reconnecting
+    }) {
+        return (
+            connecting.room_id,
+            connecting.state,
+            connecting.message.clone(),
+        );
+    }
+    if let Some(any) = statuses.values().next() {
+        return (any.room_id, ConnectionState::Disconnected, any.message.clone());
+    }
+    (None, ConnectionState::Disconnected, None)
 }
 
 fn compute_active_lyrics(
