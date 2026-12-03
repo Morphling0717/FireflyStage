@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const BILI_AUDIO_UA: &str = "BiliMusic/2.233.3";
+const BILI_AUDIO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 pub struct BilibiliAudioProvider {
     client: reqwest::Client,
@@ -138,22 +138,62 @@ impl MediaProvider for BilibiliAudioProvider {
         quality: Quality,
         _prefer_video: bool,
     ) -> Result<Vec<MediaUrl>> {
-        let json: serde_json::Value = self
+        let q_code = Self::map_quality_code(quality);
+        // Prefer web audio URL endpoint (works reliably with desktop Referer + browser UA on upos CDN)
+        let web_json = self
             .client
-            .get("https://api.bilibili.com/audio/music-service-c/url")
+            .get("https://www.bilibili.com/audio/music-service-c/web/url")
+            .header("Referer", format!("https://www.bilibili.com/audio/au{}", meta.identifier))
             .query(&[
-                ("device", "phone"),
-                ("mid", "8047632"),
-                ("mobi_app", "iphone"),
-                ("platform", "ios"),
+                ("sid", meta.identifier.as_str()),
                 ("privilege", "2"),
-                ("songid", &meta.identifier),
-                ("quality", Self::map_quality_code(quality)),
+                ("quality", q_code),
             ])
             .send()
-            .await?
-            .json()
-            .await?;
+            .await
+            .ok();
+
+        let json: serde_json::Value = match web_json {
+            Some(resp) => match resp.json::<serde_json::Value>().await {
+                Ok(v) if v["data"]["cdns"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => v,
+                _ => {
+                    self.client
+                        .get("https://api.bilibili.com/audio/music-service-c/url")
+                        .header("Referer", "https://www.bilibili.com/")
+                        .query(&[
+                            ("device", "phone"),
+                            ("mid", "8047632"),
+                            ("mobi_app", "iphone"),
+                            ("platform", "ios"),
+                            ("privilege", "2"),
+                            ("songid", meta.identifier.as_str()),
+                            ("quality", q_code),
+                        ])
+                        .send()
+                        .await?
+                        .json()
+                        .await?
+                }
+            },
+            None => {
+                self.client
+                    .get("https://api.bilibili.com/audio/music-service-c/url")
+                    .header("Referer", "https://www.bilibili.com/")
+                    .query(&[
+                        ("device", "phone"),
+                        ("mid", "8047632"),
+                        ("mobi_app", "iphone"),
+                        ("platform", "ios"),
+                        ("privilege", "2"),
+                        ("songid", meta.identifier.as_str()),
+                        ("quality", q_code),
+                    ])
+                    .send()
+                    .await?
+                    .json()
+                    .await?
+            }
+        };
 
         let mut urls = Vec::new();
         if let Some(cdns) = json["data"]["cdns"].as_array() {

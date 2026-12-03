@@ -148,7 +148,6 @@ impl NeteaseProvider {
             .post(&url)
             .header("Referer", "https://music.163.com/")
             .header("Origin", "https://music.163.com")
-            .header("X-Real-IP", "118.88.88.88")
             .header("Cookie", self.cookie_header())
             .form(&[("params", params), ("encSecKey", enc_sec_key)])
             .send()
@@ -208,7 +207,7 @@ impl MediaProvider for NeteaseProvider {
     async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
         let limit = size.clamp(1, 30);
         let offset = page.saturating_sub(1) * limit;
-        let (json, _) = self
+        let weapi_res = self
             .weapi_post(
                 "/weapi/cloudsearch/get/web",
                 serde_json::json!({
@@ -219,7 +218,29 @@ impl MediaProvider for NeteaseProvider {
                     "total": true,
                 }),
             )
-            .await?;
+            .await;
+
+        let json = match weapi_res {
+            Ok((j, _)) if j["code"].as_i64().unwrap_or(-1) == 200 => j,
+            _ => {
+                // Fallback to PC cloudsearch API when anonymous WEAPI triggers anti-bot risk control
+                self.client
+                    .get("https://music.163.com/api/cloudsearch/pc")
+                    .header("Referer", "https://music.163.com/")
+                    .header("Cookie", self.cookie_header())
+                    .query(&[
+                        ("s", keyword),
+                        ("type", "1"),
+                        ("limit", &limit.to_string()),
+                        ("offset", &offset.to_string()),
+                        ("total", "true"),
+                    ])
+                    .send()
+                    .await?
+                    .json::<serde_json::Value>()
+                    .await?
+            }
+        };
 
         if json["code"].as_i64().unwrap_or(-1) != 200 {
             return Err(MiaosicError::ExternalApi {

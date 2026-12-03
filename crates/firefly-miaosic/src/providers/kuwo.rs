@@ -457,15 +457,38 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn get_media_lyrics(&self, meta: &MediaMeta) -> Result<Vec<Lyrics>> {
-        let json: serde_json::Value = self
+        let json: serde_json::Value = match self
             .client
-            .get("http://m.kuwo.cn/newh5/singles/songinfoandlrc")
+            .get("https://kuwo.cn/openapi/v1/www/lyric/getlyric")
             .header("Cookie", &self.cookie)
             .query(&[("musicId", &meta.identifier)])
             .send()
-            .await?
-            .json()
-            .await?;
+            .await
+        {
+            Ok(r) => match r.json::<serde_json::Value>().await {
+                Ok(v) if v["data"]["lrclist"].is_array() => v,
+                _ => {
+                    self.client
+                        .get("http://m.kuwo.cn/newh5/singles/songinfoandlrc")
+                        .header("Cookie", &self.cookie)
+                        .query(&[("musicId", &meta.identifier)])
+                        .send()
+                        .await?
+                        .json()
+                        .await?
+                }
+            },
+            Err(_) => {
+                self.client
+                    .get("http://m.kuwo.cn/newh5/singles/songinfoandlrc")
+                    .header("Cookie", &self.cookie)
+                    .query(&[("musicId", &meta.identifier)])
+                    .send()
+                    .await?
+                    .json()
+                    .await?
+            }
+        };
 
         let mut lines = Vec::new();
         if let Some(arr) = json["data"]["lrclist"].as_array() {
