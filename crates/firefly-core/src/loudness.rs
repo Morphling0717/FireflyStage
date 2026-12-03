@@ -1,10 +1,9 @@
 //! Pure-Rust EBU R128 / ITU-R BS.1770-4 integrated loudness analyzer & true-peak-safe gain normalizer.
 //! Eliminates jarring volume jumps across NetEase / QQ / Kuwo / Kugou / Bilibili / Local tracks.
 
-use rodio::{Decoder, Source};
+use crate::decoder::SymphoniaSource;
+use rodio::Source;
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -237,8 +236,7 @@ pub fn analyze_audio_file(
     max_gain_db: f32,
     max_scan_secs: u32,
 ) -> Option<LoudnessAnalysis> {
-    let file = File::open(path).ok()?;
-    let decoder = Decoder::new(BufReader::new(file)).ok()?;
+    let decoder = SymphoniaSource::open(path).ok()?;
     let channels = decoder.channels() as usize;
     let sample_rate = decoder.sample_rate();
     if channels == 0 || sample_rate == 0 {
@@ -249,10 +247,7 @@ pub fn analyze_audio_file(
         .saturating_mul(channels)
         .saturating_mul(max_scan_secs.max(10) as usize);
 
-    let samples: Vec<f32> = decoder
-        .convert_samples::<f32>()
-        .take(max_samples)
-        .collect();
+    let samples: Vec<f32> = decoder.take(max_samples).collect();
 
     let (lufs, peak) = measure_ebu_r128_pcm(&samples, channels, sample_rate)?;
     Some(compute_safe_gain(

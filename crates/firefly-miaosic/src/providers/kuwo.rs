@@ -5,6 +5,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use parking_lot::RwLock;
 use rand::Rng;
 use regex::Regex;
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use uuid::Uuid;
 
 const KUWO_CONVERT_SOURCE: &str = "kwplayer_ar_5.1.0.0_B_jiakong_vh.apk";
 const KUWO_COOKIE_KEY: &str = "Hm_Iuvt_cdb524f42f23cer9b268564v7y735ewrq2324";
@@ -246,8 +248,8 @@ fn decode_basic_html_entities(s: &str) -> String {
 
 pub struct KuwoProvider {
     client: reqwest::Client,
-    secret: String,
-    cookie: String,
+    web_auth: RwLock<(String, String)>,
+    web_auth_ready: RwLock<bool>,
 }
 
 impl Default for KuwoProvider {
@@ -263,11 +265,132 @@ impl KuwoProvider {
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
             .build()
             .expect("build kuwo reqwest client");
+        let default_secret = generate_kuwo_secret(KUWO_COOKIE_VAL, KUWO_COOKIE_KEY);
+        let default_cookie = format!("{KUWO_COOKIE_KEY}={KUWO_COOKIE_VAL}");
         Self {
             client,
-            secret: generate_kuwo_secret(KUWO_COOKIE_VAL, KUWO_COOKIE_KEY),
-            cookie: format!("{KUWO_COOKIE_KEY}={KUWO_COOKIE_VAL}"),
+            web_auth: RwLock::new((default_cookie, default_secret)),
+            web_auth_ready: RwLock::new(false),
         }
+    }
+
+    fn current_web_auth(&self) -> (String, String) {
+        self.web_auth.read().clone()
+    }
+
+    async fn ensure_web_auth(&self, force_refresh: bool) -> (String, String) {
+        if !force_refresh && *self.web_auth_ready.read() {
+            return self.current_web_auth();
+        }
+        if let Ok(resp) = self.client.get("https://www.kuwo.cn/").send().await {
+            for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+                if let Ok(s) = val.to_str() {
+                    if let Some(first) = s.split(';').next() {
+                        if let Some((k, v)) = first.trim().split_once('=') {
+                            let k = k.trim();
+                            let v = v.trim();
+                            if k.starts_with("Hm_Iuvt_") && !v.is_empty() {
+                                let secret = generate_kuwo_secret(v, k);
+                                let cookie = format!("{k}={v}");
+                                *self.web_auth.write() = (cookie.clone(), secret.clone());
+                                *self.web_auth_ready.write() = true;
+                                return (cookie, secret);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *self.web_auth_ready.write() = true;
+        self.current_web_auth()
+    }
+
+    /// Official Kuwo Web `playUrl` API (returns full MP3s for free tracks and explicit JSON reason for VIP/offline).
+    /// Returns `Ok(url)` on playable link, `Err((is_definitive_unavailable, err))` otherwise.
+    async fn fetch_web_play_url(&self, rid: &str) -> std::result::Result<String, (bool, MiaosicError)> {
+        for attempt in 0..2 {
+            let (cookie, secret) = self.ensure_web_auth(attempt > 0).await;
+            let req_id = Uuid::new_v4().to_string();
+            let resp = self
+                .client
+                .get("https://www.kuwo.cn/api/v1/www/music/playUrl")
+                .header("Referer", format!("https://www.kuwo.cn/play_detail/{rid}"))
+                .header("Cookie", &cookie)
+                .header("Secret", &secret)
+                .query(&[
+                    ("mid", rid),
+                    ("type", "music"),
+                    ("httpsStatus", "1"),
+                    ("reqId", req_id.as_str()),
+                    ("plat", "web_www"),
+                    ("from", ""),
+                ])
+                .send()
+                .await
+                .map_err(|e| (false, MiaosicError::Http(e)))?;
+
+            let json: serde_json::Value = resp
+                .json()
+                .await
+                .map_err(|e| (false, MiaosicError::Http(e)))?;
+
+            if json["code"].as_i64() == Some(200) {
+                if let Some(u) = json["data"]["url"].as_str().filter(|s| !s.is_empty()) {
+                    return Ok(u.to_string());
+                }
+            }
+
+            // Refresh cookie+Secret once if rejected as illegal request
+            if attempt == 0
+                && json["success"].as_bool() == Some(false)
+                && json["code"].is_null()
+            {
+                continue;
+            }
+
+            let code = json["code"].as_i64().unwrap_or(0);
+            let msg = json["msg"]
+                .as_str()
+                .or_else(|| json["message"].as_str())
+                .unwrap_or("酷我未返回可用直链")
+                .to_string();
+            let definitive = code == -1 || code == -1001;
+            return Err((
+                definitive,
+                MiaosicError::ExternalApi {
+                    provider: self.name().into(),
+                    message: msg,
+                },
+            ));
+        }
+
+        Err((
+            false,
+            MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "酷我 Web 播放接口鉴权失败".into(),
+            },
+        ))
+    }
+
+    async fn check_non_stub(&self, url: &str) -> std::result::Result<(), MiaosicError> {
+        // Guard against Kuwo's 16 KB (~2s) silent/VIP copyright placeholder MP3 stub
+        if let Ok(head_resp) = self.client.head(url).send().await {
+            if let Some(len) = head_resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                if len > 0 && len < 48_000 {
+                    return Err(MiaosicError::ExternalApi {
+                        provider: self.name().into(),
+                        message: format!("酷我返回 {len}B VIP/版权占位片段，已跳过"),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn convert_url2(&self, rid: &str, format: &str) -> Result<String> {
@@ -323,11 +446,12 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
+        let (cookie, secret) = self.current_web_auth();
         let json: serde_json::Value = self
             .client
             .get("http://www.kuwo.cn/search/searchMusicBykeyWord/searchMusicBykeyWord")
-            .header("Cookie", &self.cookie)
-            .header("Secret", &self.secret)
+            .header("Cookie", &cookie)
+            .header("Secret", &secret)
             .query(&[
                 ("vipver", "1"),
                 ("client", "kt"),
@@ -392,11 +516,12 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn get_media_info(&self, meta: &MediaMeta) -> Result<MediaInfo> {
+        let (cookie, secret) = self.ensure_web_auth(false).await;
         let json: serde_json::Value = self
             .client
             .get("http://www.kuwo.cn/api/www/music/musicInfo")
-            .header("Cookie", &self.cookie)
-            .header("Secret", &self.secret)
+            .header("Cookie", &cookie)
+            .header("Secret", &secret)
             .query(&[("httpsStatus", "1"), ("mid", &meta.identifier)])
             .send()
             .await?
@@ -426,6 +551,37 @@ impl MediaProvider for KuwoProvider {
         quality: Quality,
         _prefer_video: bool,
     ) -> Result<Vec<MediaUrl>> {
+        // 1. Primary: Official Web playUrl API (dynamic Hm_Iuvt Cookie + LCG Secret)
+        // Works reliably for free tracks across all regions and reports clear VIP/offline messages.
+        let mut last_err = match self.fetch_web_play_url(&meta.identifier).await {
+            Ok(url) => {
+                if let Err(e) = self.check_non_stub(&url).await {
+                    Some(e)
+                } else {
+                    let mime = if url.contains(".flac") {
+                        "audio/flac"
+                    } else if url.contains(".aac") || url.contains(".m4a") {
+                        "audio/mp4"
+                    } else {
+                        "audio/mpeg"
+                    };
+                    return Ok(vec![MediaUrl {
+                        url,
+                        quality: Quality::K128,
+                        stream_kind: MediaKind::Audio,
+                        headers: HashMap::new(),
+                        mime_type: Some(mime.into()),
+                    }]);
+                }
+            }
+            Err((true, definitive_err)) => {
+                // Song is definitively VIP/paid or offline — avoid mobi.s 16KB stub
+                return Err(definitive_err);
+            }
+            Err((false, e)) => Some(e),
+        };
+
+        // 2. Fallback: mobi.kuwo.cn DES-encrypted convert_url2 (with strict 48KB stub guard)
         let candidates: Vec<(&str, Quality, &str)> = if quality == Quality::Sq {
             vec![
                 ("flac", Quality::Sq, "audio/flac"),
@@ -435,10 +591,13 @@ impl MediaProvider for KuwoProvider {
             vec![("mp3", Quality::K320, "audio/mpeg")]
         };
 
-        let mut last_err = None;
         for (fmt, q, mime) in candidates {
             match self.convert_url2(&meta.identifier, fmt).await {
                 Ok(url) => {
+                    if let Err(e) = self.check_non_stub(&url).await {
+                        last_err = Some(e);
+                        continue;
+                    }
                     return Ok(vec![MediaUrl {
                         url,
                         quality: q,
@@ -457,10 +616,11 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn get_media_lyrics(&self, meta: &MediaMeta) -> Result<Vec<Lyrics>> {
+        let (cookie, _) = self.current_web_auth();
         let json: serde_json::Value = match self
             .client
             .get("https://kuwo.cn/openapi/v1/www/lyric/getlyric")
-            .header("Cookie", &self.cookie)
+            .header("Cookie", &cookie)
             .query(&[("musicId", &meta.identifier)])
             .send()
             .await
@@ -470,7 +630,7 @@ impl MediaProvider for KuwoProvider {
                 _ => {
                     self.client
                         .get("http://m.kuwo.cn/newh5/singles/songinfoandlrc")
-                        .header("Cookie", &self.cookie)
+                        .header("Cookie", &cookie)
                         .query(&[("musicId", &meta.identifier)])
                         .send()
                         .await?
@@ -481,7 +641,7 @@ impl MediaProvider for KuwoProvider {
             Err(_) => {
                 self.client
                     .get("http://m.kuwo.cn/newh5/singles/songinfoandlrc")
-                    .header("Cookie", &self.cookie)
+                    .header("Cookie", &cookie)
                     .query(&[("musicId", &meta.identifier)])
                     .send()
                     .await?
@@ -517,10 +677,11 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
+        let (cookie, _) = self.current_web_auth();
         let json: serde_json::Value = self
             .client
             .get("http://nplserver.kuwo.cn/pl.svc")
-            .header("Cookie", &self.cookie)
+            .header("Cookie", &cookie)
             .query(&[
                 ("op", "getlistinfo"),
                 ("pid", &meta.identifier),

@@ -875,6 +875,16 @@ impl MediaProvider for KugouInstrumentalProvider {
         vec![Quality::Standard]
     }
 
+    async fn auth_status(&self) -> ProviderAuthStatus {
+        let mut st = self.inner.auth_status().await;
+        st.provider = self.name().into();
+        st.display_name = self.display_name().into();
+        st.supports_qr_login = false;
+        st.qr_channels = Vec::new();
+        st.supports_cookie = false;
+        st
+    }
+
     async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
         let mut list = self.inner.search(keyword, page, size).await?;
         for item in &mut list {

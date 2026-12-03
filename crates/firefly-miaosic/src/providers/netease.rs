@@ -207,38 +207,57 @@ impl MediaProvider for NeteaseProvider {
     async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
         let limit = size.clamp(1, 30);
         let offset = page.saturating_sub(1) * limit;
-        let weapi_res = self
-            .weapi_post(
-                "/weapi/cloudsearch/get/web",
-                serde_json::json!({
-                    "s": keyword,
-                    "type": 1,
-                    "limit": limit,
-                    "offset": offset,
-                    "total": true,
-                }),
-            )
-            .await;
 
-        let json = match weapi_res {
-            Ok((j, _)) if j["code"].as_i64().unwrap_or(-1) == 200 => j,
-            _ => {
-                // Fallback to PC cloudsearch API when anonymous WEAPI triggers anti-bot risk control
-                self.client
-                    .get("https://music.163.com/api/cloudsearch/pc")
-                    .header("Referer", "https://music.163.com/")
-                    .header("Cookie", self.cookie_header())
-                    .query(&[
-                        ("s", keyword),
-                        ("type", "1"),
-                        ("limit", &limit.to_string()),
-                        ("offset", &offset.to_string()),
-                        ("total", "true"),
-                    ])
-                    .send()
-                    .await?
-                    .json::<serde_json::Value>()
-                    .await?
+        // Primary: PC cloudsearch endpoint (reliable for both logged-in & anonymous sessions;
+        // avoids `/weapi/cloudsearch/get/web` returning code=200 with empty `songs` array).
+        let pc_json = self
+            .client
+            .get("https://music.163.com/api/cloudsearch/pc")
+            .header("Referer", "https://music.163.com/")
+            .header("Cookie", self.cookie_header())
+            .query(&[
+                ("s", keyword),
+                ("type", "1"),
+                ("limit", &limit.to_string()),
+                ("offset", &offset.to_string()),
+                ("total", "true"),
+            ])
+            .send()
+            .await
+            .ok();
+
+        let pc_val = match pc_json {
+            Some(r) => r.json::<serde_json::Value>().await.ok(),
+            None => None,
+        };
+
+        let has_songs = |v: &serde_json::Value| -> bool {
+            v["code"].as_i64().unwrap_or(-1) == 200
+                && v["result"]["songs"]
+                    .as_array()
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+        };
+
+        let json = match pc_val {
+            Some(v) if has_songs(&v) => v,
+            fallback_pc => {
+                let weapi_res = self
+                    .weapi_post(
+                        "/weapi/cloudsearch/get/web",
+                        serde_json::json!({
+                            "s": keyword,
+                            "type": 1,
+                            "limit": limit,
+                            "offset": offset,
+                            "total": true,
+                        }),
+                    )
+                    .await;
+                match weapi_res {
+                    Ok((j, _)) if has_songs(&j) => j,
+                    _ => fallback_pc.unwrap_or_else(|| serde_json::json!({"code": 200, "result": {"songs": []}})),
+                }
             }
         };
 
@@ -324,33 +343,73 @@ impl MediaProvider for NeteaseProvider {
             .identifier
             .parse()
             .map_err(|_| MiaosicError::InvalidIdentifier(meta.identifier.clone()))?;
-        let level = Self::map_quality_level(quality);
-        let (json, _) = self
-            .weapi_post(
-                "/weapi/song/enhance/player/url/v1",
-                serde_json::json!({
-                    "ids": serde_json::to_string(&vec![id])?,
-                    "level": level,
-                    "encodeType": "mp3",
-                }),
-            )
-            .await?;
+        let primary_level = Self::map_quality_level(quality);
+        let mut levels = vec![primary_level];
+        if primary_level != "standard" {
+            levels.push("standard");
+        }
 
         let mut urls = Vec::new();
-        if let Some(items) = json["data"].as_array() {
-            for item in items {
-                if let Some(u) = item["url"].as_str() {
-                    if !u.is_empty() {
-                        let mut headers = HashMap::new();
-                        headers.insert("User-Agent".into(), NETEASE_UA.into());
-                        headers.insert("Referer".into(), "https://music.163.com/".into());
-                        urls.push(MediaUrl {
-                            url: u.replace("http://", "https://"),
-                            quality,
-                            stream_kind: MediaKind::Audio,
-                            headers,
-                            mime_type: item["type"].as_str().map(|t| format!("audio/{t}")),
-                        });
+        for level in levels {
+            if let Ok((json, _)) = self
+                .weapi_post(
+                    "/weapi/song/enhance/player/url/v1",
+                    serde_json::json!({
+                        "ids": serde_json::to_string(&vec![id])?,
+                        "level": level,
+                        "encodeType": "mp3",
+                    }),
+                )
+                .await
+            {
+                if let Some(items) = json["data"].as_array() {
+                    for item in items {
+                        if let Some(u) = item["url"].as_str().filter(|s| !s.is_empty()) {
+                            let mut headers = HashMap::new();
+                            headers.insert("User-Agent".into(), NETEASE_UA.into());
+                            headers.insert("Referer".into(), "https://music.163.com/".into());
+                            urls.push(MediaUrl {
+                                url: u.replace("http://", "https://"),
+                                quality: if level == "standard" { Quality::Standard } else { quality },
+                                stream_kind: MediaKind::Audio,
+                                headers,
+                                mime_type: item["type"].as_str().map(|t| format!("audio/{t}")),
+                            });
+                        }
+                    }
+                }
+            }
+            if !urls.is_empty() {
+                break;
+            }
+        }
+
+        // Legacy fallback endpoint if v1 returned empty (e.g. certain accounts/tracks)
+        if urls.is_empty() {
+            if let Ok((json, _)) = self
+                .weapi_post(
+                    "/weapi/song/enhance/player/url",
+                    serde_json::json!({
+                        "ids": serde_json::to_string(&vec![id])?,
+                        "br": 320000,
+                    }),
+                )
+                .await
+            {
+                if let Some(items) = json["data"].as_array() {
+                    for item in items {
+                        if let Some(u) = item["url"].as_str().filter(|s| !s.is_empty()) {
+                            let mut headers = HashMap::new();
+                            headers.insert("User-Agent".into(), NETEASE_UA.into());
+                            headers.insert("Referer".into(), "https://music.163.com/".into());
+                            urls.push(MediaUrl {
+                                url: u.replace("http://", "https://"),
+                                quality: Quality::K320,
+                                stream_kind: MediaKind::Audio,
+                                headers,
+                                mime_type: item["type"].as_str().map(|t| format!("audio/{t}")),
+                            });
+                        }
                     }
                 }
             }
@@ -359,7 +418,7 @@ impl MediaProvider for NeteaseProvider {
         if urls.is_empty() {
             return Err(MiaosicError::ExternalApi {
                 provider: self.name().into(),
-                message: "无可用播放链接（可能需要登录网易云账号或无版权）".into(),
+                message: "无可用播放链接（可能需要登录网易云账号/VIP 或该曲目无版权）".into(),
             });
         }
         Ok(urls)

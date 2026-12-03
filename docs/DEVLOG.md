@@ -123,3 +123,26 @@
 - `cargo test -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server`：**30 / 30 全部通过**，0 错误 / 0 警告。
 - `cargo build -p firefly-stage-desktop`（Windows MSVC + `souvlaki` SMTC + 46 个 Tauri IPC 命令）：**0 错误 / 0 警告**。
 - `apps/desktop` `pnpm build`（`tsc && vite build`）：**0 错误**。
+
+---
+
+## 2026-12-04 — 全平台真机搜索与播放实测联调修复
+
+在 Windows 11 真机环境（`firefly-stage-desktop.exe` + 本地 `127.0.0.1:29580` 服务）下对 **7 大目标平台 / 9 种播放模式**（跳过咪咕）逐一完成 **搜索 → 拉流下载 → 解码播放 → 进度推进 → EBU R128 响度测算 / 视频代理 206** 全链路真机实测，定位并修复了 6 处真机问题：
+
+1. **修复 `rodio 0.19` 解码 M4A/MP4/M4S 时音频线程 Panic（`crates/firefly-core/src/decoder.rs`、`player.rs`、`loudness.rs`）**
+   - `rodio 0.19` 内部 `ReadSeekSource::byte_len()` 返回 `None`，导致 `symphonia` ISOMP4 解析器初始化抛 `SeekError` 并触发 `unreachable!()` 崩溃。
+   - 新增纯 Rust 自定义 `SymphoniaSource`（直接包裹 `std::fs::File` 提供真实 `byte_len()` 与可寻址能力，支持容器后缀不匹配时自动回退魔数探测，自动跳过视频轨，音频线程全程 `catch_unwind` 防护）。
+2. **修复网易云音乐登录后搜歌结果为空及 VIP 取流链路（`crates/firefly-miaosic/src/providers/netease.rs`）**
+   - 已登录状态下 `/weapi/cloudsearch/get/web` 可能返回 `code: 200` 但空 `songs`；改为优先 `/api/cloudsearch/pc` 并在空结果时回退 WEAPI，取流增加 `exhigh → standard → /weapi/song/enhance/player/url` 降级链；实测 VIP 曲目《机会到了我们出》《富士山下》均完整播放（非 30 秒试听）。
+3. **修复酷我音乐返回 16KB 占位音频问题（`crates/firefly-miaosic/src/providers/kuwo.rs`）**
+   - `mobi.kuwo.cn/mobi.s` 在海外/代理出口下对所有歌曲均返回 16,009B 占位片段。改为动态获取 `www.kuwo.cn` 的 `Hm_Iuvt_*` Cookie 并用 LCG 实时派生 `Secret`，主用官方 Web `https://www.kuwo.cn/api/v1/www/music/playUrl`（完整获取免费曲目 MP3 并对 VIP/下线曲目返回明确中文原因），`convert_url2` 降级保留 `Content-Length < 48KB` 拦截。
+4. **修复 B 站视频纯音频模式（DASH）下载 HTTP 403/567 与镜像回退（`crates/firefly-miaosic/src/providers/bilivideo.rs`、`crates/firefly-core/src/player.rs`、`lib.rs`）**
+   - B 站 DASH CDN 拒绝无 `Range` 的整文件 GET；`prepare_audio_file` 新增 `Range: bytes=0-` 及 2MB 分段 Range 自动回退，同时 `bilivideo` 输出全部主/备 CDN 节点（优先 `bilivideo.com`/`cn` 节点），`play_item` 自动遍历候选镜像直到成功。
+5. **修复 B 站音频区（`bilibili`）关键词搜索为空（`crates/firefly-miaosic/src/providers/bilibili.rs`、`lib.rs`）**
+   - B 站官方已停用旧版 `/audio/music-service-c/s` 音频搜索索引（恒返回空数组）；保留 `au<id>` 直链原生解析与播放，并在关键词搜索为空时自动回退至 **B 站音乐区（`tids=3`）** WBI 搜索，以纯音频（DASH）方式播放并共享已登录 B 站会话。
+6. **验证酷狗伴奏（`kugou-instr`）双轨 Matroska 结构与弹幕多源降级（`crates/firefly-core/src/lib.rs`、`crates/firefly-miaosic/src/providers/kugou.rs`）**
+   - 实测确认 `magic_acappella` 下发双音轨 MKV（Track 0 为伴奏、Track 1 为人声清唱），`SymphoniaSource` 默认精确解码 Track 0 伴奏轨；弹幕通用 `点歌` 升级为取流可播校验后自动跨源回退。
+
+### 四、真机实测结果（9 / 9 通过，音频线程 0 Panic）
+- 网易云 VIP（《机会到了我们出》《富士山下》）、QQ 音乐免费曲（《国际歌》）、酷我免费曲（《国际歌（合唱）》）、酷狗免费曲（《奇幻沙州》）、酷狗伴奏（《孤勇者》MKV 伴奏轨）、B 站视频纯音频模式 & 视频舞台模式（`HTTP 206` + `H.264/AAC`）、B 站音频关键词搜索（《【茶理理】威风堂堂》）与 `au15664` 直链（《威风堂堂》）全部通过搜索与真实播放进度验证。

@@ -271,6 +271,8 @@ impl MediaRegistry {
         let reg = Self::new();
         let kugou = Arc::new(providers::kugou::KugouProvider::new(false));
         let kugou_instr = Arc::new(providers::kugou::KugouInstrumentalProvider::new(Arc::clone(&kugou)));
+        let bilivideo = Arc::new(providers::bilivideo::BilibiliVideoProvider::new());
+        let biliaudio = Arc::new(providers::bilibili::BilibiliAudioProvider::with_video_provider(Arc::clone(&bilivideo)));
 
         reg.register(Arc::new(providers::netease::NeteaseProvider::new()));
         reg.register(Arc::new(providers::qq::QQMusicProvider::new()));
@@ -278,8 +280,8 @@ impl MediaRegistry {
         reg.register(kugou);
         reg.register(kugou_instr);
         reg.register(Arc::new(providers::migu::MiguProvider::new()));
-        reg.register(Arc::new(providers::bilivideo::BilibiliVideoProvider::new()));
-        reg.register(Arc::new(providers::bilibili::BilibiliAudioProvider::new()));
+        reg.register(bilivideo);
+        reg.register(biliaudio);
         reg.register(Arc::new(providers::local::LocalProvider::new(local_dirs)));
         reg
     }

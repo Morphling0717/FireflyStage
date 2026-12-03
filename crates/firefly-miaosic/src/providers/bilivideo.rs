@@ -162,51 +162,39 @@ impl BilibiliVideoProvider {
         }
         Ok(None)
     }
-}
 
-#[async_trait]
-impl MediaProvider for BilibiliVideoProvider {
-    fn name(&self) -> &'static str {
-        "bilibili-video"
-    }
-
-    fn display_name(&self) -> &'static str {
-        "B站视频 / BV号"
-    }
-
-    fn supports_video(&self) -> bool {
-        true
-    }
-
-    fn qualities(&self) -> Vec<Quality> {
-        vec![
-            Quality::Standard,
-            Quality::K192,
-            Quality::K320,
-            Quality::Video720p,
-            Quality::Video1080p,
-        ]
-    }
-
-    async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
+    async fn search_videos_internal(
+        &self,
+        keyword: &str,
+        page: usize,
+        size: usize,
+        tids: Option<u32>,
+    ) -> Result<Vec<MediaInfo>> {
         let cookie = self.current_cookie();
         let mut params = BTreeMap::new();
         params.insert("search_type".into(), "video".into());
         params.insert("keyword".into(), keyword.into());
         params.insert("page".into(), page.max(1).to_string());
         params.insert("page_size".into(), size.clamp(1, 30).to_string());
+        if let Some(tid) = tids {
+            params.insert("tids".into(), tid.to_string());
+        }
 
         let signed = self
             .wbi
             .sign_params(&self.client, Some(&cookie), &params)
             .await
             .unwrap_or_else(|_| {
-                format!(
+                let mut qs = format!(
                     "search_type=video&keyword={}&page={}&page_size={}",
                     urlencoding::encode(keyword),
                     page.max(1),
                     size.clamp(1, 30)
-                )
+                );
+                if let Some(tid) = tids {
+                    qs.push_str(&format!("&tids={tid}"));
+                }
+                qs
             });
 
         let url = format!("https://api.bilibili.com/x/web-interface/wbi/search/type?{signed}");
@@ -214,7 +202,7 @@ impl MediaProvider for BilibiliVideoProvider {
             .client
             .get(&url)
             .header("Referer", "https://www.bilibili.com/")
-            .header("Cookie", cookie)
+            .header("Cookie", &cookie)
             .send()
             .await?
             .json()
@@ -256,7 +244,11 @@ impl MediaProvider for BilibiliVideoProvider {
                     } else {
                         vec![author]
                     },
-                    album: "Bilibili".into(),
+                    album: if tids == Some(3) {
+                        "Bilibili 音乐区".into()
+                    } else {
+                        "Bilibili".into()
+                    },
                     cover: Picture::from_url(cover_url),
                     duration_secs,
                     media_kind: MediaKind::Video,
@@ -265,6 +257,46 @@ impl MediaProvider for BilibiliVideoProvider {
             }
         }
         Ok(results)
+    }
+
+    /// Search Bilibili Music Zone (`tids=3`, 音乐区) for audio-centric tracks.
+    pub async fn search_music_zone(
+        &self,
+        keyword: &str,
+        page: usize,
+        size: usize,
+    ) -> Result<Vec<MediaInfo>> {
+        self.search_videos_internal(keyword, page, size, Some(3))
+            .await
+    }
+}
+
+#[async_trait]
+impl MediaProvider for BilibiliVideoProvider {
+    fn name(&self) -> &'static str {
+        "bilibili-video"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "B站视频 / BV号"
+    }
+
+    fn supports_video(&self) -> bool {
+        true
+    }
+
+    fn qualities(&self) -> Vec<Quality> {
+        vec![
+            Quality::Standard,
+            Quality::K192,
+            Quality::K320,
+            Quality::Video720p,
+            Quality::Video1080p,
+        ]
+    }
+
+    async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
+        self.search_videos_internal(keyword, page, size, None).await
     }
 
     fn match_media(&self, input: &str) -> Option<MediaMeta> {
@@ -452,26 +484,53 @@ impl MediaProvider for BilibiliVideoProvider {
                 .await?;
 
             if let Some(audios) = json["data"]["dash"]["audio"].as_array() {
-                // Sort descending by bandwidth and pick best stream
+                // Sort descending by bandwidth and collect primary + backup CDN mirrors.
+                // Prefer `bilivideo.com`/`bilivideo.cn` mirrors before `akamaized.net` (which rejects
+                // open-ended `Range: bytes=0-` with HTTP 403) while keeping every mirror as fallback.
                 let mut sorted: Vec<&serde_json::Value> = audios.iter().collect();
                 sorted.sort_by_key(|v| std::cmp::Reverse(v["bandwidth"].as_u64().unwrap_or(0)));
-                for audio in sorted {
+                let mut seen = std::collections::HashSet::new();
+                for audio in sorted.into_iter().take(2) {
+                    let mime = audio["mimeType"]
+                        .as_str()
+                        .or_else(|| audio["mime_type"].as_str())
+                        .map(|s| s.to_string());
+                    let mut raw_urls: Vec<String> = Vec::new();
                     if let Some(u) = audio["baseUrl"]
                         .as_str()
                         .or_else(|| audio["base_url"].as_str())
+                        .filter(|s| !s.is_empty())
                     {
-                        if !u.is_empty() {
+                        raw_urls.push(u.to_string());
+                    }
+                    if let Some(backups) = audio["backupUrl"]
+                        .as_array()
+                        .or_else(|| audio["backup_url"].as_array())
+                    {
+                        for b in backups {
+                            if let Some(u) = b.as_str().filter(|s| !s.is_empty()) {
+                                raw_urls.push(u.to_string());
+                            }
+                        }
+                    }
+                    raw_urls.sort_by_key(|u| {
+                        if u.contains("akamaized.net") {
+                            2u8
+                        } else if u.contains("mcdn.bilivideo") {
+                            1u8
+                        } else {
+                            0u8
+                        }
+                    });
+                    for u in raw_urls {
+                        if seen.insert(u.clone()) {
                             urls.push(MediaUrl {
-                                url: u.to_string(),
+                                url: u,
                                 quality: Quality::K320,
                                 stream_kind: MediaKind::Audio,
                                 headers: headers.clone(),
-                                mime_type: audio["mimeType"]
-                                    .as_str()
-                                    .or_else(|| audio["mime_type"].as_str())
-                                    .map(|s| s.to_string()),
+                                mime_type: mime.clone(),
                             });
-                            break;
                         }
                     }
                 }

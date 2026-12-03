@@ -1,14 +1,13 @@
 use crate::config::{AudioBackendKind, LoudnessConfig};
+use crate::decoder::SymphoniaSource;
 use crate::loudness::{self, LoudnessAnalysis};
 use crate::mpv::MpvIpcPlayer;
 use anyhow::{anyhow, Result};
 use firefly_miaosic::MediaUrl;
 use parking_lot::Mutex;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
-use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+use rodio::{OutputStream, OutputStreamHandle, Sink, Source};
 use serde::{Deserialize, Serialize};
-use std::fs::File;
-use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -146,6 +145,8 @@ impl NativeAudioPlayer {
     }
 
     /// Download remote media (with custom headers like Referer/Cookie) into local cache or use `file://`.
+    /// Automatically handles CDNs (e.g. Bilibili DASH `upos` / `akamaized`) that require `Range` requests
+    /// (open-ended `bytes=0-` or bounded chunked ranges) and reject plain full GETs with HTTP 403/567.
     pub async fn prepare_audio_file(&self, track_id: &str, media: &MediaUrl) -> Result<PathBuf> {
         if let Some(local_path) = media.url.strip_prefix("file://") {
             let p = PathBuf::from(local_path);
@@ -162,16 +163,7 @@ impl NativeAudioPlayer {
             .collect();
         let target = self.cache_dir.join(format!("{safe_id}.{ext}"));
 
-        let mut req = self.http.get(&media.url);
-        for (k, v) in &media.headers {
-            req = req.header(k, v);
-        }
-
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("下载音频失败，HTTP 状态码 {}", resp.status()));
-        }
-        let bytes = resp.bytes().await?;
+        let bytes = self.download_media_bytes(media).await?;
         if bytes.is_empty() {
             return Err(anyhow!("音频流为空"));
         }
@@ -179,6 +171,110 @@ impl NativeAudioPlayer {
         tokio::fs::write(&target, &bytes).await?;
         self.cleanup_old_cache();
         Ok(target)
+    }
+
+    async fn download_media_bytes(&self, media: &MediaUrl) -> Result<Vec<u8>> {
+        let build_req = |range: Option<&str>| {
+            let mut req = self.http.get(&media.url);
+            for (k, v) in &media.headers {
+                if range.is_some() && k.eq_ignore_ascii_case("range") {
+                    continue;
+                }
+                req = req.header(k, v);
+            }
+            if let Some(r) = range {
+                req = req.header(reqwest::header::RANGE, r);
+            }
+            req
+        };
+
+        // 1. Standard GET first
+        let resp = build_req(None).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp.bytes().await?.to_vec());
+        }
+
+        // 2. If rejected with 403/567/416 (e.g. Bilibili DASH CDN requires Range header),
+        // retry with open-ended `Range: bytes=0-`
+        let code = status.as_u16();
+        if code == 403 || code == 567 || code == 416 {
+            let r_open = build_req(Some("bytes=0-")).send().await?;
+            if r_open.status().is_success() {
+                let total_len = parse_content_range_total(
+                    r_open
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                );
+                let mut data = r_open.bytes().await?.to_vec();
+                if let Some(total) = total_len {
+                    if (data.len() as u64) < total {
+                        self.fetch_remaining_chunks(&build_req, &mut data, total)
+                            .await?;
+                    }
+                }
+                return Ok(data);
+            }
+
+            // 3. Some Akamai edges reject open-ended `bytes=0-` too and require bounded Range chunks
+            const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+            let first_range = format!("bytes=0-{}", CHUNK_SIZE - 1);
+            let r_chunk = build_req(Some(&first_range)).send().await?;
+            if r_chunk.status().is_success() {
+                let total_len = parse_content_range_total(
+                    r_chunk
+                        .headers()
+                        .get(reqwest::header::CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok()),
+                );
+                let mut data = r_chunk.bytes().await?.to_vec();
+                if let Some(total) = total_len {
+                    if (data.len() as u64) < total {
+                        self.fetch_remaining_chunks(&build_req, &mut data, total)
+                            .await?;
+                    }
+                }
+                return Ok(data);
+            }
+
+            return Err(anyhow!("下载音频失败，HTTP 状态码 {}", r_chunk.status()));
+        }
+
+        Err(anyhow!("下载音频失败，HTTP 状态码 {}", status))
+    }
+
+    async fn fetch_remaining_chunks<F>(
+        &self,
+        build_req: &F,
+        data: &mut Vec<u8>,
+        total: u64,
+    ) -> Result<()>
+    where
+        F: Fn(Option<&str>) -> reqwest::RequestBuilder,
+    {
+        const CHUNK_SIZE: u64 = 2 * 1024 * 1024;
+        const MAX_AUDIO_BYTES: u64 = 128 * 1024 * 1024;
+        let target_total = total.min(MAX_AUDIO_BYTES);
+
+        while (data.len() as u64) < target_total {
+            let start = data.len() as u64;
+            let end = (start + CHUNK_SIZE - 1).min(target_total - 1);
+            let range = format!("bytes={start}-{end}");
+            let resp = build_req(Some(&range)).send().await?;
+            if !resp.status().is_success() {
+                return Err(anyhow!(
+                    "分段下载音频失败 ({range})，HTTP 状态码 {}",
+                    resp.status()
+                ));
+            }
+            let chunk = resp.bytes().await?;
+            if chunk.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&chunk);
+        }
+        Ok(())
     }
 
     fn cleanup_old_cache(&self) {
@@ -435,6 +531,12 @@ impl AudioController {
     }
 }
 
+fn parse_content_range_total(header: Option<&str>) -> Option<u64> {
+    let val = header?;
+    let (_, total_str) = val.rsplit_once('/')?;
+    total_str.trim().parse::<u64>().ok()
+}
+
 fn guess_extension(media: &MediaUrl) -> &'static str {
     if let Some(mime) = media.mime_type.as_deref() {
         if mime.contains("flac") {
@@ -471,8 +573,7 @@ fn start_sink_on_handle(
     seek_to: Option<Duration>,
     start_paused: bool,
 ) -> std::result::Result<(Sink, Option<f64>), String> {
-    let file = File::open(path).map_err(|e| format!("无法打开缓存音频文件: {e}"))?;
-    let source = Decoder::new(BufReader::new(file)).map_err(|e| format!("音频解码失败: {e}"))?;
+    let source = SymphoniaSource::open(path)?;
     let duration_secs = source.total_duration().map(|d| d.as_secs_f64());
     let new_sink = Sink::try_new(handle).map_err(|e| format!("创建音频播放 Sink 失败: {e}"))?;
     new_sink.set_volume(effective_volume.clamp(0.0, 2.5));
@@ -539,15 +640,19 @@ fn audio_thread_loop(
                     continue;
                 };
 
-                // Measure EBU R128 integrated loudness before playback (fast scan up to 90s)
+                // Measure EBU R128 integrated loudness before playback (fast scan up to 90s; panic-safe)
                 let analysis = if loud_cfg.enabled {
-                    loudness::analyze_audio_file(
-                        &path,
-                        loud_cfg.target_lufs,
-                        loud_cfg.min_gain_db,
-                        loud_cfg.max_gain_db,
-                        90,
-                    )
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        loudness::analyze_audio_file(
+                            &path,
+                            loud_cfg.target_lufs,
+                            loud_cfg.min_gain_db,
+                            loud_cfg.max_gain_db,
+                            90,
+                        )
+                    }))
+                    .ok()
+                    .flatten()
                 } else {
                     None
                 };
@@ -560,7 +665,12 @@ fn audio_thread_loop(
                 }
                 let eff_vol = effective_vol(volume, loud_cfg, analysis);
 
-                match start_sink_on_handle(handle, &path, eff_vol, None, false) {
+                let open_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    start_sink_on_handle(handle, &path, eff_vol, None, false)
+                }))
+                .unwrap_or_else(|_| Err("音频解码器遇到异常流已安全拦截".into()));
+
+                match open_res {
                     Ok((new_sink, duration_secs)) => {
                         sink = Some(new_sink);
                         current_track_id = Some(track_id.clone());

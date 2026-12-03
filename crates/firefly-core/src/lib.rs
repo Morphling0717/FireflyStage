@@ -1,4 +1,5 @@
 pub mod config;
+pub mod decoder;
 pub mod event;
 pub mod loudness;
 pub mod model;
@@ -666,13 +667,37 @@ impl FireflyEngine {
             }
         }
         if found_media.is_none() {
+            let mut fallback_candidate: Option<MediaInfo> = None;
+            let multi_source = cmd.sources.len() > 1;
             for source in &cmd.sources {
                 if let Ok(list) = self.registry.search(source, &cmd.keyword, 1, 5).await {
                     if let Some(first) = list.into_iter().next() {
-                        found_media = Some(first);
-                        break;
+                        if !multi_source {
+                            found_media = Some(first);
+                            break;
+                        }
+                        // For general `点歌` multi-source fallback, verify the track actually has a playable stream
+                        // so VIP/no-copyright tracks on source #1 automatically fall through to source #2/#3!
+                        let prefer_video =
+                            cmd.explicit_video_command && first.media_kind == MediaKind::Video;
+                        let playable = self
+                            .registry
+                            .get_media_urls(&first.meta, Quality::K320, prefer_video)
+                            .await
+                            .map(|u| !u.is_empty())
+                            .unwrap_or(false);
+                        if playable {
+                            found_media = Some(first);
+                            break;
+                        }
+                        if fallback_candidate.is_none() {
+                            fallback_candidate = Some(first);
+                        }
                     }
                 }
+            }
+            if found_media.is_none() {
+                found_media = fallback_candidate;
             }
         }
 
@@ -1102,10 +1127,6 @@ impl FireflyEngine {
             .await
             .unwrap_or_default();
 
-        // Register in local anti-hotlink proxy (used by OBS Video Stage, Desktop Backstage Preview & Web Remote)
-        let token = self.proxy_store.register(chosen.clone());
-        let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
-
         // Record play history
         {
             let mut st = self.state.write();
@@ -1118,6 +1139,8 @@ impl FireflyEngine {
 
         if effective_mode == PlaybackMode::VideoStage && chosen.stream_kind == MediaKind::Video {
             // Video Stage mode: OBS Overlay / Desktop video player renders video & audio via local proxy
+            let token = self.proxy_store.register(chosen);
+            let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
             {
                 let mut st = self.state.write();
                 st.status = PlayerStatus::Playing;
@@ -1130,13 +1153,34 @@ impl FireflyEngine {
             self.publish_full_snapshot();
             Ok(())
         } else {
-            // AudioOnly mode: prepare cached file & play natively in Rust via rodio + symphonia!
-            let path = match self.audio.prepare_audio_file(&item.id, &chosen).await {
-                Ok(p) => p,
-                Err(e) => {
-                    return self.handle_play_failure(&item, e.to_string()).await;
+            // AudioOnly mode: try every candidate CDN URL in order until one downloads cleanly!
+            let mut prepared: Option<(PathBuf, MediaUrl)> = None;
+            let mut last_err = None;
+            for candidate in &urls {
+                match self.audio.prepare_audio_file(&item.id, candidate).await {
+                    Ok(p) => {
+                        prepared = Some((p, candidate.clone()));
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(url = %candidate.url, %e, "Audio candidate download failed, trying next mirror");
+                        last_err = Some(e);
+                    }
+                }
+            }
+
+            let (path, winning_url) = match prepared {
+                Some(pair) => pair,
+                None => {
+                    let msg = last_err
+                        .map(|e| e.to_string())
+                        .unwrap_or_else(|| "音频下载失败".into());
+                    return self.handle_play_failure(&item, msg).await;
                 }
             };
+
+            let token = self.proxy_store.register(winning_url);
+            let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
 
             {
                 let mut st = self.state.write();

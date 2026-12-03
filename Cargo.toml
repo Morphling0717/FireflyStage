@@ -63,6 +63,7 @@ directories = "6.0"
 # Storage & audio
 rusqlite = { version = "0.32", features = ["bundled"] }
 rodio = { version = "0.19", default-features = false, features = ["symphonia-all"] }
+symphonia = { version = "0.5", features = ["all"] }
 walkdir = "2.5"
 lofty = "0.22"
 
