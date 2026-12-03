@@ -1,0 +1,94 @@
+# 萤幕 · FireflyStage 开发日志（DEVLOG）
+
+> 记录项目从零立项、技术选型、核心模块落地、排坑修复到首次推送 GitHub 的完整演进过程。
+> 仓库地址：https://github.com/Morphling0717/FireflyStage
+
+---
+
+## 2026-12-03 — v0.1.0 初始完整版本（Commit `1acb086`）
+
+### 一、项目定位与核心技术决策
+
+本项目以开源项目 **AynaLivePlayer** 与 **miaosic（MIT）** 的架构思想为参考，面向 **Windows 泛用户主播** 从零使用 **原生 Rust + Tauri v2** 全新重制，定位为“零外部依赖、双击即用、高颜值”的 B 站直播自动点歌 & BV 点视频工作台。
+
+#### 关键架构决策记录（ADR）
+
+| 决策项 | 选定方案 | 核心理由 |
+| --- | --- | --- |
+| **桌面端形态** | **原生 Rust Core + Tauri v2（Edge WebView2）** | 1. 用户高度重视 UI 颜值与消费级质感；<br>2. B 站 BV 后台审片预览可直接用原生 `<video>` 零额外二进制实现硬件解码；<br>3. OBS 浏览器源本身为网页引擎，可与主控台实时预览共用同一份组件；<br>4. 所有核心逻辑仍在纯 Rust Workspace 中，与 UI 壳完全解耦。 |
+| **音频播放内核** | **纯 Rust `rodio` + `symphonia-all`** | Windows 泛用户无需安装 `mpv` / `ffmpeg` / Python / Node，开箱直接原生解码 MP3 / FLAC / AAC / M4A / OGG / WAV，支持枚举系统与虚拟声卡并播歌中途热切换。 |
+| **B 站 BV 播放模式** | **音视频双模式自由切换** | 支持观众 `点视频 BV...`（经本地防盗链代理在 OBS 浏览器源呈现视频画面）与 `点歌 BV...`（仅音频 + 歌词），并提供主播总控一键开关与后台静音审片窗（切纯音频 / 紧急切歌 / 拉黑 BV）。 |
+| **数据持久化** | **内嵌 SQLite（`rusqlite` bundled + WAL）** | 单文件落盘配置、排队队列、多空闲歌单、黑名单、历史记录与平台登录态，崩溃重启不丢歌单。 |
+| **构建与发版策略** | **按需触发 Windows 安装包 CI** | `.github/workflows/release.yml` 中 `main` 分支 push 仅跑轻量的 `rust-tests`；`build-windows` 仅在推送 `v*` 标签或手动触发 `workflow_dispatch` 时运行，避免日常开发反复消耗构建时间。 |
+
+---
+
+### 二、阶段性开发里程碑
+
+#### 阶段 1：MVP 核心 Workspace 与双端界面落地
+- **`crates/firefly-miaosic`**：建立 `MediaProvider` 统一抽象与 `MediaRegistry`，先期完成网易云音乐（WEAPI + 扫码登录）、QQ 音乐（`zzb` 签名 + Cookie）、B 站视频（`BV`/`av`/`b23.tv`/分 P/合集/收藏夹 + WBI 签名 + 音视频双流 + 扫码登录）、本地曲库（`walkdir` + `lofty` 标签与 `.lrc` 扫描）及通用双语 LRC 歌词解析器。
+- **`crates/firefly-liveroom`**：原生实现 B 站直播间二进制封包协议（`protocol.rs`，支持 Zlib / Brotli 递归解压）、真实房间号初始化 + WBI `getDanmuInfo` + WSS 长连 + 30 秒心跳 + 指数退避断线重连，完整解析 `DANMU_MSG`、`SEND_GIFT`、`GUARD_BUY`、`SUPER_CHAT_MESSAGE`，并提供离线模拟弹幕注入能力。
+- **`crates/firefly-core`**：实现强类型异步 `EventBus`、独立线程 `NativeAudioPlayer`（含远程流本地缓存与自动清理）、SQLite 存储层、以及 `diange`（点歌规则/舰长插队/去重/冷却/时长限制/粉丝牌门槛）、`qiege`（点歌者/舰长/房管切歌 + 投票切歌）、`textinfo`（导出 OBS 文本源 `current.txt` / `playlist.txt`）插件。
+- **`crates/firefly-server`**：搭建 Axum HTTP + WebSocket 服务（默认端口 `29580`）及支持 `Range` 请求的本地防盗链流媒体代理 `/proxy/media/{token}`（自动注入上游 `Referer` / `User-Agent` / `Cookie`，解决 OBS `<video>` 403 与跨域问题）。
+- **`apps/desktop`**：搭建 Tauri v2 壳（含系统托盘、事件桥接）与 React 19 + Tailwind v4 双入口构建（`index.html` 主控台 + `overlay.html` 透明 OBS 叠加层），内置 4 套 OBS 主题皮肤：**萤火微光（Firefly）**、**极简毛玻璃（Glass）**、**黑胶唱片机（Vinyl）**、**赛博霓虹（Cyber）**。
+
+#### 阶段 2：音源 9/9 全量对齐 `miaosic`
+对照 `AynaLivePlayer/miaosic` 补齐剩余全部 5 个音源，实现 **9/9 音源全覆盖**：
+- **酷我音乐（`kuwo`）**：纯 Rust 实现 64 位 `KuwoDES` 加密与校验头，支持搜索、MP3/FLAC 直链、歌词与歌单导入。
+- **酷狗音乐（`kugou`）**：实现 Android / Web 双端签名算法、扫码登录、歌单导入与高音质解析。
+- **酷狗伴奏（`kugou-instr`）**：共享酷狗签名内核，面向唱见主播提供 `点伴奏` 专用检索（默认关闭总点歌池自动匹配，避免普通点歌误播伴奏，可按指令触发或自由开启）。
+- **咪咕音乐（`migu`）**：实现多品质音频检索、歌词、歌单导入与 Cookie 登录态管理。
+- **B 站音频区（`bilibili`）**：支持 `au` 编号音频检索与直链解析。
+- 同步在 `Storage::load_config` 加入新增音源配置自动回填机制，并在前端 `SearchRequestPanel`、`RulesPanel`、`RoomAccountPanel` 全量接入 9 平台展示、优先级排序与鉴权。
+
+#### 阶段 3：第一批核心播放器能力对齐 `AynaLivePlayer`
+- **音频输出设备热切换**：通过 `rodio::cpal` 枚举系统全部输出设备（含 VB-Cable 等虚拟声卡），支持播放中途切换声卡并尽量保留当前进度，设备拔出时自动回退系统默认设备。
+- **多空闲歌单 & 播放顺序模式**：支持新建 / 重命名 / 删除 / 切换激活歌单、收藏当前或搜索歌曲到指定歌单、将外部歌单导入新歌单或已有歌单，以及 `Sequential`（顺序）/ `Shuffle`（随机）/ `RepeatOne`（单曲循环）切换；旧版 `idle_items` 表自动迁移至 `saved_playlists`。
+- **弹幕音量控制插件（`yinliang`）**：支持房管/舰长通过弹幕指令 `音量调大|大声点`、`音量调小|小声点`、`音量 <0-100>` 实时调音。
+- **超长硬截断防搞事**：补充 `skip_on_play_exceed`（解码出真实时长超限时立即跳过）与 `skip_on_reach_exceed`（播到上限秒数自动切歌）。
+- **本地曲库配置与扫描**：规则面板新增本地音乐目录配置与一键重新扫描入口。
+- **接口全量对齐**：Tauri v2 IPC 共暴露 **41 个原生命令**，`firefly-server` 同步补齐全部对应 HTTP/WS 远程接口。
+
+#### 阶段 4：资源完善与首次推送
+- 生成多尺寸应用与托盘图标（`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.png`、`icon.ico`）。
+- 调整 `.github/workflows/release.yml`，确保普通提交至 `main` 仅运行 Rust 单元测试，不触发 Windows 安装包打包。
+- 首次提交 `1acb086`（70 个文件，17,103 行代码）并推送至 `origin/main`。
+
+---
+
+### 三、关键排坑记录
+
+1. **pnpm v11 `onlyBuiltDependencies` 警告与交互卡顿**
+   - 现象：将 `pnpm.onlyBuiltDependencies` 写在 `package.json` 会触发 pnpm v11 弃用警告和交互确认。
+   - 解决：迁移至 `apps/desktop/pnpm-workspace.yaml`。
+2. **`crates/firefly-core/src/lib.rs` 借用冲突（`E0499`）**
+   - 现象：持有 `st.now_playing.as_mut()` 可变借用期间修改 `st.status`。
+   - 解决：先克隆所需快照字段、结束可变借用后再更新状态。
+3. **B 站 WBI 单元测试 MD5 期望值不一致（`crates/firefly-miaosic/src/wbi.rs`）**
+   - 现象：初始手写测试向量 MD5 与算法输出不匹配。
+   - 解决：使用标准 Python `hashlib.md5` 对规范拼接串交叉验证，修正测试期望值为 `6149fdadf571698ca7e6a567265cd0ee`。
+4. **咪咕音乐请求参数类型不一致（`crates/firefly-miaosic/src/providers/migu.rs`）**
+   - 现象：`.query(&[...])` 数组中混用了 `&String` 与 `&str`。
+   - 解决：统一使用 `.as_str()`。
+5. **音频播放器冗余赋值告警（`crates/firefly-core/src/player.rs`）**
+   - 现象：切换设备前 `stream_handle = None;` 触发 `unused_assignments` 警告。
+   - 解决：改为 `let _ = stream_handle.take();`，实现全工作区 0 warnings。
+6. **避免 `main` 推送误触发 Windows 打包消耗 CI**
+   - 解决：在 `.github/workflows/release.yml` 为 `build-windows` 添加 `if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'`。
+
+---
+
+### 四、当前验证状态（截至 Commit `1acb086`）
+
+#### 已通过（离线验证，全量 0 Error / 0 Warning）
+- `cargo test --offline -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server`：**21 / 21 通过**
+  - `firefly-miaosic`：13 项（加密/签名/正则/WBI/LRC 等）
+  - `firefly-core`：5 项（SQLite/点歌/切歌/音量/规则）
+  - `firefly-liveroom`：3 项（二进制封包/Zlib/Brotli 解压与事件解析）
+- `cargo check --offline -p firefly-stage-desktop`：**0 错误、0 警告**
+- `apps/desktop`：`tsc --noEmit` + `vite build`：**0 错误**，成功产出 `dist/index.html` 与 `dist/overlay.html`。
+
+#### 尚未完成（留待 Windows 真机联调）
+- **尚未进行 8 个在线音源真实公网 API 联调**（各平台随时可能调整风控 Header、签名参数或返回字段）。
+- **尚未进行真实 B 站直播间 WSS 挂机测试**。
+- **尚未在 Windows 真实环境中验证 WebView2 `<video>` 播放、WASAPI 虚拟声卡热切换、系统托盘行为与 NSIS 安装包安装体验**。

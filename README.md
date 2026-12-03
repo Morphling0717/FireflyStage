@@ -64,6 +64,13 @@ pnpm tauri build
 
 ---
 
+## 相关文档
+
+- [开发日志（DEVLOG）](./docs/DEVLOG.md)：架构选型决策、阶段性里程碑、排坑记录与验证状态
+- [交接与 Windows 实测手册（HANDOFF）](./docs/HANDOFF.md)：代码导航、9 音源速查表、Windows 调试/打包指南、真机实测 Checklist 与后续 Backlog
+
+---
+
 ## 致谢与许可
 
 本项目架构设计与多音源抽象深受开源项目 [AynaLivePlayer](https://github.com/AynaLivePlayer/AynaLivePlayer) 与 [miaosic](https://github.com/AynaLivePlayer/miaosic)（MIT License）启发，核心功能以原生 Rust 完全重写并扩展。
