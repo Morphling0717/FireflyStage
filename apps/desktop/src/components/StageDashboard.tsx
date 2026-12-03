@@ -1,0 +1,780 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  ArrowUpToLine,
+  Ban,
+  Eye,
+  EyeOff,
+  Film,
+  Headphones,
+  History,
+  ListMusic,
+  MessageSquare,
+  Music2,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Repeat1,
+  Send,
+  Shuffle,
+  SkipForward,
+  Sparkles,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
+import { fireflyApi } from "../api/bridge";
+import {
+  formatTime,
+  providerBadge,
+  type AudioDeviceInfo,
+  type PlayOrderMode,
+  type QueueItem,
+  type StageSnapshot,
+} from "../types";
+
+interface StageDashboardProps {
+  snapshot: StageSnapshot;
+}
+
+export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
+  const [listTab, setListTab] = useState<"queue" | "idle" | "history">("queue");
+  const [mockUser, setMockUser] = useState("萤火测试观众");
+  const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin">("normal");
+  const [mockText, setMockText] = useState("点歌 夜曲");
+  const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
+  const [newPlName, setNewPlName] = useState("");
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const loadDevices = async () => {
+    try {
+      const list = await fireflyApi.listAudioDevices();
+      setAudioDevices(list);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    loadDevices();
+  }, []);
+
+  const cyclePlayOrder = () => {
+    const order: PlayOrderMode[] = ["sequential", "shuffle", "repeat_one"];
+    const idx = order.indexOf(snapshot.config.play_order_mode);
+    const next = order[(idx + 1) % order.length];
+    fireflyApi.setPlayOrderMode(next);
+  };
+
+  const np = snapshot.now_playing;
+  const isVideoActive =
+    Boolean(np) && np?.effective_mode === "video_stage" && Boolean(np?.proxy_url);
+  const desktopOutputsVideoAudio =
+    snapshot.config.video_audio_output === "desktop_preview";
+
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    if (!v || !isVideoActive) return;
+    v.muted = !desktopOutputsVideoAudio || snapshot.config.muted;
+    v.volume = snapshot.config.muted ? 0 : snapshot.config.volume;
+    if (snapshot.status === "paused") {
+      v.pause();
+    } else if (snapshot.status === "playing") {
+      v.play().catch(() => {});
+    }
+  }, [
+    isVideoActive,
+    desktopOutputsVideoAudio,
+    snapshot.config.muted,
+    snapshot.config.volume,
+    snapshot.status,
+    np?.proxy_url,
+  ]);
+
+  const pct =
+    np && np.duration_secs > 0
+      ? Math.min(100, Math.max(0, (np.position_secs / np.duration_secs) * 100))
+      : 0;
+
+  const sendMock = async (textOverride?: string) => {
+    const text = (textOverride ?? mockText).trim();
+    if (!text) return;
+    await fireflyApi.injectMockDanmaku(
+      mockUser || "测试观众",
+      mockRole === "admin",
+      mockRole === "guard" ? 3 : 0,
+      text,
+    );
+  };
+
+  const renderQueueRow = (item: QueueItem, idx: number, listKind: "queue" | "idle" | "history") => {
+    const badge = providerBadge(item.media.meta.provider);
+    const isBili = item.media.media_kind === "video";
+    return (
+      <div
+        key={`${listKind}-${item.id}-${idx}`}
+        className="group flex items-center gap-3 rounded-xl border border-white/[0.05] bg-white/[0.025] px-3 py-2.5 transition-all hover:border-amber-300/20 hover:bg-white/[0.05]"
+      >
+        <div className="w-6 shrink-0 text-center font-mono text-xs tabular-nums text-slate-500">
+          {idx + 1}
+        </div>
+        <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
+          {item.media.cover.url ? (
+            <img
+              src={item.media.cover.url}
+              alt={item.media.title}
+              className="h-full w-full object-cover"
+              referrerPolicy="no-referrer"
+            />
+          ) : (
+            <div className="flex h-full w-full items-center justify-center text-slate-600">
+              <Music2 className="h-4 w-4" />
+            </div>
+          )}
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-slate-100">{item.media.title}</span>
+            <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${badge.color}`}>
+              {badge.label}
+            </span>
+            {item.priority === "guard" && (
+              <span className="shrink-0 rounded border border-pink-400/30 bg-pink-500/20 px-1.5 py-0.5 text-[10px] text-pink-200">
+                舰长插队
+              </span>
+            )}
+          </div>
+          <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-400">
+            <span className="truncate">{item.media.artist || "未知"}</span>
+            <span>·</span>
+            <span className="truncate text-slate-500">点播：{item.requester.name}</span>
+            {item.media.duration_secs ? (
+              <>
+                <span>·</span>
+                <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                  {formatTime(item.media.duration_secs)}
+                </span>
+              </>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Actions */}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {isBili && listKind === "queue" && (
+            <button
+              onClick={() => fireflyApi.toggleItemMode(item.id)}
+              title="点击切换该 BV 的播放模式（出视频画面 / 仅播音频）"
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                item.playback_mode === "video_stage"
+                  ? "border-sky-400/40 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25"
+                  : "border-white/10 bg-white/5 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {item.playback_mode === "video_stage" ? (
+                <>
+                  <Film className="h-3 w-3" /> 视频
+                </>
+              ) : (
+                <>
+                  <Music2 className="h-3 w-3" /> 仅音频
+                </>
+              )}
+            </button>
+          )}
+
+          {listKind === "queue" && idx > 0 && (
+            <button
+              onClick={() => fireflyApi.promoteQueueItem(item.id)}
+              title="置顶下一首播放"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
+            >
+              <ArrowUpToLine className="h-4 w-4" />
+            </button>
+          )}
+          {listKind === "queue" && (
+            <button
+              onClick={() => fireflyApi.removeQueueItem(item.id)}
+              title="移出队列"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
+          {listKind === "idle" && (
+            <button
+              onClick={() => fireflyApi.removeIdleItem(item.id)}
+              title="从空闲歌单移除"
+              className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
+            >
+              <Trash2 className="h-4 w-4" />
+            </button>
+          )}
+          {listKind === "history" && (
+            <button
+              onClick={() => fireflyApi.enqueueMedia(item.media, item.playback_mode, false)}
+              className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-300 hover:border-amber-300/30 hover:text-amber-200"
+            >
+              重播
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+      {/* Top Row: Now Playing Hero + Backstage BV Moderation Preview */}
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+        {/* Hero Player Deck */}
+        <div className={`glass-panel relative overflow-hidden rounded-3xl p-6 ${isVideoActive ? "xl:col-span-7" : "xl:col-span-12"}`}>
+          <div className="pointer-events-none absolute -right-12 -top-12 h-48 w-48 rounded-full bg-amber-400/10 blur-3xl" />
+
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300/25 bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-200">
+                <Sparkles className="h-3.5 w-3.5" />
+                {snapshot.status === "playing"
+                  ? "正在舞台演出"
+                  : snapshot.status === "loading"
+                  ? "正在解析媒体流..."
+                  : snapshot.status === "paused"
+                  ? "已暂停"
+                  : "舞台待命"}
+              </span>
+              {snapshot.vote_skip_count > 0 && (
+                <span className="rounded-full border border-rose-400/30 bg-rose-500/15 px-2.5 py-1 text-xs text-rose-200">
+                  投票切歌 {snapshot.vote_skip_count}/{snapshot.config.qiege.vote_skip_threshold}
+                </span>
+              )}
+            </div>
+
+            {/* Host Master Switch for BV Video Stage! */}
+            <button
+              onClick={() => fireflyApi.setGlobalVideoEnabled(!snapshot.config.global_video_enabled)}
+              className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
+                snapshot.config.global_video_enabled
+                  ? "border-sky-400/40 bg-sky-400/15 text-sky-200 shadow-[0_0_20px_rgba(56,189,248,0.18)]"
+                  : "border-white/15 bg-white/5 text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              {snapshot.config.global_video_enabled ? (
+                <>
+                  <Eye className="h-3.5 w-3.5" /> BV 视频画面：已开启
+                </>
+              ) : (
+                <>
+                  <EyeOff className="h-3.5 w-3.5" /> BV 视频画面：仅音频模式
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Media Info */}
+          <div className="mt-5 flex flex-col gap-5 sm:flex-row sm:items-center">
+            <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-slate-900 shadow-2xl">
+              {np?.item.media.cover.url ? (
+                <img
+                  src={np.item.media.cover.url}
+                  alt={np.item.media.title}
+                  className="h-full w-full object-cover"
+                  referrerPolicy="no-referrer"
+                />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center text-slate-600">
+                  <Music2 className="h-9 w-9" />
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0 flex-1">
+              {np ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className={`rounded-md border px-2 py-0.5 text-[11px] font-medium ${providerBadge(np.item.media.meta.provider).color}`}>
+                      {providerBadge(np.item.media.meta.provider).label}
+                    </span>
+                    <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300">
+                      点播：{np.item.requester.name}
+                    </span>
+                    {np.effective_mode === "video_stage" && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/15 px-2 py-0.5 text-[11px] text-sky-200">
+                        <Film className="h-3 w-3" /> OBS 正在输出视频画面
+                      </span>
+                    )}
+                  </div>
+                  <h2 className="mt-2 truncate text-2xl font-bold tracking-tight text-white">
+                    {np.item.media.title}
+                  </h2>
+                  <p className="mt-0.5 truncate text-sm text-slate-400">
+                    {np.item.media.artist || "未知歌手"}
+                    {np.item.media.album ? ` · ${np.item.media.album}` : ""}
+                  </p>
+                  {np.lyric_now?.now.text && (
+                    <p className="mt-2 truncate text-sm font-medium text-amber-300/95">
+                      ♪ {np.lyric_now.now.text}
+                      {np.lyric_trans?.text ? (
+                        <span className="ml-2 text-xs font-normal text-slate-400">
+                          {np.lyric_trans.text}
+                        </span>
+                      ) : null}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <div>
+                  <h2 className="text-xl font-semibold text-slate-200">当前没有正在播放的曲目</h2>
+                  <p className="mt-1 text-sm text-slate-400">
+                    去「搜歌点播」搜一首歌、粘贴 B站 BV 号，或在下方直接模拟一条弹幕点歌试试！
+                  </p>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Scrubber + Transport Controls */}
+          <div className="mt-6">
+            <div className="flex items-center gap-3">
+              <span className="w-11 font-mono text-xs tabular-nums text-slate-400">
+                {formatTime(np?.position_secs)}
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={np?.duration_secs || 100}
+                step={1}
+                value={np?.position_secs || 0}
+                onChange={(e) => fireflyApi.seekPlayback(Number(e.target.value))}
+                disabled={!np}
+                className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-white/10 accent-amber-400"
+              />
+              <span className="w-11 text-right font-mono text-xs tabular-nums text-slate-400">
+                {formatTime(np?.duration_secs)}
+              </span>
+            </div>
+
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-center gap-2.5">
+                <button
+                  onClick={() => (np ? fireflyApi.togglePause() : fireflyApi.playNext())}
+                  className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 shadow-[0_6px_22px_rgba(245,185,95,0.35)] transition-transform hover:scale-105 active:scale-95"
+                  title="播放 / 暂停"
+                >
+                  {snapshot.status === "playing" ? (
+                    <Pause className="h-5 w-5 fill-current" />
+                  ) : (
+                    <Play className="ml-0.5 h-5 w-5 fill-current" />
+                  )}
+                </button>
+                <button
+                  onClick={() => fireflyApi.playNext()}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 text-sm font-medium text-slate-200 hover:border-amber-300/30 hover:bg-white/10"
+                >
+                  <SkipForward className="h-4 w-4" /> 切下一首
+                </button>
+                <button
+                  onClick={() => fireflyApi.stopPlayback()}
+                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-400 hover:border-rose-400/30 hover:text-rose-300"
+                  title="停止播放"
+                >
+                  <Square className="h-4 w-4" />
+                </button>
+                <button
+                  onClick={cyclePlayOrder}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-300 hover:border-amber-300/30 hover:text-amber-200"
+                  title="切换空闲歌单与单曲播放模式"
+                >
+                  {snapshot.config.play_order_mode === "shuffle" ? (
+                    <>
+                      <Shuffle className="h-3.5 w-3.5 text-amber-300" /> 随机播放
+                    </>
+                  ) : snapshot.config.play_order_mode === "repeat_one" ? (
+                    <>
+                      <Repeat1 className="h-3.5 w-3.5 text-amber-300" /> 单曲循环
+                    </>
+                  ) : (
+                    <>
+                      <Repeat className="h-3.5 w-3.5 text-slate-400" /> 顺序循环
+                    </>
+                  )}
+                </button>
+              </div>
+
+              {/* Audio Output Device Selector (VB-Cable / Virtual Audio Routing) + Volume */}
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="flex items-center gap-1.5 rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5">
+                  <Headphones className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  <select
+                    value={snapshot.config.audio_output_device ?? ""}
+                    onChange={(e) =>
+                      fireflyApi.setAudioOutputDevice(e.target.value || null)
+                    }
+                    className="max-w-[175px] bg-transparent text-xs text-slate-200 outline-none"
+                    title="选择独立音频输出设备（如 VB-Cable 虚拟声卡分轨进 OBS）"
+                  >
+                    <option value="" className="bg-[#0d111e]">
+                      默认输出设备
+                    </option>
+                    {audioDevices.map((d) => (
+                      <option key={d.name} value={d.name} className="bg-[#0d111e]">
+                        {d.name}
+                        {d.is_default ? "（默认）" : ""}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    onClick={loadDevices}
+                    className="rounded p-0.5 text-slate-500 hover:text-amber-300"
+                    title="刷新音频输出设备列表"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => fireflyApi.setMuted(!snapshot.config.muted)}
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
+                  >
+                    {snapshot.config.muted || snapshot.config.volume === 0 ? (
+                      <VolumeX className="h-4 w-4 text-rose-400" />
+                    ) : (
+                      <Volume2 className="h-4 w-4 text-amber-300" />
+                    )}
+                  </button>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.01}
+                    value={snapshot.config.muted ? 0 : snapshot.config.volume}
+                    onChange={(e) => fireflyApi.setVolume(Number(e.target.value))}
+                    className="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-white/10 accent-amber-400"
+                  />
+                  <span className="w-9 font-mono text-xs tabular-nums text-slate-400">
+                    {Math.round((snapshot.config.muted ? 0 : snapshot.config.volume) * 100)}%
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Backstage BV Video Moderation Window (Anti-Troll Preview!) */}
+        {isVideoActive && np && (
+          <div className="glass-panel flex flex-col justify-between rounded-3xl p-5 xl:col-span-5">
+            <div>
+              <div className="mb-3 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Film className="h-4 w-4 text-sky-400" />
+                  <span className="text-sm font-semibold text-white">后台审片窗（防翻车）</span>
+                </div>
+                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-slate-300">
+                  {desktopOutputsVideoAudio ? "本窗口出声" : "静音预览（OBS 出声）"}
+                </span>
+              </div>
+
+              <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-black">
+                <video
+                  ref={previewVideoRef}
+                  key={np.item.id}
+                  src={np.proxy_url ?? undefined}
+                  autoPlay
+                  playsInline
+                  muted={!desktopOutputsVideoAudio || snapshot.config.muted}
+                  className="aspect-video w-full object-contain"
+                  onTimeUpdate={(e) => {
+                    if (!desktopOutputsVideoAudio) return;
+                    const v = e.currentTarget;
+                    fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                  }}
+                  onEnded={() => {
+                    if (desktopOutputsVideoAudio) {
+                      fireflyApi.reportVideoEnded(np.item.id);
+                    }
+                  }}
+                />
+                <div
+                  className="h-1 bg-sky-400 transition-all duration-300"
+                  style={{ width: `${pct}%` }}
+                />
+              </div>
+            </div>
+
+            {/* Emergency Host Moderation Controls */}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => fireflyApi.toggleItemMode(np.item.id)}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-amber-300/30 bg-amber-400/10 px-3 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+              >
+                <EyeOff className="h-3.5 w-3.5" /> 关画面改播音频
+              </button>
+              <button
+                onClick={() => fireflyApi.playNext()}
+                className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+              >
+                <SkipForward className="h-3.5 w-3.5" /> 紧急切掉
+              </button>
+              <button
+                onClick={async () => {
+                  await fireflyApi.addBlacklist(
+                    "bvid",
+                    np.item.media.meta.identifier,
+                    false,
+                    `后台审片拦截：${np.item.media.title}`,
+                  );
+                  await fireflyApi.playNext();
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/20 px-3 py-2 text-xs font-medium text-rose-100 hover:bg-rose-500/35"
+                title="拉黑该 BV 并立即切歌"
+              >
+                <Ban className="h-3.5 w-3.5" /> 拉黑 BV
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom Split: Queue/Idle/History + Live Danmaku & Simulator */}
+      <div className="grid min-h-[380px] flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+        {/* Queue Panel */}
+        <div className="glass-panel flex flex-col rounded-3xl p-5 lg:col-span-7">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-black/25 p-1">
+              <button
+                onClick={() => setListTab("queue")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  listTab === "queue"
+                    ? "bg-amber-400/20 text-amber-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <ListMusic className="h-3.5 w-3.5" /> 待播队列 ({snapshot.queue.length})
+              </button>
+              <button
+                onClick={() => setListTab("idle")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  listTab === "idle"
+                    ? "bg-amber-400/20 text-amber-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Music2 className="h-3.5 w-3.5" /> 空闲歌单 ({snapshot.idle_playlist.length})
+              </button>
+              <button
+                onClick={() => setListTab("history")}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  listTab === "history"
+                    ? "bg-amber-400/20 text-amber-200"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <History className="h-3.5 w-3.5" /> 播放历史 ({snapshot.history.length})
+              </button>
+            </div>
+
+            {listTab === "queue" && snapshot.queue.length > 0 && (
+              <button
+                onClick={() => fireflyApi.clearQueue()}
+                className="text-xs text-slate-400 hover:text-rose-300"
+              >
+                清空队列
+              </button>
+            )}
+            {listTab === "idle" && snapshot.idle_playlist.length > 0 && (
+              <button
+                onClick={() => fireflyApi.clearIdlePlaylist()}
+                className="text-xs text-slate-400 hover:text-rose-300"
+              >
+                清空空闲歌单
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 space-y-2 overflow-y-auto pr-1">
+            {listTab === "queue" &&
+              (snapshot.queue.length > 0 ? (
+                snapshot.queue.map((item, idx) => renderQueueRow(item, idx, "queue"))
+              ) : (
+                <div className="flex h-48 flex-col items-center justify-center text-sm text-slate-500">
+                  <ListMusic className="mb-2 h-8 w-8 opacity-40" />
+                  待播队列为空，观众发弹幕「点歌 歌名」或「点视频 BV号」将自动进入这里
+                </div>
+              ))}
+
+            {listTab === "idle" && (
+              <div className="space-y-3">
+                {/* Multi-playlist switcher */}
+                <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-white/[0.06] bg-black/25 p-2">
+                  {snapshot.saved_playlists.map((pl) => {
+                    const active = pl.id === snapshot.active_playlist_id;
+                    return (
+                      <div
+                        key={pl.id}
+                        className={`inline-flex items-center gap-1 rounded-xl border px-2.5 py-1 text-xs transition-colors ${
+                          active
+                            ? "border-amber-300/40 bg-amber-400/20 text-amber-100"
+                            : "border-white/10 bg-white/5 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        <button onClick={() => fireflyApi.setActivePlaylist(pl.id)}>
+                          {pl.name} <span className="font-mono text-[10px] opacity-75">({pl.items.length})</span>
+                        </button>
+                        {snapshot.saved_playlists.length > 1 && (
+                          <button
+                            onClick={() => fireflyApi.deletePlaylist(pl.id)}
+                            className="ml-0.5 text-slate-500 hover:text-rose-300"
+                            title="删除该歌单"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                  <div className="ml-auto flex items-center gap-1">
+                    <input
+                      value={newPlName}
+                      onChange={(e) => setNewPlName(e.target.value)}
+                      onKeyDown={async (e) => {
+                        if (e.key === "Enter" && newPlName.trim()) {
+                          await fireflyApi.createPlaylist(newPlName.trim());
+                          setNewPlName("");
+                        }
+                      }}
+                      placeholder="新歌单名..."
+                      className="w-24 rounded-lg border border-white/10 bg-black/40 px-2 py-1 text-[11px] text-white outline-none focus:border-amber-300/40"
+                    />
+                    <button
+                      onClick={async () => {
+                        if (!newPlName.trim()) return;
+                        await fireflyApi.createPlaylist(newPlName.trim());
+                        setNewPlName("");
+                      }}
+                      className="inline-flex items-center gap-0.5 rounded-lg border border-amber-300/30 bg-amber-400/15 px-2 py-1 text-[11px] text-amber-200 hover:bg-amber-400/25"
+                    >
+                      <Plus className="h-3 w-3" /> 新建
+                    </button>
+                  </div>
+                </div>
+
+                {snapshot.idle_playlist.length > 0 ? (
+                  snapshot.idle_playlist.map((item, idx) => renderQueueRow(item, idx, "idle"))
+                ) : (
+                  <div className="flex h-40 flex-col items-center justify-center text-sm text-slate-500">
+                    当前歌单为空 — 前往「搜歌点播」粘贴歌单/收藏夹链接或点击曲目「收藏」添加！
+                  </div>
+                )}
+              </div>
+            )}
+
+            {listTab === "history" &&
+              (snapshot.history.length > 0 ? (
+                snapshot.history.map((item, idx) => renderQueueRow(item, idx, "history"))
+              ) : (
+                <div className="flex h-48 flex-col items-center justify-center text-sm text-slate-500">
+                  暂无历史播放记录
+                </div>
+              ))}
+          </div>
+        </div>
+
+        {/* Live Danmaku + Simulator Panel */}
+        <div className="glass-panel flex flex-col rounded-3xl p-5 lg:col-span-5">
+          <div className="mb-3 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <MessageSquare className="h-4 w-4 text-amber-300" />
+              <span className="text-sm font-semibold text-white">实时弹幕与指令测试台</span>
+            </div>
+            <span className="text-[11px] text-slate-400">
+              {snapshot.recent_danmaku.length} 条记录
+            </span>
+          </div>
+
+          <div className="mb-3 flex-1 space-y-2 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/25 p-3">
+            {snapshot.recent_danmaku.length === 0 ? (
+              <div className="flex h-full min-h-[160px] flex-col items-center justify-center text-center text-xs text-slate-500">
+                连接直播间后弹幕会实时滚动显示；
+                <br />
+                未开播时也可以直接用下方模拟器测试点歌/点视频！
+              </div>
+            ) : (
+              [...snapshot.recent_danmaku].reverse().map((dm, idx) => (
+                <div key={`${dm.timestamp_ms}-${idx}`} className="text-xs leading-relaxed">
+                  {dm.user.guard_level > 0 && (
+                    <span className="mr-1 rounded bg-pink-500/25 px-1.5 py-0.5 text-[10px] text-pink-200">
+                      舰长
+                    </span>
+                  )}
+                  {dm.user.medal && (
+                    <span className="mr-1 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-200">
+                      {dm.user.medal.name} {dm.user.medal.level}
+                    </span>
+                  )}
+                  <span className="font-medium text-sky-300">{dm.user.name}：</span>
+                  <span className="text-slate-100">{dm.text}</span>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Mock Danmaku Tester */}
+          <div className="space-y-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
+            <div className="flex flex-wrap gap-1.5">
+              {["点歌 夜曲", "点q歌 晴天", "点伴奏 晴天", "点视频 BV1GJ411x7h7", "切歌", "音量调大"].map((preset) => (
+                <button
+                  key={preset}
+                  onClick={() => {
+                    setMockText(preset);
+                    sendMock(preset);
+                  }}
+                  className="rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-300 hover:border-amber-300/35 hover:text-amber-200"
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                value={mockUser}
+                onChange={(e) => setMockUser(e.target.value)}
+                placeholder="模拟昵称"
+                className="w-24 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
+              />
+              <button
+                onClick={() =>
+                  setMockRole((r) => (r === "normal" ? "guard" : r === "guard" ? "admin" : "normal"))
+                }
+                className={`shrink-0 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
+                  mockRole === "guard"
+                    ? "border-pink-400/40 bg-pink-500/20 text-pink-200"
+                    : mockRole === "admin"
+                    ? "border-amber-400/40 bg-amber-500/20 text-amber-200"
+                    : "border-white/10 bg-black/35 text-slate-400"
+                }`}
+              >
+                {mockRole === "guard" ? "舰长" : mockRole === "admin" ? "房管" : "普通"}
+              </button>
+              <input
+                value={mockText}
+                onChange={(e) => setMockText(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && sendMock()}
+                placeholder="输入弹幕指令测试..."
+                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
+              />
+              <button
+                onClick={() => sendMock()}
+                className="inline-flex items-center gap-1 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+              >
+                <Send className="h-3.5 w-3.5" /> 发送
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,339 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoAudioOutput {
+    /// OBS Browser Source outputs video audio (recommended when OBS is open)
+    ObsOverlay,
+    /// Desktop backstage preview outputs video audio (handy for testing without OBS)
+    DesktopPreview,
+}
+
+impl Default for VideoAudioOutput {
+    fn default() -> Self {
+        Self::ObsOverlay
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayOrderMode {
+    #[default]
+    Sequential,
+    Shuffle,
+    RepeatOne,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct YinliangConfig {
+    pub enabled: bool,
+    pub allow_admin: bool,
+    pub allow_guard: bool,
+    pub volume_up_cmd: String,
+    pub volume_down_cmd: String,
+    pub volume_set_cmd: String,
+    pub step: f32,
+    pub min_volume: f32,
+    pub max_volume: f32,
+}
+
+impl Default for YinliangConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_admin: true,
+            allow_guard: false,
+            volume_up_cmd: "音量调大|大声点".into(),
+            volume_down_cmd: "音量调小|小声点".into(),
+            volume_set_cmd: "音量".into(),
+            step: 0.1,
+            min_volume: 0.05,
+            max_volume: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceRule {
+    pub enable: bool,
+    pub command: String,
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiangeConfig {
+    pub enabled: bool,
+    /// General song request commands separated by '|' (e.g. "点歌|点播")
+    pub song_commands: String,
+    /// Video stage request commands separated by '|' (e.g. "点视频|点播视频")
+    pub video_commands: String,
+    pub allow_everyone: bool,
+    pub allow_guard: bool,
+    pub allow_admin: bool,
+    pub medal_name: String,
+    pub medal_min_level: u32,
+    pub queue_max: usize,
+    pub user_max: usize,
+    pub cooldown_secs: u64,
+    pub guard_priority_insert: bool,
+    pub skip_idle_on_request: bool,
+    pub dedupe_in_queue: bool,
+    /// Max allowed audio duration in seconds (0 = unlimited)
+    pub max_audio_duration_secs: u64,
+    /// Max allowed video duration in seconds (0 = unlimited)
+    pub max_video_duration_secs: u64,
+    /// Skip immediately once actual decoded duration exceeds max limit
+    #[serde(default = "default_true")]
+    pub skip_on_play_exceed: bool,
+    /// Skip automatically if playback position reaches max limit mid-song
+    #[serde(default = "default_true")]
+    pub skip_on_reach_exceed: bool,
+    /// Default playback mode when someone requests a BV via plain `点歌 BV...`
+    pub default_bv_video_mode: bool,
+    pub sources: HashMap<String, SourceRule>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_playlist_id() -> String {
+    "default".to_string()
+}
+
+impl Default for DiangeConfig {
+    fn default() -> Self {
+        let mut sources = HashMap::new();
+        sources.insert(
+            "netease".into(),
+            SourceRule {
+                enable: true,
+                command: "点w歌".into(),
+                priority: 1,
+            },
+        );
+        sources.insert(
+            "kuwo".into(),
+            SourceRule {
+                enable: true,
+                command: "点k歌".into(),
+                priority: 2,
+            },
+        );
+        sources.insert(
+            "bilibili-video".into(),
+            SourceRule {
+                enable: true,
+                command: "点b歌".into(),
+                priority: 3,
+            },
+        );
+        sources.insert(
+            "qq".into(),
+            SourceRule {
+                enable: true,
+                command: "点q歌".into(),
+                priority: 4,
+            },
+        );
+        sources.insert(
+            "kugou".into(),
+            SourceRule {
+                enable: true,
+                command: "点kg歌".into(),
+                priority: 5,
+            },
+        );
+        sources.insert(
+            "migu".into(),
+            SourceRule {
+                enable: true,
+                command: "点m歌".into(),
+                priority: 6,
+            },
+        );
+        sources.insert(
+            "bilibili".into(),
+            SourceRule {
+                enable: true,
+                command: "点au歌".into(),
+                priority: 7,
+            },
+        );
+        sources.insert(
+            "local".into(),
+            SourceRule {
+                enable: true,
+                command: "点l歌".into(),
+                priority: 8,
+            },
+        );
+        sources.insert(
+            "kugou-instr".into(),
+            SourceRule {
+                enable: false,
+                command: "点伴奏".into(),
+                priority: 9,
+            },
+        );
+
+        Self {
+            enabled: true,
+            song_commands: "点歌|点播".into(),
+            video_commands: "点视频|点播视频".into(),
+            allow_everyone: true,
+            allow_guard: true,
+            allow_admin: true,
+            medal_name: String::new(),
+            medal_min_level: 0,
+            queue_max: 64,
+            user_max: 5,
+            cooldown_secs: 15,
+            guard_priority_insert: true,
+            skip_idle_on_request: true,
+            dedupe_in_queue: true,
+            max_audio_duration_secs: 600,
+            max_video_duration_secs: 480,
+            skip_on_play_exceed: true,
+            skip_on_reach_exceed: true,
+            default_bv_video_mode: false,
+            sources,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QiegeConfig {
+    pub enabled: bool,
+    pub commands: String,
+    pub allow_requester: bool,
+    pub allow_guard: bool,
+    pub allow_admin: bool,
+    /// Number of unique normal viewers voting to skip current item (0 = disabled)
+    pub vote_skip_threshold: usize,
+}
+
+impl Default for QiegeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            commands: "切歌|下一首".into(),
+            allow_requester: true,
+            allow_guard: true,
+            allow_admin: true,
+            vote_skip_threshold: 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayConfig {
+    /// Visual preset: "firefly" | "glass" | "vinyl" | "cyber"
+    pub theme: String,
+    pub opacity: f32,
+    pub scale: f32,
+    pub corner_radius: u16,
+    pub accent_color: String,
+    pub show_lyrics: bool,
+    pub show_translation: bool,
+    pub show_queue: bool,
+    pub max_visible_queue: usize,
+    pub show_requester: bool,
+    /// Video stage layout: "fullscreen" | "card" | "pip"
+    pub video_layout: String,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            theme: "firefly".into(),
+            opacity: 0.92,
+            scale: 1.0,
+            corner_radius: 20,
+            accent_color: "#f5b95f".into(),
+            show_lyrics: true,
+            show_translation: true,
+            show_queue: true,
+            max_visible_queue: 5,
+            show_requester: true,
+            video_layout: "card".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextInfoConfig {
+    pub enabled: bool,
+    pub output_dir: String,
+    pub current_template: String,
+    pub playlist_template: String,
+}
+
+impl Default for TextInfoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            output_dir: String::new(),
+            current_template: "正在播放：{title} - {artist}（点播：{user}）".into(),
+            playlist_template: "{index}. {title} - {artist} [{user}]".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    pub server_port: u16,
+    pub allow_lan_remote: bool,
+    pub room_id: Option<u64>,
+    pub auto_connect_room: bool,
+    pub volume: f32,
+    pub muted: bool,
+    /// Preferred audio output device name (`None` = system default; e.g. "CABLE Input (VB-Audio Virtual Cable)")
+    #[serde(default)]
+    pub audio_output_device: Option<String>,
+    /// Idle playlist & single-track play order mode
+    #[serde(default)]
+    pub play_order_mode: PlayOrderMode,
+    /// Active saved playlist ID used for idle playback
+    #[serde(default = "default_playlist_id")]
+    pub active_playlist_id: String,
+    /// Master host toggle: when false, BV video items play audio-only without showing video on OBS
+    pub global_video_enabled: bool,
+    pub video_audio_output: VideoAudioOutput,
+    pub use_idle_playlist: bool,
+    pub play_next_on_error: bool,
+    pub local_music_dirs: Vec<String>,
+    pub diange: DiangeConfig,
+    pub qiege: QiegeConfig,
+    #[serde(default)]
+    pub yinliang: YinliangConfig,
+    pub overlay: OverlayConfig,
+    pub textinfo: TextInfoConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server_port: 29580,
+            allow_lan_remote: true,
+            room_id: None,
+            auto_connect_room: false,
+            volume: 0.75,
+            muted: false,
+            audio_output_device: None,
+            play_order_mode: PlayOrderMode::Sequential,
+            active_playlist_id: default_playlist_id(),
+            global_video_enabled: true,
+            video_audio_output: VideoAudioOutput::ObsOverlay,
+            use_idle_playlist: true,
+            play_next_on_error: true,
+            local_music_dirs: Vec::new(),
+            diange: DiangeConfig::default(),
+            qiege: QiegeConfig::default(),
+            yinliang: YinliangConfig::default(),
+            overlay: OverlayConfig::default(),
+            textinfo: TextInfoConfig::default(),
+        }
+    }
+}

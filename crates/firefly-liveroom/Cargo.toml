@@ -1,0 +1,22 @@
+[package]
+name = "firefly-liveroom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust Bilibili live room danmaku & gift WebSocket client"
+
+[dependencies]
+tokio.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+brotli.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+firefly-miaosic.workspace = true

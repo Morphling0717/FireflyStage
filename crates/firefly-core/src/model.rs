@@ -1,0 +1,168 @@
+use crate::config::AppConfig;
+use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveUser};
+use firefly_miaosic::{LyricContext, LyricLine, Lyrics, MediaInfo};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaybackMode {
+    #[default]
+    AudioOnly,
+    VideoStage,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestPriority {
+    #[default]
+    Normal = 0,
+    Guard = 10,
+    Gift = 20,
+    Host = 30,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueItem {
+    pub id: String,
+    pub media: MediaInfo,
+    pub requester: LiveUser,
+    pub playback_mode: PlaybackMode,
+    pub priority: RequestPriority,
+    pub requested_at_ms: i64,
+    pub is_idle: bool,
+}
+
+impl QueueItem {
+    pub fn new(
+        media: MediaInfo,
+        requester: LiveUser,
+        playback_mode: PlaybackMode,
+        priority: RequestPriority,
+        is_idle: bool,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            media,
+            requester,
+            playback_mode,
+            priority,
+            requested_at_ms: chrono::Utc::now().timestamp_millis(),
+            is_idle,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BlacklistKind {
+    Keyword,
+    Title,
+    UserUid,
+    Bvid,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlacklistEntry {
+    pub id: String,
+    pub kind: BlacklistKind,
+    pub value: String,
+    pub exact: bool,
+    pub reason: String,
+}
+
+impl BlacklistEntry {
+    pub fn new(kind: BlacklistKind, value: impl Into<String>, exact: bool, reason: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            kind,
+            value: value.into(),
+            exact,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlayerStatus {
+    #[default]
+    Idle,
+    Loading,
+    Playing,
+    Paused,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NowPlaying {
+    pub item: QueueItem,
+    /// Effective playback mode after applying host `global_video_enabled` switch
+    pub effective_mode: PlaybackMode,
+    /// Local proxy token registered in MediaProxyRegistry
+    pub stream_token: Option<String>,
+    /// Local HTTP URL (`http://127.0.0.1:{port}/proxy/media/{token}`) playable in OBS & backstage preview
+    pub proxy_url: Option<String>,
+    pub duration_secs: f64,
+    pub position_secs: f64,
+    pub lyrics: Vec<Lyrics>,
+    pub lyric_now: Option<LyricContext>,
+    pub lyric_trans: Option<LyricLine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToastNotice {
+    pub id: String,
+    /// "info" | "success" | "warning" | "error"
+    pub level: String,
+    pub title: String,
+    pub detail: String,
+    pub timestamp_ms: i64,
+}
+
+impl ToastNotice {
+    pub fn new(level: &str, title: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            level: level.to_string(),
+            title: title.into(),
+            detail: detail.into(),
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedPlaylist {
+    pub id: String,
+    pub name: String,
+    pub items: Vec<QueueItem>,
+}
+
+impl SavedPlaylist {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, items: Vec<QueueItem>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            items,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageSnapshot {
+    pub status: PlayerStatus,
+    pub now_playing: Option<NowPlaying>,
+    pub queue: Vec<QueueItem>,
+    pub idle_playlist: Vec<QueueItem>,
+    pub saved_playlists: Vec<SavedPlaylist>,
+    pub active_playlist_id: String,
+    pub history: Vec<QueueItem>,
+    pub blacklist: Vec<BlacklistEntry>,
+    pub recent_danmaku: Vec<DanmakuMessage>,
+    pub room_id: Option<u64>,
+    pub room_state: ConnectionState,
+    pub room_message: Option<String>,
+    pub vote_skip_count: usize,
+    pub config: AppConfig,
+}

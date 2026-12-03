@@ -1,0 +1,306 @@
+export type MediaKind = "audio" | "video";
+export type PlaybackMode = "audio_only" | "video_stage";
+export type RequestPriority = "normal" | "guard" | "gift" | "host";
+export type PlayerStatus = "idle" | "loading" | "playing" | "paused" | "error";
+export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
+export type BlacklistKind = "keyword" | "title" | "user_uid" | "bvid";
+export type VideoAudioOutput = "obs_overlay" | "desktop_preview";
+export type PlayOrderMode = "sequential" | "shuffle" | "repeat_one";
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface SavedPlaylist {
+  id: string;
+  name: string;
+  items: QueueItem[];
+}
+
+export interface YinliangConfig {
+  enabled: boolean;
+  allow_admin: boolean;
+  allow_guard: boolean;
+  volume_up_cmd: string;
+  volume_down_cmd: string;
+  volume_set_cmd: string;
+  step: number;
+  min_volume: number;
+  max_volume: number;
+}
+
+export interface Picture {
+  url: string;
+}
+
+export interface MediaMeta {
+  provider: string;
+  identifier: string;
+}
+
+export interface MediaInfo {
+  title: string;
+  artist: string;
+  artists: string[];
+  album: string;
+  cover: Picture;
+  duration_secs?: number | null;
+  media_kind: MediaKind;
+  meta: MediaMeta;
+}
+
+export interface LyricLine {
+  time: number;
+  text: string;
+}
+
+export interface Lyrics {
+  lang: string;
+  lines: LyricLine[];
+}
+
+export interface LyricContext {
+  now: LyricLine;
+  index: number;
+  total: number;
+  prev: LyricLine[];
+  next: LyricLine[];
+}
+
+export interface FanMedal {
+  name: string;
+  level: number;
+}
+
+export interface LiveUser {
+  uid: string;
+  name: string;
+  is_admin: boolean;
+  guard_level: number;
+  medal?: FanMedal | null;
+}
+
+export interface DanmakuMessage {
+  room_id: number;
+  text: string;
+  user: LiveUser;
+  timestamp_ms: number;
+}
+
+export interface QueueItem {
+  id: string;
+  media: MediaInfo;
+  requester: LiveUser;
+  playback_mode: PlaybackMode;
+  priority: RequestPriority;
+  requested_at_ms: number;
+  is_idle: boolean;
+}
+
+export interface BlacklistEntry {
+  id: string;
+  kind: BlacklistKind;
+  value: string;
+  exact: boolean;
+  reason: string;
+}
+
+export interface NowPlaying {
+  item: QueueItem;
+  effective_mode: PlaybackMode;
+  stream_token?: string | null;
+  proxy_url?: string | null;
+  duration_secs: number;
+  position_secs: number;
+  lyrics: Lyrics[];
+  lyric_now?: LyricContext | null;
+  lyric_trans?: LyricLine | null;
+}
+
+export interface SourceRule {
+  enable: boolean;
+  command: string;
+  priority: number;
+}
+
+export interface DiangeConfig {
+  enabled: boolean;
+  song_commands: string;
+  video_commands: string;
+  allow_everyone: boolean;
+  allow_guard: boolean;
+  allow_admin: boolean;
+  medal_name: string;
+  medal_min_level: number;
+  queue_max: number;
+  user_max: number;
+  cooldown_secs: number;
+  guard_priority_insert: boolean;
+  skip_idle_on_request: boolean;
+  dedupe_in_queue: boolean;
+  max_audio_duration_secs: number;
+  max_video_duration_secs: number;
+  skip_on_play_exceed: boolean;
+  skip_on_reach_exceed: boolean;
+  default_bv_video_mode: boolean;
+  sources: Record<string, SourceRule>;
+}
+
+export interface QiegeConfig {
+  enabled: boolean;
+  commands: string;
+  allow_requester: boolean;
+  allow_guard: boolean;
+  allow_admin: boolean;
+  vote_skip_threshold: number;
+}
+
+export interface OverlayConfig {
+  theme: "firefly" | "glass" | "vinyl" | "cyber" | string;
+  opacity: number;
+  scale: number;
+  corner_radius: number;
+  accent_color: string;
+  show_lyrics: boolean;
+  show_translation: boolean;
+  show_queue: boolean;
+  max_visible_queue: number;
+  show_requester: boolean;
+  video_layout: "fullscreen" | "card" | "pip" | string;
+}
+
+export interface TextInfoConfig {
+  enabled: boolean;
+  output_dir: string;
+  current_template: string;
+  playlist_template: string;
+}
+
+export interface AppConfig {
+  server_port: number;
+  allow_lan_remote: boolean;
+  room_id?: number | null;
+  auto_connect_room: boolean;
+  volume: number;
+  muted: boolean;
+  audio_output_device?: string | null;
+  play_order_mode: PlayOrderMode;
+  active_playlist_id: string;
+  global_video_enabled: boolean;
+  video_audio_output: VideoAudioOutput;
+  use_idle_playlist: boolean;
+  play_next_on_error: boolean;
+  local_music_dirs: string[];
+  diange: DiangeConfig;
+  qiege: QiegeConfig;
+  yinliang: YinliangConfig;
+  overlay: OverlayConfig;
+  textinfo: TextInfoConfig;
+}
+
+export interface ToastNotice {
+  id: string;
+  level: "info" | "success" | "warning" | "error" | string;
+  title: string;
+  detail: string;
+  timestamp_ms: number;
+}
+
+export interface StageSnapshot {
+  status: PlayerStatus;
+  now_playing?: NowPlaying | null;
+  queue: QueueItem[];
+  idle_playlist: QueueItem[];
+  saved_playlists: SavedPlaylist[];
+  active_playlist_id: string;
+  history: QueueItem[];
+  blacklist: BlacklistEntry[];
+  recent_danmaku: DanmakuMessage[];
+  room_id?: number | null;
+  room_state: ConnectionState;
+  room_message?: string | null;
+  vote_skip_count: number;
+  config: AppConfig;
+}
+
+export interface ProviderAuthStatus {
+  provider: string;
+  display_name: string;
+  supports_qr_login: boolean;
+  supports_cookie: boolean;
+  supports_video: boolean;
+  logged_in: boolean;
+  nickname?: string | null;
+}
+
+export interface QrLoginSession {
+  provider: string;
+  url: string;
+  key: string;
+}
+
+export interface QrLoginPollResult {
+  status: "pending" | "scanned" | "success" | "expired" | "error";
+  message: string;
+  nickname?: string | null;
+}
+
+export type EngineEvent =
+  | { event: "snapshot"; data: StageSnapshot }
+  | { event: "status_changed"; data: PlayerStatus }
+  | { event: "now_playing_changed"; data: NowPlaying | null }
+  | {
+      event: "progress_tick";
+      data: {
+        position_secs: number;
+        duration_secs: number;
+        lyric_now?: LyricContext | null;
+        lyric_trans?: LyricLine | null;
+      };
+    }
+  | { event: "queue_updated"; data: QueueItem[] }
+  | { event: "danmaku_received"; data: DanmakuMessage }
+  | {
+      event: "room_status_changed";
+      data: {
+        room_id?: number | null;
+        state: ConnectionState;
+        message?: string | null;
+      };
+    }
+  | { event: "config_updated"; data: AppConfig }
+  | { event: "toast"; data: ToastNotice };
+
+export function formatTime(secs?: number | null): string {
+  if (!secs || !Number.isFinite(secs) || secs < 0) return "00:00";
+  const total = Math.floor(secs);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function providerBadge(provider: string): { label: string; color: string } {
+  switch (provider) {
+    case "netease":
+      return { label: "网易云", color: "bg-rose-500/20 text-rose-300 border-rose-500/30" };
+    case "qq":
+      return { label: "QQ音乐", color: "bg-emerald-500/20 text-emerald-300 border-emerald-500/30" };
+    case "kuwo":
+      return { label: "酷我", color: "bg-yellow-500/20 text-yellow-200 border-yellow-500/30" };
+    case "kugou":
+      return { label: "酷狗", color: "bg-blue-500/20 text-blue-300 border-blue-500/30" };
+    case "kugou-instr":
+      return { label: "酷狗伴奏", color: "bg-indigo-500/20 text-indigo-300 border-indigo-500/30" };
+    case "migu":
+      return { label: "咪咕", color: "bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/30" };
+    case "bilibili-video":
+      return { label: "B站 BV", color: "bg-sky-500/20 text-sky-300 border-sky-500/30" };
+    case "bilibili":
+      return { label: "B站音频", color: "bg-cyan-500/20 text-cyan-300 border-cyan-500/30" };
+    case "local":
+      return { label: "本地", color: "bg-amber-500/20 text-amber-300 border-amber-500/30" };
+    default:
+      return { label: provider, color: "bg-slate-500/20 text-slate-300 border-slate-500/30" };
+  }
+}

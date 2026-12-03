@@ -1,0 +1,53 @@
+name: Build & Release FireflyStage
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rust-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux audio dev libs
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - name: Run core crate tests
+        run: cargo test -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server
+
+  build-windows:
+    runs-on: windows-latest
+    needs: rust-tests
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install frontend dependencies & build
+        working-directory: apps/desktop
+        run: |
+          pnpm install
+          pnpm build
+      - name: Build Tauri v2 Windows installer (.exe / .msi)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/desktop
+          tagName: v__VERSION__
+          releaseName: "萤幕 FireflyStage v__VERSION__"
+          releaseBody: "Windows x64 原生 Rust + Tauri v2 安装包，零外部依赖双击即用。"
+          releaseDraft: true
+          prerelease: false

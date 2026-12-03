@@ -1,0 +1,153 @@
+mod commands;
+
+use commands::AppState;
+use firefly_core::FireflyEngine;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Emitter, Manager};
+
+fn locate_overlay_dist_dir(app: &tauri::App) -> Option<PathBuf> {
+    // 1. Dev tree relative to cargo manifest (`apps/desktop/dist`)
+    let dev_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    if dev_dist.is_dir() {
+        return Some(dev_dist);
+    }
+    // 2. Bundled resource dir (when packaged for Windows/macOS)
+    if let Ok(res_dir) = app.path().resource_dir() {
+        let bundled = res_dir.join("dist");
+        if bundled.is_dir() {
+            return Some(bundled);
+        }
+        if res_dir.join("overlay.html").is_file() {
+            return Some(res_dir);
+        }
+    }
+    None
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "firefly_core=info,firefly_server=info,firefly_liveroom=info,firefly_miaosic=info".into()),
+        )
+        .init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            let engine = tauri::async_runtime::block_on(async {
+                FireflyEngine::new(None).expect("failed to initialize FireflyEngine")
+            });
+
+            let snap = engine.snapshot();
+            let dist_dir = locate_overlay_dist_dir(app);
+            let server_engine = Arc::clone(&engine);
+            let port = snap.config.server_port;
+            let allow_lan = snap.config.allow_lan_remote;
+
+            tauri::async_runtime::spawn(async move {
+                firefly_server::spawn_server(server_engine, port, allow_lan, dist_dir);
+            });
+
+            // Forward core EngineEvents directly to the Tauri frontend window
+            let app_handle = app.handle().clone();
+            let mut ev_rx = engine.events.subscribe();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match ev_rx.recv().await {
+                        Ok(ev) => {
+                            let _ = app_handle.emit("firefly://event", &ev);
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            // Setup native system tray for Windows/macOS streamers
+            let show_i = MenuItem::with_id(app, "show", "打开萤幕 FireflyStage", true, None::<&str>)?;
+            let pause_i = MenuItem::with_id(app, "toggle_pause", "播放 / 暂停", true, None::<&str>)?;
+            let next_i = MenuItem::with_id(app, "play_next", "切下一首", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_i, &pause_i, &next_i, &quit_i])?;
+
+            let tray_engine = Arc::clone(&engine);
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .tooltip("萤幕 FireflyStage — B站直播点歌 & BV点视频工作台")
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "toggle_pause" => tray_engine.toggle_pause(),
+                    "play_next" => {
+                        let eng = Arc::clone(&tray_engine);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = eng.play_next().await;
+                        });
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _ = tray_builder.build(app);
+
+            app.manage(AppState { engine });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_snapshot,
+            commands::search_media,
+            commands::enqueue_media,
+            commands::play_next,
+            commands::toggle_pause,
+            commands::stop_playback,
+            commands::seek_playback,
+            commands::set_volume,
+            commands::set_muted,
+            commands::set_global_video_enabled,
+            commands::toggle_item_mode,
+            commands::remove_queue_item,
+            commands::promote_queue_item,
+            commands::reorder_queue,
+            commands::clear_queue,
+            commands::import_idle_playlist,
+            commands::remove_idle_item,
+            commands::clear_idle_playlist,
+            commands::add_blacklist,
+            commands::remove_blacklist,
+            commands::update_config,
+            commands::connect_room,
+            commands::disconnect_room,
+            commands::inject_mock_danmaku,
+            commands::get_auth_statuses,
+            commands::qr_login_start,
+            commands::qr_login_poll,
+            commands::set_provider_cookie,
+            commands::logout_provider,
+            commands::report_video_progress,
+            commands::report_video_ended,
+            commands::list_audio_devices,
+            commands::set_audio_output_device,
+            commands::rescan_local_library,
+            commands::set_play_order_mode,
+            commands::create_playlist,
+            commands::rename_playlist,
+            commands::delete_playlist,
+            commands::set_active_playlist,
+            commands::import_playlist_to,
+            commands::add_media_to_playlist,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running FireflyStage desktop application");
+}

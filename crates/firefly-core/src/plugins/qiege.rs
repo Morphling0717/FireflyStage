@@ -1,0 +1,127 @@
+use crate::config::QiegeConfig;
+use firefly_liveroom::LiveUser;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipDecision {
+    Ignored,
+    SkipNow { reason: String },
+    VoteRecorded { current: usize, threshold: usize },
+}
+
+/// Evaluate a potential skip command (`切歌` / `下一首`) from a viewer.
+pub fn evaluate_skip_command(
+    cfg: &QiegeConfig,
+    raw_text: &str,
+    user: &LiveUser,
+    current_requester_uid: Option<&str>,
+    voters: &mut HashSet<String>,
+) -> SkipDecision {
+    if !cfg.enabled {
+        return SkipDecision::Ignored;
+    }
+    let head = raw_text.trim().split_whitespace().next().unwrap_or_default();
+    if head.is_empty() || !cfg.commands.split('|').any(|c| c.trim() == head) {
+        return SkipDecision::Ignored;
+    }
+
+    if cfg.allow_admin && user.is_admin {
+        return SkipDecision::SkipNow {
+            reason: format!("房管 {} 执行切歌", user.name),
+        };
+    }
+
+    if cfg.allow_guard && user.is_guard() {
+        return SkipDecision::SkipNow {
+            reason: format!("大航海 {} 执行切歌", user.name),
+        };
+    }
+
+    if cfg.allow_requester && current_requester_uid == Some(user.uid.as_str()) {
+        return SkipDecision::SkipNow {
+            reason: format!("点播人 {} 主动切歌", user.name),
+        };
+    }
+
+    if cfg.vote_skip_threshold > 0 {
+        voters.insert(user.uid.clone());
+        let count = voters.len();
+        if count >= cfg.vote_skip_threshold {
+            return SkipDecision::SkipNow {
+                reason: format!("投票切歌达成 ({count}/{})", cfg.vote_skip_threshold),
+            };
+        }
+        return SkipDecision::VoteRecorded {
+            current: count,
+            threshold: cfg.vote_skip_threshold,
+        };
+    }
+
+    SkipDecision::Ignored
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vote_skip_reaches_threshold_and_requester_skips_immediately() {
+        let cfg = QiegeConfig::default();
+        let mut voters = HashSet::new();
+
+        let u1 = LiveUser {
+            uid: "1".into(),
+            name: "观众A".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let u2 = LiveUser {
+            uid: "2".into(),
+            name: "观众B".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let u3 = LiveUser {
+            uid: "3".into(),
+            name: "观众C".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+
+        assert_eq!(
+            evaluate_skip_command(&cfg, "切歌", &u1, Some("999"), &mut voters),
+            SkipDecision::VoteRecorded {
+                current: 1,
+                threshold: 3
+            }
+        );
+        // Same user voting twice shouldn't double count
+        assert_eq!(
+            evaluate_skip_command(&cfg, "切歌", &u1, Some("999"), &mut voters),
+            SkipDecision::VoteRecorded {
+                current: 1,
+                threshold: 3
+            }
+        );
+        assert_eq!(
+            evaluate_skip_command(&cfg, "切歌", &u2, Some("999"), &mut voters),
+            SkipDecision::VoteRecorded {
+                current: 2,
+                threshold: 3
+            }
+        );
+        assert!(matches!(
+            evaluate_skip_command(&cfg, "切歌", &u3, Some("999"), &mut voters),
+            SkipDecision::SkipNow { .. }
+        ));
+
+        let mut v2 = HashSet::new();
+        assert!(matches!(
+            evaluate_skip_command(&cfg, "切歌", &u1, Some("1"), &mut v2),
+            SkipDecision::SkipNow { .. }
+        ));
+    }
+}

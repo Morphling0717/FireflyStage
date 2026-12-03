@@ -1,0 +1,55 @@
+use crate::config::AppConfig;
+use crate::model::{NowPlaying, PlayerStatus, QueueItem, StageSnapshot, ToastNotice};
+use firefly_liveroom::{ConnectionState, DanmakuMessage};
+use firefly_miaosic::{LyricContext, LyricLine};
+use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+pub enum EngineEvent {
+    Snapshot(StageSnapshot),
+    StatusChanged(PlayerStatus),
+    NowPlayingChanged(Option<NowPlaying>),
+    ProgressTick {
+        position_secs: f64,
+        duration_secs: f64,
+        lyric_now: Option<LyricContext>,
+        lyric_trans: Option<LyricLine>,
+    },
+    QueueUpdated(Vec<QueueItem>),
+    DanmakuReceived(DanmakuMessage),
+    RoomStatusChanged {
+        room_id: Option<u64>,
+        state: ConnectionState,
+        message: Option<String>,
+    },
+    ConfigUpdated(AppConfig),
+    Toast(ToastNotice),
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    tx: broadcast::Sender<EngineEvent>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self::new(512)
+    }
+}
+
+impl EventBus {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity);
+        Self { tx }
+    }
+
+    pub fn publish(&self, event: EngineEvent) {
+        let _ = self.tx.send(event);
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.tx.subscribe()
+    }
+}

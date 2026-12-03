@@ -1,0 +1,402 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type {
+  AppConfig,
+  AudioDeviceInfo,
+  BlacklistEntry,
+  BlacklistKind,
+  EngineEvent,
+  MediaInfo,
+  PlaybackMode,
+  PlayOrderMode,
+  ProviderAuthStatus,
+  QrLoginPollResult,
+  QrLoginSession,
+  QueueItem,
+  SavedPlaylist,
+  StageSnapshot,
+} from "../types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+function httpBase(): string {
+  if (typeof window === "undefined") return "http://127.0.0.1:29580";
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:29580";
+}
+
+async function apiJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${httpBase()}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...init,
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(text || `HTTP ${res.status}`);
+  }
+  if (res.status === 204) return undefined as T;
+  return (await res.json()) as T;
+}
+
+export const fireflyApi = {
+  async getSnapshot(): Promise<StageSnapshot> {
+    if (isTauriRuntime()) return invoke<StageSnapshot>("get_snapshot");
+    return apiJson<StageSnapshot>("/api/snapshot");
+  },
+
+  async searchMedia(provider: string, keyword: string, page = 1, size = 15): Promise<MediaInfo[]> {
+    if (isTauriRuntime()) {
+      return invoke<MediaInfo[]>("search_media", { provider, keyword, page, size });
+    }
+    const qs = new URLSearchParams({ provider, q: keyword, page: String(page), size: String(size) });
+    const data = await apiJson<{ items: MediaInfo[] }>(`/api/search?${qs.toString()}`);
+    return data.items;
+  },
+
+  async enqueueMedia(media: MediaInfo, mode: PlaybackMode, playNow: boolean): Promise<QueueItem> {
+    if (isTauriRuntime()) {
+      return invoke<QueueItem>("enqueue_media", { media, mode, playNow });
+    }
+    return apiJson<QueueItem>("/api/queue/enqueue", {
+      method: "POST",
+      body: JSON.stringify({ media, mode, play_now: playNow }),
+    });
+  },
+
+  async playNext(): Promise<void> {
+    if (isTauriRuntime()) return invoke("play_next");
+    await apiJson("/api/player/next", { method: "POST" });
+  },
+
+  async togglePause(): Promise<void> {
+    if (isTauriRuntime()) return invoke("toggle_pause");
+    await apiJson("/api/player/toggle_pause", { method: "POST" });
+  },
+
+  async stopPlayback(): Promise<void> {
+    if (isTauriRuntime()) return invoke("stop_playback");
+    await apiJson("/api/player/stop", { method: "POST" });
+  },
+
+  async seekPlayback(secs: number): Promise<void> {
+    if (isTauriRuntime()) return invoke("seek_playback", { secs });
+  },
+
+  async setVolume(volume: number): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_volume", { volume });
+    await apiJson("/api/player/volume", {
+      method: "POST",
+      body: JSON.stringify({ volume }),
+    });
+  },
+
+  async setMuted(muted: boolean): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_muted", { muted });
+    await apiJson("/api/player/volume", {
+      method: "POST",
+      body: JSON.stringify({ muted }),
+    });
+  },
+
+  async setGlobalVideoEnabled(enabled: boolean): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_global_video_enabled", { enabled });
+    await apiJson("/api/player/video_toggle", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  async toggleItemMode(itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("toggle_item_mode", { itemId });
+    await apiJson("/api/queue/toggle_mode", {
+      method: "POST",
+      body: JSON.stringify({ id: itemId }),
+    });
+  },
+
+  async removeQueueItem(itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("remove_queue_item", { itemId });
+    await apiJson("/api/queue/remove", {
+      method: "POST",
+      body: JSON.stringify({ id: itemId }),
+    });
+  },
+
+  async promoteQueueItem(itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("promote_queue_item", { itemId });
+    await apiJson("/api/queue/promote", {
+      method: "POST",
+      body: JSON.stringify({ id: itemId }),
+    });
+  },
+
+  async reorderQueue(from: number, to: number): Promise<void> {
+    if (isTauriRuntime()) return invoke("reorder_queue", { from, to });
+    await apiJson("/api/queue/reorder", {
+      method: "POST",
+      body: JSON.stringify({ from, to }),
+    });
+  },
+
+  async clearQueue(): Promise<void> {
+    if (isTauriRuntime()) return invoke("clear_queue");
+    await apiJson("/api/queue/clear", { method: "POST" });
+  },
+
+  async importIdlePlaylist(uri: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("import_idle_playlist", { uri });
+    const data = await apiJson<{ count: number }>("/api/idle/import", {
+      method: "POST",
+      body: JSON.stringify({ uri }),
+    });
+    return data.count;
+  },
+
+  async removeIdleItem(itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("remove_idle_item", { itemId });
+    await apiJson("/api/idle/remove", {
+      method: "POST",
+      body: JSON.stringify({ id: itemId }),
+    });
+  },
+
+  async clearIdlePlaylist(): Promise<void> {
+    if (isTauriRuntime()) return invoke("clear_idle_playlist");
+    await apiJson("/api/idle/clear", { method: "POST" });
+  },
+
+  async addBlacklist(
+    kind: BlacklistKind,
+    value: string,
+    exact: boolean,
+    reason: string,
+  ): Promise<BlacklistEntry> {
+    if (isTauriRuntime()) return invoke<BlacklistEntry>("add_blacklist", { kind, value, exact, reason });
+    return apiJson<BlacklistEntry>("/api/blacklist/add", {
+      method: "POST",
+      body: JSON.stringify({ kind, value, exact, reason }),
+    });
+  },
+
+  async removeBlacklist(id: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("remove_blacklist", { id });
+    await apiJson("/api/blacklist/remove", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+  },
+
+  async updateConfig(config: AppConfig): Promise<void> {
+    if (isTauriRuntime()) return invoke("update_config", { config });
+    await apiJson("/api/config", {
+      method: "POST",
+      body: JSON.stringify(config),
+    });
+  },
+
+  async connectRoom(roomId: number, cookie?: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("connect_room", { roomId, cookie: cookie ?? null });
+    await apiJson("/api/room/connect", {
+      method: "POST",
+      body: JSON.stringify({ room_id: roomId, cookie: cookie ?? null }),
+    });
+  },
+
+  async disconnectRoom(): Promise<void> {
+    if (isTauriRuntime()) return invoke("disconnect_room");
+    await apiJson("/api/room/disconnect", { method: "POST" });
+  },
+
+  async injectMockDanmaku(
+    username: string,
+    isAdmin: boolean,
+    guardLevel: number,
+    text: string,
+  ): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke("inject_mock_danmaku", { username, isAdmin, guardLevel, text });
+    }
+    await apiJson("/api/room/mock_danmaku", {
+      method: "POST",
+      body: JSON.stringify({
+        username,
+        is_admin: isAdmin,
+        guard_level: guardLevel,
+        text,
+      }),
+    });
+  },
+
+  async getAuthStatuses(): Promise<ProviderAuthStatus[]> {
+    if (isTauriRuntime()) return invoke<ProviderAuthStatus[]>("get_auth_statuses");
+    return apiJson<ProviderAuthStatus[]>("/api/auth/statuses");
+  },
+
+  async qrLoginStart(provider: string): Promise<QrLoginSession> {
+    if (isTauriRuntime()) return invoke<QrLoginSession>("qr_login_start", { provider });
+    return apiJson<QrLoginSession>("/api/auth/qr_start", {
+      method: "POST",
+      body: JSON.stringify({ provider }),
+    });
+  },
+
+  async qrLoginPoll(session: QrLoginSession): Promise<QrLoginPollResult> {
+    if (isTauriRuntime()) return invoke<QrLoginPollResult>("qr_login_poll", { session });
+    return apiJson<QrLoginPollResult>("/api/auth/qr_poll", {
+      method: "POST",
+      body: JSON.stringify(session),
+    });
+  },
+
+  async setProviderCookie(provider: string, cookie: string): Promise<ProviderAuthStatus> {
+    if (isTauriRuntime()) {
+      return invoke<ProviderAuthStatus>("set_provider_cookie", { provider, cookie });
+    }
+    return apiJson<ProviderAuthStatus>("/api/auth/cookie", {
+      method: "POST",
+      body: JSON.stringify({ provider, cookie }),
+    });
+  },
+
+  async logoutProvider(provider: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("logout_provider", { provider });
+    await apiJson("/api/auth/logout", {
+      method: "POST",
+      body: JSON.stringify({ provider }),
+    });
+  },
+
+  async reportVideoProgress(trackId: string, positionSecs: number, durationSecs: number): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke("report_video_progress", { trackId, positionSecs, durationSecs });
+    }
+  },
+
+  async reportVideoEnded(trackId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("report_video_ended", { trackId });
+  },
+
+  async listAudioDevices(): Promise<AudioDeviceInfo[]> {
+    if (isTauriRuntime()) return invoke<AudioDeviceInfo[]>("list_audio_devices");
+    return apiJson<AudioDeviceInfo[]>("/api/audio/devices");
+  },
+
+  async setAudioOutputDevice(deviceName: string | null): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_audio_output_device", { deviceName });
+    await apiJson("/api/audio/device", {
+      method: "POST",
+      body: JSON.stringify({ device_name: deviceName }),
+    });
+  },
+
+  async rescanLocalLibrary(): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("rescan_local_library");
+    const data = await apiJson<{ dirs: number }>("/api/local/rescan", { method: "POST" });
+    return data.dirs;
+  },
+
+  async setPlayOrderMode(mode: PlayOrderMode): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_play_order_mode", { mode });
+    await apiJson("/api/player/order_mode", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
+    });
+  },
+
+  async createPlaylist(name: string): Promise<SavedPlaylist> {
+    if (isTauriRuntime()) return invoke<SavedPlaylist>("create_playlist", { name });
+    return apiJson<SavedPlaylist>("/api/playlists/create", {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  async renamePlaylist(playlistId: string, name: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("rename_playlist", { playlistId, name });
+    await apiJson("/api/playlists/rename", {
+      method: "POST",
+      body: JSON.stringify({ id: playlistId, name }),
+    });
+  },
+
+  async deletePlaylist(playlistId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("delete_playlist", { playlistId });
+    await apiJson("/api/playlists/delete", {
+      method: "POST",
+      body: JSON.stringify({ id: playlistId }),
+    });
+  },
+
+  async setActivePlaylist(playlistId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_active_playlist", { playlistId });
+    await apiJson("/api/playlists/activate", {
+      method: "POST",
+      body: JSON.stringify({ id: playlistId }),
+    });
+  },
+
+  async importPlaylistTo(playlistId: string | null, uri: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("import_playlist_to", { playlistId, uri });
+    const data = await apiJson<{ count: number }>("/api/playlists/import", {
+      method: "POST",
+      body: JSON.stringify({ playlist_id: playlistId, uri }),
+    });
+    return data.count;
+  },
+
+  async addMediaToPlaylist(playlistId: string | null, media: MediaInfo): Promise<void> {
+    if (isTauriRuntime()) return invoke("add_media_to_playlist", { playlistId, media });
+    await apiJson("/api/playlists/add_media", {
+      method: "POST",
+      body: JSON.stringify({ playlist_id: playlistId, media }),
+    });
+  },
+
+  subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {
+    if (isTauriRuntime()) {
+      let unlisten: (() => void) | null = null;
+      listen<EngineEvent>("firefly://event", (e) => onEvent(e.payload)).then((fn) => {
+        unlisten = fn;
+      });
+      return () => {
+        if (unlisten) unlisten();
+      };
+    }
+
+    // WebSocket subscription with auto-reconnect (used by OBS Overlay & browser mode)
+    let closed = false;
+    let ws: WebSocket | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      if (closed) return;
+      const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const host = window.location.host || "127.0.0.1:29580";
+      ws = new WebSocket(`${proto}//${host}/ws`);
+      ws.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(evt.data) as EngineEvent;
+          onEvent(parsed);
+        } catch {
+          // ignore malformed event
+        }
+      };
+      ws.onclose = () => {
+        if (!closed) {
+          retryTimer = window.setTimeout(connect, 2000);
+        }
+      };
+    };
+    connect();
+
+    return () => {
+      closed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      if (ws) ws.close();
+    };
+  },
+};

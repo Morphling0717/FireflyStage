@@ -1,0 +1,323 @@
+use firefly_core::config::{AppConfig, PlayOrderMode};
+use firefly_core::model::{
+    BlacklistEntry, BlacklistKind, PlaybackMode, QueueItem, SavedPlaylist, StageSnapshot,
+};
+use firefly_core::player::AudioDeviceInfo;
+use firefly_core::FireflyEngine;
+use firefly_miaosic::{MediaInfo, ProviderAuthStatus, QrLoginPollResult, QrLoginSession};
+use std::sync::Arc;
+use tauri::State;
+
+pub struct AppState {
+    pub engine: Arc<FireflyEngine>,
+}
+
+#[tauri::command]
+pub fn get_snapshot(state: State<'_, AppState>) -> StageSnapshot {
+    state.engine.snapshot()
+}
+
+#[tauri::command]
+pub async fn search_media(
+    state: State<'_, AppState>,
+    provider: String,
+    keyword: String,
+    page: Option<usize>,
+    size: Option<usize>,
+) -> Result<Vec<MediaInfo>, String> {
+    state
+        .engine
+        .search(&provider, &keyword, page.unwrap_or(1), size.unwrap_or(15))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn enqueue_media(
+    state: State<'_, AppState>,
+    media: MediaInfo,
+    mode: PlaybackMode,
+    play_now: bool,
+) -> Result<QueueItem, String> {
+    state
+        .engine
+        .enqueue_manual(media, mode, play_now)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn play_next(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.play_next().await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_pause(state: State<'_, AppState>) {
+    state.engine.toggle_pause();
+}
+
+#[tauri::command]
+pub fn stop_playback(state: State<'_, AppState>) {
+    state.engine.stop();
+}
+
+#[tauri::command]
+pub fn seek_playback(state: State<'_, AppState>, secs: f64) {
+    state.engine.seek(secs);
+}
+
+#[tauri::command]
+pub fn set_volume(state: State<'_, AppState>, volume: f32) {
+    state.engine.set_volume(volume);
+}
+
+#[tauri::command]
+pub fn set_muted(state: State<'_, AppState>, muted: bool) {
+    state.engine.set_muted(muted);
+}
+
+#[tauri::command]
+pub async fn set_global_video_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_global_video_enabled(enabled)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn toggle_item_mode(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    state
+        .engine
+        .toggle_item_playback_mode(&item_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_queue_item(state: State<'_, AppState>, item_id: String) {
+    state.engine.remove_queue_item(&item_id);
+}
+
+#[tauri::command]
+pub fn promote_queue_item(state: State<'_, AppState>, item_id: String) {
+    state.engine.promote_queue_item(&item_id);
+}
+
+#[tauri::command]
+pub fn reorder_queue(state: State<'_, AppState>, from: usize, to: usize) {
+    state.engine.reorder_queue(from, to);
+}
+
+#[tauri::command]
+pub fn clear_queue(state: State<'_, AppState>) {
+    state.engine.clear_queue();
+}
+
+#[tauri::command]
+pub async fn import_idle_playlist(
+    state: State<'_, AppState>,
+    uri: String,
+) -> Result<usize, String> {
+    state
+        .engine
+        .import_playlist_to_idle(&uri)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_idle_item(state: State<'_, AppState>, item_id: String) {
+    state.engine.remove_idle_item(&item_id);
+}
+
+#[tauri::command]
+pub fn clear_idle_playlist(state: State<'_, AppState>) {
+    state.engine.clear_idle_playlist();
+}
+
+#[tauri::command]
+pub fn add_blacklist(
+    state: State<'_, AppState>,
+    kind: BlacklistKind,
+    value: String,
+    exact: bool,
+    reason: String,
+) -> BlacklistEntry {
+    state.engine.add_blacklist(kind, value, exact, reason)
+}
+
+#[tauri::command]
+pub fn remove_blacklist(state: State<'_, AppState>, id: String) {
+    state.engine.remove_blacklist(&id);
+}
+
+#[tauri::command]
+pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), String> {
+    state.engine.update_config(config).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn connect_room(state: State<'_, AppState>, room_id: u64, cookie: Option<String>) {
+    state.engine.connect_room(room_id, cookie);
+}
+
+#[tauri::command]
+pub fn disconnect_room(state: State<'_, AppState>) {
+    state.engine.disconnect_room();
+}
+
+#[tauri::command]
+pub fn inject_mock_danmaku(
+    state: State<'_, AppState>,
+    username: String,
+    is_admin: bool,
+    guard_level: u8,
+    text: String,
+) {
+    state
+        .engine
+        .inject_mock_danmaku(username, is_admin, guard_level, text);
+}
+
+#[tauri::command]
+pub async fn get_auth_statuses(state: State<'_, AppState>) -> Result<Vec<ProviderAuthStatus>, String> {
+    Ok(state.engine.auth_statuses().await)
+}
+
+#[tauri::command]
+pub async fn qr_login_start(
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<QrLoginSession, String> {
+    state
+        .engine
+        .qr_login_start(&provider)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn qr_login_poll(
+    state: State<'_, AppState>,
+    session: QrLoginSession,
+) -> Result<QrLoginPollResult, String> {
+    state
+        .engine
+        .qr_login_poll(&session)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_provider_cookie(
+    state: State<'_, AppState>,
+    provider: String,
+    cookie: String,
+) -> Result<ProviderAuthStatus, String> {
+    state
+        .engine
+        .set_provider_cookie(&provider, &cookie)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn logout_provider(state: State<'_, AppState>, provider: String) -> Result<(), String> {
+    state
+        .engine
+        .logout_provider(&provider)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn report_video_progress(
+    state: State<'_, AppState>,
+    track_id: String,
+    position_secs: f64,
+    duration_secs: f64,
+) {
+    state
+        .engine
+        .report_video_progress(&track_id, position_secs, duration_secs);
+}
+
+#[tauri::command]
+pub async fn report_video_ended(
+    state: State<'_, AppState>,
+    track_id: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .report_video_ended(&track_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_audio_devices(state: State<'_, AppState>) -> Vec<AudioDeviceInfo> {
+    state.engine.list_audio_devices()
+}
+
+#[tauri::command]
+pub fn set_audio_output_device(state: State<'_, AppState>, device_name: Option<String>) {
+    state.engine.set_audio_output_device(device_name);
+}
+
+#[tauri::command]
+pub fn rescan_local_library(state: State<'_, AppState>) -> usize {
+    state.engine.rescan_local_library()
+}
+
+#[tauri::command]
+pub fn set_play_order_mode(state: State<'_, AppState>, mode: PlayOrderMode) {
+    state.engine.set_play_order_mode(mode);
+}
+
+#[tauri::command]
+pub fn create_playlist(state: State<'_, AppState>, name: String) -> SavedPlaylist {
+    state.engine.create_playlist(name)
+}
+
+#[tauri::command]
+pub fn rename_playlist(state: State<'_, AppState>, playlist_id: String, name: String) {
+    state.engine.rename_playlist(&playlist_id, name);
+}
+
+#[tauri::command]
+pub fn delete_playlist(state: State<'_, AppState>, playlist_id: String) {
+    state.engine.delete_playlist(&playlist_id);
+}
+
+#[tauri::command]
+pub fn set_active_playlist(state: State<'_, AppState>, playlist_id: String) {
+    state.engine.set_active_playlist(&playlist_id);
+}
+
+#[tauri::command]
+pub async fn import_playlist_to(
+    state: State<'_, AppState>,
+    playlist_id: Option<String>,
+    uri: String,
+) -> Result<usize, String> {
+    state
+        .engine
+        .import_playlist_to(playlist_id.as_deref(), &uri)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_media_to_playlist(
+    state: State<'_, AppState>,
+    playlist_id: Option<String>,
+    media: MediaInfo,
+) {
+    state
+        .engine
+        .add_media_to_playlist(playlist_id.as_deref(), media);
+}

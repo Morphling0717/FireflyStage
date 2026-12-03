@@ -1,0 +1,1606 @@
+pub mod config;
+pub mod event;
+pub mod model;
+pub mod player;
+pub mod plugins;
+pub mod storage;
+
+use anyhow::{anyhow, Result};
+use config::{AppConfig, PlayOrderMode};
+use dashmap::DashMap;
+use event::{EngineEvent, EventBus};
+use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveRoomEvent, LiveRoomManager, LiveUser};
+use firefly_miaosic::{
+    LyricContext, LyricLine, Lyrics, MediaInfo, MediaKind, MediaRegistry, MediaUrl,
+    ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
+};
+use model::{
+    BlacklistEntry, BlacklistKind, NowPlaying, PlaybackMode, PlayerStatus, QueueItem,
+    RequestPriority, SavedPlaylist, StageSnapshot, ToastNotice,
+};
+use parking_lot::{Mutex, RwLock};
+use player::{AudioDeviceInfo, NativeAudioPlayer, PlayerBackendEvent};
+use plugins::{diange, qiege, textinfo, yinliang};
+use rand::Rng;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use storage::Storage;
+use tokio::sync::mpsc as tokio_mpsc;
+use uuid::Uuid;
+
+/// In-memory registry mapping opaque proxy tokens to upstream `MediaUrl` (with Referer/Cookie headers).
+#[derive(Default)]
+pub struct MediaProxyStore {
+    entries: DashMap<String, MediaUrl>,
+}
+
+impl MediaProxyStore {
+    pub fn register(&self, media_url: MediaUrl) -> String {
+        // Keep map bounded to recent 32 entries
+        if self.entries.len() > 32 {
+            self.entries.clear();
+        }
+        let token = Uuid::new_v4().simple().to_string();
+        self.entries.insert(token.clone(), media_url);
+        token
+    }
+
+    pub fn get(&self, token: &str) -> Option<MediaUrl> {
+        self.entries.get(token).map(|r| r.value().clone())
+    }
+}
+
+struct EngineState {
+    config: AppConfig,
+    status: PlayerStatus,
+    now_playing: Option<NowPlaying>,
+    queue: Vec<QueueItem>,
+    saved_playlists: Vec<SavedPlaylist>,
+    idle_cursor: usize,
+    last_idle_index: Option<usize>,
+    duration_skip_triggered: bool,
+    history: Vec<QueueItem>,
+    blacklist: Vec<BlacklistEntry>,
+    cooldowns: HashMap<String, i64>,
+    vote_skip_voters: HashSet<String>,
+    recent_danmaku: VecDeque<DanmakuMessage>,
+    room_id: Option<u64>,
+    room_state: ConnectionState,
+    room_message: Option<String>,
+}
+
+pub struct FireflyEngine {
+    pub registry: Arc<MediaRegistry>,
+    pub proxy_store: Arc<MediaProxyStore>,
+    pub events: EventBus,
+    storage: Arc<Storage>,
+    audio: Arc<NativeAudioPlayer>,
+    liveroom: Mutex<LiveRoomManager>,
+    state: RwLock<EngineState>,
+}
+
+impl FireflyEngine {
+    pub fn default_data_dir() -> PathBuf {
+        if let Some(proj) = directories::ProjectDirs::from("io.github", "Morphling0717", "FireflyStage") {
+            proj.data_local_dir().to_path_buf()
+        } else {
+            PathBuf::from("./firefly_data")
+        }
+    }
+
+    pub fn new(data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
+        let base_dir = data_dir.unwrap_or_else(Self::default_data_dir);
+        std::fs::create_dir_all(&base_dir)?;
+
+        let storage = Arc::new(Storage::open(&base_dir.join("firefly.db"))?);
+        let mut config = storage.load_config();
+        let queue = storage.load_queue();
+        let saved_playlists = storage.load_saved_playlists();
+        if !saved_playlists.iter().any(|p| p.id == config.active_playlist_id) {
+            if let Some(first) = saved_playlists.first() {
+                config.active_playlist_id = first.id.clone();
+            }
+        }
+        let blacklist = storage.load_blacklist();
+        let history = storage.load_history(50);
+        let sessions = storage.load_sessions();
+
+        let local_dirs: Vec<PathBuf> = config
+            .local_music_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let registry = Arc::new(MediaRegistry::with_defaults(local_dirs));
+        registry.restore_all_sessions(&sessions);
+
+        let (audio_ev_tx, audio_ev_rx) = tokio_mpsc::unbounded_channel();
+        let audio = Arc::new(NativeAudioPlayer::spawn(
+            base_dir.join("cache"),
+            config.audio_output_device.clone(),
+            audio_ev_tx,
+        ));
+
+        let liveroom = LiveRoomManager::new();
+        let liveroom_rx = liveroom.subscribe();
+
+        let engine = Arc::new(Self {
+            registry,
+            proxy_store: Arc::new(MediaProxyStore::default()),
+            events: EventBus::new(512),
+            storage,
+            audio,
+            liveroom: Mutex::new(liveroom),
+            state: RwLock::new(EngineState {
+                room_id: config.room_id,
+                config,
+                status: PlayerStatus::Idle,
+                now_playing: None,
+                queue,
+                saved_playlists,
+                idle_cursor: 0,
+                last_idle_index: None,
+                duration_skip_triggered: false,
+                history,
+                blacklist,
+                cooldowns: HashMap::new(),
+                vote_skip_voters: HashSet::new(),
+                recent_danmaku: VecDeque::with_capacity(120),
+                room_state: ConnectionState::Disconnected,
+                room_message: None,
+            }),
+        });
+
+        engine.spawn_audio_event_loop(audio_ev_rx);
+        engine.spawn_liveroom_event_loop(liveroom_rx);
+
+        // Auto-connect saved room if configured
+        let (auto_conn, saved_room) = {
+            let st = engine.state.read();
+            (st.config.auto_connect_room, st.config.room_id)
+        };
+        if auto_conn {
+            if let Some(rid) = saved_room {
+                engine.connect_room(rid, None);
+            }
+        }
+
+        Ok(engine)
+    }
+
+    fn spawn_audio_event_loop(
+        self: &Arc<Self>,
+        mut rx: tokio_mpsc::UnboundedReceiver<PlayerBackendEvent>,
+    ) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    PlayerBackendEvent::Started {
+                        track_id,
+                        duration_secs,
+                    } => {
+                        let mut changed = None;
+                        let mut exceeded_reason = None;
+                        {
+                            let mut st = engine.state.write();
+                            let skip_on_play = st.config.diange.skip_on_play_exceed;
+                            let max_audio = st.config.diange.max_audio_duration_secs;
+                            let max_video = st.config.diange.max_video_duration_secs;
+                            if let Some(np) = st.now_playing.as_mut() {
+                                if np.item.id == track_id {
+                                    if let Some(d) = duration_secs {
+                                        if d > 0.0 {
+                                            np.duration_secs = d;
+                                        }
+                                    }
+                                    let limit = match np.effective_mode {
+                                        PlaybackMode::VideoStage => max_video,
+                                        PlaybackMode::AudioOnly => max_audio,
+                                    };
+                                    let is_viewer = !np.item.is_idle && np.item.requester.uid != "host";
+                                    if skip_on_play
+                                        && is_viewer
+                                        && limit > 0
+                                        && np.duration_secs > limit as f64
+                                    {
+                                        exceeded_reason = Some(format!(
+                                            "《{}》实际时长 {:.0}s 超过上限 {}s，已自动跳过",
+                                            np.item.media.title, np.duration_secs, limit
+                                        ));
+                                    }
+                                    changed = Some(np.clone());
+                                }
+                            }
+                            if exceeded_reason.is_some() {
+                                st.duration_skip_triggered = true;
+                            } else if changed.is_some() {
+                                st.status = PlayerStatus::Playing;
+                            }
+                        }
+                        if let Some(reason) = exceeded_reason {
+                            engine.emit_toast("warning", "超长自动切歌", reason);
+                            let _ = engine.play_next().await;
+                        } else if let Some(np) = changed {
+                            engine.events.publish(EngineEvent::StatusChanged(PlayerStatus::Playing));
+                            engine.events.publish(EngineEvent::NowPlayingChanged(Some(np)));
+                        }
+                    }
+                    PlayerBackendEvent::Position {
+                        track_id,
+                        position_secs,
+                    } => {
+                        engine.update_playback_position(&track_id, position_secs, None);
+                    }
+                    PlayerBackendEvent::Finished { track_id } => {
+                        let matches = engine
+                            .state
+                            .read()
+                            .now_playing
+                            .as_ref()
+                            .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::AudioOnly)
+                            .unwrap_or(false);
+                        if matches {
+                            let _ = engine.play_next().await;
+                        }
+                    }
+                    PlayerBackendEvent::Error { track_id, message } => {
+                        let should_skip = {
+                            let mut st = engine.state.write();
+                            let matches = st
+                                .now_playing
+                                .as_ref()
+                                .map(|np| np.item.id == track_id)
+                                .unwrap_or(false);
+                            if matches {
+                                st.status = PlayerStatus::Error;
+                            }
+                            matches && st.config.play_next_on_error
+                        };
+                        engine.emit_toast("error", "播放出错", message);
+                        if should_skip {
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            let _ = engine.play_next().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn spawn_liveroom_event_loop(
+        self: &Arc<Self>,
+        mut rx: tokio::sync::broadcast::Receiver<LiveRoomEvent>,
+    ) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(LiveRoomEvent::Danmaku(dm)) => {
+                        {
+                            let mut st = engine.state.write();
+                            if st.recent_danmaku.len() >= 100 {
+                                st.recent_danmaku.pop_front();
+                            }
+                            st.recent_danmaku.push_back(dm.clone());
+                        }
+                        engine.events.publish(EngineEvent::DanmakuReceived(dm.clone()));
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.handle_danmaku(dm).await;
+                        });
+                    }
+                    Ok(LiveRoomEvent::StatusChanged {
+                        room_id,
+                        state,
+                        message,
+                    }) => {
+                        {
+                            let mut st = engine.state.write();
+                            st.room_id = Some(room_id);
+                            st.room_state = state;
+                            st.room_message = message.clone();
+                        }
+                        engine.events.publish(EngineEvent::RoomStatusChanged {
+                            room_id: Some(room_id),
+                            state,
+                            message,
+                        });
+                    }
+                    Ok(LiveRoomEvent::Gift(g)) => {
+                        if g.is_paid {
+                            engine.emit_toast(
+                                "info",
+                                format!("感谢 {} 投喂", g.user.name),
+                                format!("{} × {}", g.gift_name, g.num),
+                            );
+                        }
+                    }
+                    Ok(LiveRoomEvent::GuardBuy(g)) => {
+                        engine.emit_toast(
+                            "success",
+                            format!("欢迎新大航海 {}", g.user.name),
+                            format!("开通了 {}", g.gift_name),
+                        );
+                    }
+                    Ok(LiveRoomEvent::SuperChat(sc)) => {
+                        engine.emit_toast(
+                            "info",
+                            format!("SC ¥{} · {}", sc.price_cny, sc.user.name),
+                            sc.message.clone(),
+                        );
+                        // Also allow SC messages to trigger song/video requests!
+                        let dm = DanmakuMessage {
+                            room_id: sc.room_id,
+                            text: sc.message,
+                            user: sc.user,
+                            timestamp_ms: sc.timestamp_ms,
+                        };
+                        let eng = Arc::clone(&engine);
+                        tokio::spawn(async move {
+                            eng.handle_danmaku(dm).await;
+                        });
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    pub fn emit_toast(&self, level: &str, title: impl Into<String>, detail: impl Into<String>) {
+        self.events
+            .publish(EngineEvent::Toast(ToastNotice::new(level, title, detail)));
+    }
+
+    pub fn snapshot(&self) -> StageSnapshot {
+        let st = self.state.read();
+        let active_items = st
+            .saved_playlists
+            .iter()
+            .find(|p| p.id == st.config.active_playlist_id)
+            .or_else(|| st.saved_playlists.first())
+            .map(|p| p.items.clone())
+            .unwrap_or_default();
+
+        StageSnapshot {
+            status: st.status,
+            now_playing: st.now_playing.clone(),
+            queue: st.queue.clone(),
+            idle_playlist: active_items,
+            saved_playlists: st.saved_playlists.clone(),
+            active_playlist_id: st.config.active_playlist_id.clone(),
+            history: st.history.clone(),
+            blacklist: st.blacklist.clone(),
+            recent_danmaku: st.recent_danmaku.iter().cloned().collect(),
+            room_id: st.room_id,
+            room_state: st.room_state,
+            room_message: st.room_message.clone(),
+            vote_skip_count: st.vote_skip_voters.len(),
+            config: st.config.clone(),
+        }
+    }
+
+    fn publish_full_snapshot(&self) {
+        let snap = self.snapshot();
+        textinfo::write_text_info(
+            &snap.config.textinfo,
+            snap.now_playing.as_ref(),
+            &snap.queue,
+        );
+        self.events.publish(EngineEvent::Snapshot(snap));
+    }
+
+    fn persist_queue(&self) {
+        let queue = self.state.read().queue.clone();
+        let _ = self.storage.save_queue(&queue);
+    }
+
+    fn persist_playlists(&self) {
+        let playlists = self.state.read().saved_playlists.clone();
+        let _ = self.storage.save_saved_playlists(&playlists);
+    }
+
+    fn persist_sessions(&self) {
+        let sessions = self.registry.save_all_sessions();
+        let _ = self.storage.save_sessions(&sessions);
+    }
+
+    fn update_playback_position(
+        self: &Arc<Self>,
+        track_id: &str,
+        position_secs: f64,
+        duration_override: Option<f64>,
+    ) {
+        let (tick, skip_reason) = {
+            let mut st = self.state.write();
+            let skip_on_play = st.config.diange.skip_on_play_exceed;
+            let skip_on_reach = st.config.diange.skip_on_reach_exceed;
+            let max_audio = st.config.diange.max_audio_duration_secs;
+            let max_video = st.config.diange.max_video_duration_secs;
+            let already_skipped = st.duration_skip_triggered;
+
+            let Some(np) = st.now_playing.as_mut() else {
+                return;
+            };
+            if np.item.id != track_id {
+                return;
+            }
+            np.position_secs = position_secs;
+            if let Some(d) = duration_override {
+                if d > 0.0 && d.is_finite() {
+                    np.duration_secs = d;
+                }
+            }
+            let (lyric_now, lyric_trans) = compute_active_lyrics(&np.lyrics, position_secs);
+            np.lyric_now = lyric_now.clone();
+            np.lyric_trans = lyric_trans.clone();
+
+            let mut reason = None;
+            let is_viewer = !np.item.is_idle && np.item.requester.uid != "host";
+            let limit = match np.effective_mode {
+                PlaybackMode::VideoStage => max_video,
+                PlaybackMode::AudioOnly => max_audio,
+            };
+            if !already_skipped && is_viewer && limit > 0 {
+                if skip_on_play && duration_override.is_some() && np.duration_secs > limit as f64 {
+                    reason = Some(format!(
+                        "《{}》实际时长 {:.0}s 超过上限 {}s，已自动跳过",
+                        np.item.media.title, np.duration_secs, limit
+                    ));
+                } else if skip_on_reach && position_secs >= limit as f64 {
+                    reason = Some(format!(
+                        "《{}》已播放满上限 {}s，自动切下一首",
+                        np.item.media.title, limit
+                    ));
+                }
+            }
+            let tick_data = (position_secs, np.duration_secs, lyric_now, lyric_trans);
+            if reason.is_some() {
+                st.duration_skip_triggered = true;
+            }
+            (tick_data, reason)
+        };
+
+        self.events.publish(EngineEvent::ProgressTick {
+            position_secs: tick.0,
+            duration_secs: tick.1,
+            lyric_now: tick.2,
+            lyric_trans: tick.3,
+        });
+
+        if let Some(reason) = skip_reason {
+            self.emit_toast("warning", "播中超时强切", reason);
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = eng.play_next().await;
+            });
+        }
+    }
+
+    /// Process a live danmaku message through Yinliang, Qiege & Diange plugins.
+    pub async fn handle_danmaku(self: &Arc<Self>, dm: DanmakuMessage) {
+        // 0. Check danmaku volume control (`音量调大` / `音量调小` / `音量 60`)
+        let vol_decision = {
+            let st = self.state.read();
+            yinliang::evaluate_volume_command(&st.config.yinliang, &dm.text, &dm.user, st.config.volume)
+        };
+        if let yinliang::VolumeDecision::SetVolume { new_volume, reason } = vol_decision {
+            self.set_volume(new_volume);
+            self.emit_toast("info", "弹幕调音量", reason);
+            return;
+        }
+
+        // 1. Check skip / vote-skip (`切歌`)
+        let skip_decision = {
+            let mut st = self.state.write();
+            let current_uid = st
+                .now_playing
+                .as_ref()
+                .map(|np| np.item.requester.uid.clone());
+            let cfg = st.config.qiege.clone();
+            qiege::evaluate_skip_command(
+                &cfg,
+                &dm.text,
+                &dm.user,
+                current_uid.as_deref(),
+                &mut st.vote_skip_voters,
+            )
+        };
+
+        match skip_decision {
+            qiege::SkipDecision::SkipNow { reason } => {
+                self.emit_toast("info", "弹幕切歌", reason);
+                let _ = self.play_next().await;
+                return;
+            }
+            qiege::SkipDecision::VoteRecorded { current, threshold } => {
+                self.emit_toast(
+                    "info",
+                    "投票切歌",
+                    format!("{} 投了切歌票 ({current}/{threshold})", dm.user.name),
+                );
+                self.publish_full_snapshot();
+                return;
+            }
+            qiege::SkipDecision::Ignored => {}
+        }
+
+        // 2. Check song / video request (`点歌`, `点视频`, `点w歌`, `点q歌`, `点b歌`, `点l歌`)
+        let parsed = {
+            let st = self.state.read();
+            diange::parse_request_command(&st.config.diange, &dm.text)
+        };
+        let Some(cmd) = parsed else {
+            return;
+        };
+
+        let now_secs = chrono::Utc::now().timestamp();
+        let pre_check = {
+            let st = self.state.read();
+            diange::check_permission(&st.config.diange, &dm.user).and_then(|_| {
+                diange::check_pre_search_limits(
+                    &st.config.diange,
+                    &dm.user,
+                    &cmd.keyword,
+                    &st.queue,
+                    &st.blacklist,
+                    &st.cooldowns,
+                    now_secs,
+                )
+            })
+        };
+
+        if let Err(reason) = pre_check {
+            self.emit_toast("warning", "点播拦截", reason);
+            return;
+        }
+
+        // Resolve direct ID/URL/BV/b23 first, otherwise search across priority sources
+        let mut found_media: Option<MediaInfo> = None;
+        if let Some(meta) = self
+            .registry
+            .resolve_media_across(&cmd.sources, &cmd.keyword)
+            .await
+        {
+            if let Ok(info) = self.registry.get_media_info(&meta).await {
+                found_media = Some(info);
+            }
+        }
+        if found_media.is_none() {
+            for source in &cmd.sources {
+                if let Ok(list) = self.registry.search(source, &cmd.keyword, 1, 5).await {
+                    if let Some(first) = list.into_iter().next() {
+                        found_media = Some(first);
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some(media) = found_media else {
+            self.emit_toast(
+                "warning",
+                "未找到曲目",
+                format!("{} 点播「{}」无搜索结果", dm.user.name, cmd.keyword),
+            );
+            return;
+        };
+
+        // Determine playback mode:
+        // - Explicit `点视频 ...` -> VideoStage
+        // - Plain `点歌 BV...` -> follow `default_bv_video_mode` config (supports dual mode!)
+        // - Audio providers -> AudioOnly
+        let desired_mode = if media.media_kind == MediaKind::Video {
+            if cmd.explicit_video_command {
+                PlaybackMode::VideoStage
+            } else if self.state.read().config.diange.default_bv_video_mode {
+                PlaybackMode::VideoStage
+            } else {
+                PlaybackMode::AudioOnly
+            }
+        } else {
+            PlaybackMode::AudioOnly
+        };
+
+        // Post-search checks (title/BV blacklist, dedupe, max duration)
+        let post_check = {
+            let st = self.state.read();
+            let now_id = st
+                .now_playing
+                .as_ref()
+                .map(|np| np.item.media.meta.id());
+            diange::check_post_search_rules(
+                &st.config.diange,
+                &media,
+                desired_mode,
+                &st.queue,
+                now_id.as_deref(),
+                &st.blacklist,
+            )
+        };
+
+        if let Err(reason) = post_check {
+            self.emit_toast("warning", "点播拦截", reason);
+            return;
+        }
+
+        let (item, should_play_immediately) = {
+            let mut st = self.state.write();
+            st.cooldowns.insert(dm.user.uid.clone(), now_secs);
+            let prio = diange::compute_priority(&st.config.diange, &dm.user);
+            let item = QueueItem::new(media.clone(), dm.user.clone(), desired_mode, prio, false);
+
+            let is_idle_now = st.status == PlayerStatus::Idle
+                || (st.config.diange.skip_idle_on_request
+                    && st
+                        .now_playing
+                        .as_ref()
+                        .map(|np| np.item.is_idle)
+                        .unwrap_or(false));
+
+            if is_idle_now {
+                (item, true)
+            } else {
+                diange::insert_with_priority(&mut st.queue, item.clone());
+                (item, false)
+            }
+        };
+
+        let mode_label = if desired_mode == PlaybackMode::VideoStage {
+            "视频点播"
+        } else {
+            "点歌成功"
+        };
+        self.emit_toast(
+            "success",
+            mode_label,
+            format!("{} 点播了《{}》", dm.user.name, media.title),
+        );
+
+        if should_play_immediately {
+            let _ = self.play_item(item).await;
+        } else {
+            self.persist_queue();
+            self.publish_full_snapshot();
+        }
+    }
+
+    pub async fn search(
+        &self,
+        provider: &str,
+        keyword: &str,
+        page: usize,
+        size: usize,
+    ) -> Result<Vec<MediaInfo>> {
+        // Also support pasting BV / URL / song ID directly into search box!
+        let providers = if provider == "all" {
+            self.registry.list_names()
+        } else {
+            vec![provider.to_string()]
+        };
+
+        if let Some(meta) = self.registry.resolve_media_across(&providers, keyword).await {
+            if let Ok(info) = self.registry.get_media_info(&meta).await {
+                return Ok(vec![info]);
+            }
+        }
+
+        if provider == "all" {
+            let targets = ["netease", "qq", "kuwo", "kugou", "migu", "bilibili-video", "local"];
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, p) in targets.into_iter().enumerate() {
+                let reg = Arc::clone(&self.registry);
+                let kw = keyword.to_string();
+                set.spawn(async move {
+                    let items = reg.search(p, &kw, page, 4).await.unwrap_or_default();
+                    (idx, items)
+                });
+            }
+            let mut buckets: Vec<(usize, Vec<MediaInfo>)> = Vec::new();
+            while let Some(Ok(res)) = set.join_next().await {
+                buckets.push(res);
+            }
+            buckets.sort_by_key(|(idx, _)| *idx);
+            let merged: Vec<MediaInfo> = buckets.into_iter().flat_map(|(_, v)| v).collect();
+            return Ok(merged);
+        }
+
+        self.registry
+            .search(provider, keyword, page, size)
+            .await
+            .map_err(|e| anyhow!(e))
+    }
+
+    pub async fn enqueue_manual(
+        self: &Arc<Self>,
+        media: MediaInfo,
+        mode: PlaybackMode,
+        play_now: bool,
+    ) -> Result<QueueItem> {
+        let effective_requested = if media.media_kind == MediaKind::Video {
+            mode
+        } else {
+            PlaybackMode::AudioOnly
+        };
+        let item = QueueItem::new(
+            media,
+            LiveUser::host(),
+            effective_requested,
+            RequestPriority::Host,
+            false,
+        );
+
+        let should_start = {
+            let mut st = self.state.write();
+            if play_now || st.status == PlayerStatus::Idle {
+                true
+            } else {
+                st.queue.push(item.clone());
+                false
+            }
+        };
+
+        if should_start {
+            self.play_item(item.clone()).await?;
+        } else {
+            self.persist_queue();
+            self.publish_full_snapshot();
+        }
+        Ok(item)
+    }
+
+    pub async fn import_playlist_to_idle(self: &Arc<Self>, uri: &str) -> Result<usize> {
+        self.import_playlist_to(None, uri).await
+    }
+
+    /// Import a playlist URL into `playlist_id`, or create & activate a new named playlist when `None` / `"__new__"`.
+    pub async fn import_playlist_to(
+        self: &Arc<Self>,
+        playlist_id: Option<&str>,
+        uri: &str,
+    ) -> Result<usize> {
+        let playlist = self
+            .registry
+            .match_and_fetch_playlist(uri)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        let count = playlist.medias.len();
+        let new_items: Vec<QueueItem> = playlist
+            .medias
+            .into_iter()
+            .map(|media| {
+                QueueItem::new(
+                    media,
+                    LiveUser::system(),
+                    PlaybackMode::AudioOnly,
+                    RequestPriority::Normal,
+                    true,
+                )
+            })
+            .collect();
+
+        {
+            let mut st = self.state.write();
+            let create_new = matches!(playlist_id, None | Some("") | Some("__new__"));
+            if create_new {
+                let new_id = Uuid::new_v4().simple().to_string();
+                st.saved_playlists.push(SavedPlaylist::new(
+                    new_id.clone(),
+                    playlist.title.clone(),
+                    new_items,
+                ));
+                st.config.active_playlist_id = new_id;
+                st.idle_cursor = 0;
+                st.last_idle_index = None;
+                let _ = self.storage.save_config(&st.config);
+            } else {
+                let target_id = playlist_id
+                    .unwrap_or(&st.config.active_playlist_id)
+                    .to_string();
+                if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == target_id) {
+                    pl.items.extend(new_items);
+                } else if let Some(first) = st.saved_playlists.first_mut() {
+                    first.items.extend(new_items);
+                }
+            }
+        }
+        self.persist_playlists();
+        self.emit_toast(
+            "success",
+            "导入歌单成功",
+            format!("《{}》共导入 {count} 首曲目", playlist.title),
+        );
+        self.publish_full_snapshot();
+        Ok(count)
+    }
+
+    pub fn create_playlist(&self, name: String) -> SavedPlaylist {
+        let title = if name.trim().is_empty() {
+            "新建歌单".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        let pl = SavedPlaylist::new(Uuid::new_v4().simple().to_string(), title, Vec::new());
+        {
+            let mut st = self.state.write();
+            st.saved_playlists.push(pl.clone());
+            st.config.active_playlist_id = pl.id.clone();
+            st.idle_cursor = 0;
+            st.last_idle_index = None;
+            let _ = self.storage.save_config(&st.config);
+        }
+        self.persist_playlists();
+        self.publish_full_snapshot();
+        pl
+    }
+
+    pub fn rename_playlist(&self, playlist_id: &str, name: String) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut st = self.state.write();
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == playlist_id) {
+                pl.name = trimmed.to_string();
+            }
+        }
+        self.persist_playlists();
+        self.publish_full_snapshot();
+    }
+
+    pub fn delete_playlist(&self, playlist_id: &str) {
+        {
+            let mut st = self.state.write();
+            if st.saved_playlists.len() <= 1 {
+                // Keep at least one playlist; just clear it instead
+                if let Some(only) = st.saved_playlists.first_mut() {
+                    only.items.clear();
+                }
+            } else {
+                st.saved_playlists.retain(|p| p.id != playlist_id);
+                if st.config.active_playlist_id == playlist_id {
+                    if let Some(first) = st.saved_playlists.first() {
+                        st.config.active_playlist_id = first.id.clone();
+                        st.idle_cursor = 0;
+                        st.last_idle_index = None;
+                        let _ = self.storage.save_config(&st.config);
+                    }
+                }
+            }
+        }
+        self.persist_playlists();
+        self.publish_full_snapshot();
+    }
+
+    pub fn set_active_playlist(&self, playlist_id: &str) {
+        {
+            let mut st = self.state.write();
+            if st.saved_playlists.iter().any(|p| p.id == playlist_id) {
+                st.config.active_playlist_id = playlist_id.to_string();
+                st.idle_cursor = 0;
+                st.last_idle_index = None;
+                let _ = self.storage.save_config(&st.config);
+            }
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn add_media_to_playlist(&self, playlist_id: Option<&str>, media: MediaInfo) {
+        let item = QueueItem::new(
+            media,
+            LiveUser::system(),
+            PlaybackMode::AudioOnly,
+            RequestPriority::Normal,
+            true,
+        );
+        let pl_name = {
+            let mut st = self.state.write();
+            let target_id = playlist_id
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| st.config.active_playlist_id.clone());
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == target_id) {
+                pl.items.push(item.clone());
+                Some(pl.name.clone())
+            } else if let Some(first) = st.saved_playlists.first_mut() {
+                first.items.push(item.clone());
+                Some(first.name.clone())
+            } else {
+                None
+            }
+        };
+        self.persist_playlists();
+        if let Some(name) = pl_name {
+            self.emit_toast("success", "已收藏到歌单", format!("《{}》→ {name}", item.media.title));
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn set_play_order_mode(&self, mode: PlayOrderMode) {
+        {
+            let mut st = self.state.write();
+            st.config.play_order_mode = mode;
+            let _ = self.storage.save_config(&st.config);
+        }
+        self.publish_full_snapshot();
+    }
+
+    /// Play a specific QueueItem right now, automatically coordinating AudioOnly vs VideoStage!
+    pub async fn play_item(self: &Arc<Self>, mut item: QueueItem) -> Result<()> {
+        self.audio.stop();
+
+        // Refresh metadata if missing cover/duration (e.g. from search results)
+        if item.media.duration_secs.is_none() || !item.media.cover.exists() {
+            if let Ok(full) = self.registry.get_media_info(&item.media.meta).await {
+                item.media = full;
+            }
+        }
+
+        let (effective_mode, server_port, volume, muted) = {
+            let mut st = self.state.write();
+            st.vote_skip_voters.clear();
+            st.duration_skip_triggered = false;
+            st.status = PlayerStatus::Loading;
+            let eff = if item.playback_mode == PlaybackMode::VideoStage
+                && item.media.media_kind == MediaKind::Video
+                && st.config.global_video_enabled
+            {
+                PlaybackMode::VideoStage
+            } else {
+                PlaybackMode::AudioOnly
+            };
+            st.now_playing = Some(NowPlaying {
+                item: item.clone(),
+                effective_mode: eff,
+                stream_token: None,
+                proxy_url: None,
+                duration_secs: item.media.duration_secs.unwrap_or(0) as f64,
+                position_secs: 0.0,
+                lyrics: Vec::new(),
+                lyric_now: None,
+                lyric_trans: None,
+            });
+            (
+                eff,
+                st.config.server_port,
+                st.config.volume,
+                st.config.muted,
+            )
+        };
+        self.publish_full_snapshot();
+
+        let prefer_video = effective_mode == PlaybackMode::VideoStage;
+        let quality = if prefer_video {
+            Quality::Video720p
+        } else {
+            Quality::K320
+        };
+
+        let urls = match self
+            .registry
+            .get_media_urls(&item.media.meta, quality, prefer_video)
+            .await
+        {
+            Ok(u) if !u.is_empty() => u,
+            Ok(_) => {
+                return self
+                    .handle_play_failure(&item, "未获取到可播放的媒体链接".into())
+                    .await;
+            }
+            Err(e) => {
+                return self.handle_play_failure(&item, e.to_string()).await;
+            }
+        };
+
+        let chosen = urls[0].clone();
+        let lyrics = self
+            .registry
+            .get_media_lyrics(&item.media.meta)
+            .await
+            .unwrap_or_default();
+
+        // Register in local anti-hotlink proxy (used by OBS Video Stage, Desktop Backstage Preview & Web Remote)
+        let token = self.proxy_store.register(chosen.clone());
+        let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
+
+        // Record play history
+        {
+            let mut st = self.state.write();
+            st.history.insert(0, item.clone());
+            if st.history.len() > 50 {
+                st.history.truncate(50);
+            }
+        }
+        let _ = self.storage.append_history(&item);
+
+        if effective_mode == PlaybackMode::VideoStage && chosen.stream_kind == MediaKind::Video {
+            // Video Stage mode: OBS Overlay / Desktop video player renders video & audio via local proxy
+            {
+                let mut st = self.state.write();
+                st.status = PlayerStatus::Playing;
+                if let Some(np) = st.now_playing.as_mut() {
+                    np.stream_token = Some(token);
+                    np.proxy_url = Some(proxy_url);
+                    np.lyrics = lyrics;
+                }
+            }
+            self.publish_full_snapshot();
+            Ok(())
+        } else {
+            // AudioOnly mode: prepare cached file & play natively in Rust via rodio + symphonia!
+            let path = match self.audio.prepare_audio_file(&item.id, &chosen).await {
+                Ok(p) => p,
+                Err(e) => {
+                    return self.handle_play_failure(&item, e.to_string()).await;
+                }
+            };
+
+            {
+                let mut st = self.state.write();
+                if let Some(np) = st.now_playing.as_mut() {
+                    np.effective_mode = PlaybackMode::AudioOnly;
+                    np.stream_token = Some(token);
+                    np.proxy_url = Some(proxy_url);
+                    np.lyrics = lyrics;
+                }
+            }
+
+            let actual_vol = if muted { 0.0 } else { volume };
+            self.audio.play_file(item.id.clone(), path, actual_vol);
+            self.publish_full_snapshot();
+            Ok(())
+        }
+    }
+
+    async fn handle_play_failure(self: &Arc<Self>, item: &QueueItem, reason: String) -> Result<()> {
+        self.emit_toast(
+            "error",
+            format!("《{}》播放失败", item.media.title),
+            reason.clone(),
+        );
+        let auto_next = {
+            let mut st = self.state.write();
+            st.status = PlayerStatus::Error;
+            st.config.play_next_on_error && !st.queue.is_empty()
+        };
+        self.publish_full_snapshot();
+        if auto_next {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let _ = Box::pin(self.play_next()).await;
+        }
+        Err(anyhow!(reason))
+    }
+
+    pub async fn play_next(self: &Arc<Self>) -> Result<()> {
+        let next_item = {
+            let mut st = self.state.write();
+            if !st.queue.is_empty() {
+                Some(st.queue.remove(0))
+            } else if st.config.play_order_mode == PlayOrderMode::RepeatOne
+                && st.now_playing.is_some()
+                && !st.duration_skip_triggered
+            {
+                let mut replay = st.now_playing.as_ref().unwrap().item.clone();
+                replay.id = Uuid::new_v4().to_string();
+                Some(replay)
+            } else if st.config.use_idle_playlist {
+                let active_id = st.config.active_playlist_id.clone();
+                let mode = st.config.play_order_mode;
+                let pl_idx = st
+                    .saved_playlists
+                    .iter()
+                    .position(|p| p.id == active_id)
+                    .unwrap_or(0);
+                let len = st
+                    .saved_playlists
+                    .get(pl_idx)
+                    .map(|p| p.items.len())
+                    .unwrap_or(0);
+
+                if len > 0 {
+                    let chosen_idx = match mode {
+                        PlayOrderMode::Shuffle => {
+                            let mut rng = rand::thread_rng();
+                            if len == 1 {
+                                0
+                            } else {
+                                let mut candidate = rng.gen_range(0..len);
+                                if Some(candidate) == st.last_idle_index {
+                                    candidate = (candidate + 1) % len;
+                                }
+                                candidate
+                            }
+                        }
+                        PlayOrderMode::Sequential | PlayOrderMode::RepeatOne => {
+                            let idx = st.idle_cursor % len;
+                            st.idle_cursor = (idx + 1) % len;
+                            idx
+                        }
+                    };
+                    st.last_idle_index = Some(chosen_idx);
+                    let mut item = st.saved_playlists[pl_idx].items[chosen_idx].clone();
+                    item.id = Uuid::new_v4().to_string();
+                    item.is_idle = true;
+                    Some(item)
+                } else {
+                    st.status = PlayerStatus::Idle;
+                    st.now_playing = None;
+                    st.vote_skip_voters.clear();
+                    None
+                }
+            } else {
+                st.status = PlayerStatus::Idle;
+                st.now_playing = None;
+                st.vote_skip_voters.clear();
+                None
+            }
+        };
+
+        self.persist_queue();
+
+        if let Some(item) = next_item {
+            self.play_item(item).await
+        } else {
+            self.audio.stop();
+            self.publish_full_snapshot();
+            Ok(())
+        }
+    }
+
+    pub fn pause(&self) {
+        self.audio.pause();
+        let mut st = self.state.write();
+        if st.status == PlayerStatus::Playing {
+            st.status = PlayerStatus::Paused;
+        }
+        drop(st);
+        self.publish_full_snapshot();
+    }
+
+    pub fn resume(&self) {
+        self.audio.resume();
+        let mut st = self.state.write();
+        if st.status == PlayerStatus::Paused {
+            st.status = PlayerStatus::Playing;
+        }
+        drop(st);
+        self.publish_full_snapshot();
+    }
+
+    pub fn toggle_pause(&self) {
+        let status = self.state.read().status;
+        match status {
+            PlayerStatus::Playing => self.pause(),
+            PlayerStatus::Paused => self.resume(),
+            _ => {}
+        }
+    }
+
+    pub fn stop(&self) {
+        self.audio.stop();
+        {
+            let mut st = self.state.write();
+            st.status = PlayerStatus::Idle;
+            st.now_playing = None;
+            st.vote_skip_voters.clear();
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn seek(self: &Arc<Self>, secs: f64) {
+        let clamped = secs.max(0.0);
+        let is_audio = self
+            .state
+            .read()
+            .now_playing
+            .as_ref()
+            .map(|np| np.effective_mode == PlaybackMode::AudioOnly)
+            .unwrap_or(false);
+        if is_audio {
+            self.audio.seek(Duration::from_secs_f64(clamped));
+        }
+        let track_id = self
+            .state
+            .read()
+            .now_playing
+            .as_ref()
+            .map(|np| np.item.id.clone());
+        if let Some(tid) = track_id {
+            self.update_playback_position(&tid, clamped, None);
+        }
+    }
+
+    pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
+        player::list_audio_output_devices()
+    }
+
+    pub fn set_audio_output_device(&self, device_name: Option<String>) {
+        let normalized = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        {
+            let mut st = self.state.write();
+            st.config.audio_output_device = normalized.clone();
+            let _ = self.storage.save_config(&st.config);
+        }
+        self.audio.set_output_device(normalized.clone());
+        self.emit_toast(
+            "info",
+            "音频输出设备已切换",
+            normalized.unwrap_or_else(|| "跟随系统默认输出设备".into()),
+        );
+        self.publish_full_snapshot();
+    }
+
+    pub fn rescan_local_library(&self) -> usize {
+        let local_dirs: Vec<PathBuf> = self
+            .state
+            .read()
+            .config
+            .local_music_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let provider = Arc::new(firefly_miaosic::providers::local::LocalProvider::new(local_dirs));
+        self.registry.register(provider);
+        self.emit_toast("success", "本地曲库已重新扫描", "已完成配置目录的音频文件索引更新");
+        self.state.read().config.local_music_dirs.len()
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let v = volume.clamp(0.0, 1.0);
+        let actual = {
+            let mut st = self.state.write();
+            st.config.volume = v;
+            let _ = self.storage.save_config(&st.config);
+            if st.config.muted { 0.0 } else { v }
+        };
+        self.audio.set_volume(actual);
+        self.publish_full_snapshot();
+    }
+
+    pub fn set_muted(&self, muted: bool) {
+        let actual = {
+            let mut st = self.state.write();
+            st.config.muted = muted;
+            let _ = self.storage.save_config(&st.config);
+            if muted { 0.0 } else { st.config.volume }
+        };
+        self.audio.set_volume(actual);
+        self.publish_full_snapshot();
+    }
+
+    /// Host master switch: toggle BV video stage display ON/OFF even mid-playback!
+    pub async fn set_global_video_enabled(self: &Arc<Self>, enabled: bool) -> Result<()> {
+        let replay_item = {
+            let mut st = self.state.write();
+            st.config.global_video_enabled = enabled;
+            let _ = self.storage.save_config(&st.config);
+            st.now_playing.as_ref().and_then(|np| {
+                if np.item.media.media_kind == MediaKind::Video
+                    && np.item.playback_mode == PlaybackMode::VideoStage
+                {
+                    Some(np.item.clone())
+                } else {
+                    None
+                }
+            })
+        };
+
+        self.emit_toast(
+            "info",
+            if enabled {
+                "已开启 BV 视频画面"
+            } else {
+                "已切换为纯音频模式"
+            },
+            if enabled {
+                "OBS 点歌板将在点视频时自动展示视频画面"
+            } else {
+                "所有 BV 点播均仅播放音频，不展示视频画面"
+            },
+        );
+
+        if let Some(item) = replay_item {
+            self.play_item(item).await?;
+        } else {
+            self.publish_full_snapshot();
+        }
+        Ok(())
+    }
+
+    /// Flip a single track in the queue (or currently playing BV track) between AudioOnly and VideoStage.
+    pub async fn toggle_item_playback_mode(self: &Arc<Self>, item_id: &str) -> Result<()> {
+        let replay_now = {
+            let mut st = self.state.write();
+            let mut replay = None;
+            if let Some(np) = st.now_playing.as_mut() {
+                if np.item.id == item_id && np.item.media.media_kind == MediaKind::Video {
+                    np.item.playback_mode = match np.item.playback_mode {
+                        PlaybackMode::AudioOnly => PlaybackMode::VideoStage,
+                        PlaybackMode::VideoStage => PlaybackMode::AudioOnly,
+                    };
+                    replay = Some(np.item.clone());
+                }
+            }
+            if replay.is_none() {
+                if let Some(q) = st.queue.iter_mut().find(|q| q.id == item_id) {
+                    if q.media.media_kind == MediaKind::Video {
+                        q.playback_mode = match q.playback_mode {
+                            PlaybackMode::AudioOnly => PlaybackMode::VideoStage,
+                            PlaybackMode::VideoStage => PlaybackMode::AudioOnly,
+                        };
+                    }
+                }
+            }
+            replay
+        };
+
+        self.persist_queue();
+        if let Some(item) = replay_now {
+            self.play_item(item).await?;
+        } else {
+            self.publish_full_snapshot();
+        }
+        Ok(())
+    }
+
+    pub fn remove_queue_item(&self, item_id: &str) {
+        {
+            let mut st = self.state.write();
+            st.queue.retain(|q| q.id != item_id);
+        }
+        self.persist_queue();
+        self.publish_full_snapshot();
+    }
+
+    pub fn promote_queue_item(&self, item_id: &str) {
+        {
+            let mut st = self.state.write();
+            if let Some(idx) = st.queue.iter().position(|q| q.id == item_id) {
+                let mut item = st.queue.remove(idx);
+                item.priority = RequestPriority::Host;
+                st.queue.insert(0, item);
+            }
+        }
+        self.persist_queue();
+        self.publish_full_snapshot();
+    }
+
+    pub fn reorder_queue(&self, from: usize, to: usize) {
+        {
+            let mut st = self.state.write();
+            if from < st.queue.len() && to < st.queue.len() && from != to {
+                let item = st.queue.remove(from);
+                st.queue.insert(to, item);
+            }
+        }
+        self.persist_queue();
+        self.publish_full_snapshot();
+    }
+
+    pub fn clear_queue(&self) {
+        {
+            self.state.write().queue.clear();
+        }
+        self.persist_queue();
+        self.publish_full_snapshot();
+    }
+
+    pub fn remove_idle_item(&self, item_id: &str) {
+        {
+            let mut st = self.state.write();
+            let active_id = st.config.active_playlist_id.clone();
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == active_id) {
+                pl.items.retain(|q| q.id != item_id);
+            }
+        }
+        self.persist_playlists();
+        self.publish_full_snapshot();
+    }
+
+    pub fn clear_idle_playlist(&self) {
+        {
+            let mut st = self.state.write();
+            let active_id = st.config.active_playlist_id.clone();
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == active_id) {
+                pl.items.clear();
+            }
+        }
+        self.persist_playlists();
+        self.publish_full_snapshot();
+    }
+
+    pub fn add_blacklist(
+        &self,
+        kind: BlacklistKind,
+        value: String,
+        exact: bool,
+        reason: String,
+    ) -> BlacklistEntry {
+        let entry = BlacklistEntry::new(kind, value, exact, reason);
+        {
+            let mut st = self.state.write();
+            st.blacklist.push(entry.clone());
+            let _ = self.storage.save_blacklist(&st.blacklist);
+        }
+        self.publish_full_snapshot();
+        entry
+    }
+
+    pub fn remove_blacklist(&self, id: &str) {
+        {
+            let mut st = self.state.write();
+            st.blacklist.retain(|b| b.id != id);
+            let _ = self.storage.save_blacklist(&st.blacklist);
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn update_config(&self, new_cfg: AppConfig) -> Result<()> {
+        let local_dirs: Vec<PathBuf> = new_cfg
+            .local_music_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        self.registry
+            .register(Arc::new(firefly_miaosic::providers::local::LocalProvider::new(local_dirs)));
+
+        let vol = if new_cfg.muted { 0.0 } else { new_cfg.volume };
+        self.audio.set_volume(vol);
+
+        let device_changed = {
+            let mut st = self.state.write();
+            let changed = st.config.audio_output_device != new_cfg.audio_output_device;
+            st.config = new_cfg.clone();
+            self.storage.save_config(&st.config)?;
+            changed
+        };
+        if device_changed {
+            self.audio
+                .set_output_device(new_cfg.audio_output_device.clone());
+        }
+        self.events.publish(EngineEvent::ConfigUpdated(new_cfg));
+        self.publish_full_snapshot();
+        Ok(())
+    }
+
+    pub fn connect_room(&self, room_id: u64, cookie_override: Option<String>) {
+        // Reuse logged-in Bilibili provider cookie if available for anti-risk stability!
+        let cookie = cookie_override.or_else(|| {
+            self.registry
+                .get("bilibili-video")
+                .and_then(|p| p.save_session())
+        });
+        {
+            let mut st = self.state.write();
+            st.room_id = Some(room_id);
+            st.config.room_id = Some(room_id);
+            let _ = self.storage.save_config(&st.config);
+        }
+        self.liveroom.lock().connect(room_id, cookie);
+        self.publish_full_snapshot();
+    }
+
+    pub fn disconnect_room(&self) {
+        self.liveroom.lock().disconnect();
+        {
+            let mut st = self.state.write();
+            st.room_state = ConnectionState::Disconnected;
+            st.room_message = Some("已断开连接".into());
+        }
+        self.publish_full_snapshot();
+    }
+
+    pub fn inject_mock_danmaku(
+        &self,
+        username: String,
+        is_admin: bool,
+        guard_level: u8,
+        text: String,
+    ) {
+        let user = LiveUser {
+            uid: format!("mock_{username}"),
+            name: username,
+            is_admin,
+            guard_level,
+            medal: None,
+        };
+        self.liveroom.lock().inject_mock_danmaku(user, text);
+    }
+
+    // ---- Video stage feedback from OBS Overlay / Desktop player ----
+
+    pub fn report_video_progress(
+        self: &Arc<Self>,
+        track_id: &str,
+        position_secs: f64,
+        duration_secs: f64,
+    ) {
+        self.update_playback_position(track_id, position_secs, Some(duration_secs));
+    }
+
+    pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {
+        let matches = self
+            .state
+            .read()
+            .now_playing
+            .as_ref()
+            .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
+            .unwrap_or(false);
+        if matches {
+            self.play_next().await?;
+        }
+        Ok(())
+    }
+
+    // ---- Provider auth / QR login / Cookie management ----
+
+    pub async fn auth_statuses(&self) -> Vec<ProviderAuthStatus> {
+        self.registry.list_auth_statuses().await
+    }
+
+    pub async fn qr_login_start(&self, provider: &str) -> Result<QrLoginSession> {
+        let p = self
+            .registry
+            .get(provider)
+            .ok_or_else(|| anyhow!("未知音源: {provider}"))?;
+        p.qr_login_start().await.map_err(|e| anyhow!(e))
+    }
+
+    pub async fn qr_login_poll(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        let p = self
+            .registry
+            .get(&session.provider)
+            .ok_or_else(|| anyhow!("未知音源: {}", session.provider))?;
+        let res = p.qr_login_poll(session).await.map_err(|e| anyhow!(e))?;
+        if res.status == QrLoginStatus::Success {
+            self.persist_sessions();
+            self.emit_toast(
+                "success",
+                format!("{} 登录成功", p.display_name()),
+                res.nickname.clone().unwrap_or_default(),
+            );
+        }
+        Ok(res)
+    }
+
+    pub async fn set_provider_cookie(&self, provider: &str, cookie: &str) -> Result<ProviderAuthStatus> {
+        let p = self
+            .registry
+            .get(provider)
+            .ok_or_else(|| anyhow!("未知音源: {provider}"))?;
+        p.set_cookie(cookie).await.map_err(|e| anyhow!(e))?;
+        self.persist_sessions();
+        Ok(p.auth_status().await)
+    }
+
+    pub async fn logout_provider(&self, provider: &str) -> Result<()> {
+        let p = self
+            .registry
+            .get(provider)
+            .ok_or_else(|| anyhow!("未知音源: {provider}"))?;
+        p.logout().await.map_err(|e| anyhow!(e))?;
+        self.persist_sessions();
+        Ok(())
+    }
+}
+
+fn compute_active_lyrics(
+    lyrics: &[Lyrics],
+    position_secs: f64,
+) -> (Option<LyricContext>, Option<LyricLine>) {
+    let primary = lyrics.iter().find(|l| l.lang != "trans").or_else(|| lyrics.first());
+    let trans = lyrics.iter().find(|l| l.lang == "trans");
+
+    let now_ctx = primary.and_then(|l| l.find_context(position_secs, 1, 2));
+    let trans_line = trans.and_then(|t| {
+        t.find_index(position_secs)
+            .and_then(|idx| t.lines.get(idx).cloned())
+    });
+
+    (now_ctx, trans_line)
+}
