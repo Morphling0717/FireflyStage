@@ -6,7 +6,7 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
-use firefly_core::config::{AppConfig, PlayOrderMode};
+use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::event::EngineEvent;
 use firefly_core::model::{BlacklistKind, PlaybackMode};
 use firefly_core::FireflyEngine;
@@ -151,6 +151,7 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/player/order_mode", post(api_set_order_mode))
         .route("/api/player/video_toggle", post(api_set_video_enabled))
         .route("/api/player/manual_mode", post(api_set_manual_only_mode))
+        .route("/api/player/auto_play_mode", post(api_set_auto_play_mode))
         .route("/api/config", post(api_update_config))
         .route("/api/blacklist/add", post(api_add_blacklist))
         .route("/api/blacklist/remove", post(api_remove_blacklist))
@@ -596,11 +597,24 @@ async fn api_set_video_enabled(
     StatusCode::NO_CONTENT
 }
 
+#[derive(Deserialize)]
+struct AutoPlayModeBody {
+    mode: AutoPlayMode,
+}
+
 async fn api_set_manual_only_mode(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<VideoToggleBody>,
 ) -> impl IntoResponse {
     engine.set_manual_only_mode(body.enabled);
+    StatusCode::NO_CONTENT
+}
+
+async fn api_set_auto_play_mode(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<AutoPlayModeBody>,
+) -> impl IntoResponse {
+    engine.set_auto_play_mode(body.mode);
     StatusCode::NO_CONTENT
 }
 

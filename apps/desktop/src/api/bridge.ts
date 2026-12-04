@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   AppConfig,
   AudioDeviceInfo,
+  AutoPlayMode,
   BlacklistEntry,
   BlacklistKind,
   EngineEvent,
@@ -118,6 +119,14 @@ export const fireflyApi = {
     await apiJson("/api/player/manual_mode", {
       method: "POST",
       body: JSON.stringify({ enabled }),
+    });
+  },
+
+  async setAutoPlayMode(mode: AutoPlayMode): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_auto_play_mode", { mode });
+    await apiJson("/api/player/auto_play_mode", {
+      method: "POST",
+      body: JSON.stringify({ mode }),
     });
   },
 

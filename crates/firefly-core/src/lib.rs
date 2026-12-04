@@ -10,7 +10,7 @@ pub mod storage;
 pub mod updater;
 
 use anyhow::{anyhow, Result};
-use config::{AppConfig, PlayOrderMode};
+use config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use dashmap::DashMap;
 use event::{EngineEvent, EventBus};
 use firefly_liveroom::{
@@ -299,7 +299,7 @@ impl FireflyEngine {
                         engine.update_playback_position(&track_id, position_secs, None);
                     }
                     PlayerBackendEvent::Finished { track_id } => {
-                        let (matches, manual_only) = {
+                        let (matches, mode) = {
                             let st = engine.state.read();
                             let m = st
                                 .now_playing
@@ -309,12 +309,14 @@ impl FireflyEngine {
                                         && np.effective_mode == PlaybackMode::AudioOnly
                                 })
                                 .unwrap_or(false);
-                            (m, st.config.diange.manual_only_mode)
+                            (m, st.config.diange.effective_auto_play_mode())
                         };
                         if matches {
-                            if manual_only {
+                            if mode == AutoPlayMode::ManualAll {
                                 engine.stop();
                             } else {
+                                // In AudioOnlyAuto, play_next() automatically skips deferred videos
+                                // and picks the next audio song (or idle playlist / Idle)!
                                 let _ = engine.play_next().await;
                             }
                         }
@@ -664,7 +666,9 @@ impl FireflyEngine {
             return;
         }
 
-        let manual_only = self.state.read().config.diange.manual_only_mode;
+        let auto_mode = self.state.read().config.diange.effective_auto_play_mode();
+        let manual_only = auto_mode == AutoPlayMode::ManualAll;
+        let defer_videos = auto_mode == AutoPlayMode::AudioOnlyAuto;
 
         // Resolve direct ID/URL/BV/b23 first (always resolves BV/av/b23.tv so browser jump has real title & bvid)
         let mut found_media: Option<MediaInfo> = None;
@@ -675,8 +679,8 @@ impl FireflyEngine {
         {
             match self.registry.get_media_info(&meta).await {
                 Ok(info) => found_media = Some(info),
-                Err(_) if manual_only && meta.provider == "bilibili-video" => {
-                    // In manual-only mode, still keep the BV/av identifier so host can jump to Bilibili in browser
+                Err(_) if (manual_only || defer_videos) && meta.provider == "bilibili-video" => {
+                    // Preserve BV/av identifier when video is deferred or in manual mode so host can open/play later
                     found_media = Some(MediaInfo {
                         title: meta.identifier.clone(),
                         artist: "Bilibili 视频".into(),
@@ -754,10 +758,11 @@ impl FireflyEngine {
 
         // Determine playback mode:
         // - Explicit `点视频 ...` -> VideoStage
+        // - In `AudioOnlyAuto` (video-defer mode), default deferred BV videos to VideoStage so clicking Play shows video
         // - Plain `点歌 BV...` -> follow `default_bv_video_mode` config (supports dual mode!)
         // - Audio providers -> AudioOnly
         let desired_mode = if media.media_kind == MediaKind::Video {
-            if cmd.explicit_video_command {
+            if cmd.explicit_video_command || defer_videos {
                 PlaybackMode::VideoStage
             } else if self.state.read().config.diange.default_bv_video_mode {
                 PlaybackMode::VideoStage
@@ -796,7 +801,12 @@ impl FireflyEngine {
             let prio = diange::compute_priority(&st.config.diange, &dm.user);
             let item = QueueItem::new(media.clone(), dm.user.clone(), desired_mode, prio, false);
 
-            let is_idle_now = !st.config.diange.manual_only_mode
+            let effective_mode = st.config.diange.effective_auto_play_mode();
+            let defer_this_item = effective_mode == AutoPlayMode::ManualAll
+                || (effective_mode == AutoPlayMode::AudioOnlyAuto
+                    && media.media_kind == MediaKind::Video);
+
+            let is_idle_now = !defer_this_item
                 && (st.status == PlayerStatus::Idle
                     || (st.config.diange.skip_idle_on_request
                         && st
@@ -813,8 +823,11 @@ impl FireflyEngine {
             }
         };
 
+        let deferred_video = defer_videos && media.media_kind == MediaKind::Video;
         let mode_label = if manual_only {
             "已加入点歌单"
+        } else if deferred_video {
+            "视频已暂存待看"
         } else if desired_mode == PlaybackMode::VideoStage {
             "视频点播"
         } else {
@@ -826,6 +839,8 @@ impl FireflyEngine {
             } else {
                 format!("{} 点播了《{}》（点击可复制歌名）", dm.user.name, media.title)
             }
+        } else if deferred_video {
+            format!("{} 点播了视频《{}》（已略过自动播放，保留在点歌台待点击）", dm.user.name, media.title)
         } else {
             format!("{} 点播了《{}》", dm.user.name, media.title)
         };
@@ -906,7 +921,11 @@ impl FireflyEngine {
 
         let should_start = {
             let mut st = self.state.write();
-            if play_now || (st.status == PlayerStatus::Idle && !st.config.diange.manual_only_mode) {
+            let auto_mode = st.config.diange.effective_auto_play_mode();
+            let defer_auto = auto_mode == AutoPlayMode::ManualAll
+                || (auto_mode == AutoPlayMode::AudioOnlyAuto
+                    && item.media.media_kind == MediaKind::Video);
+            if play_now || (st.status == PlayerStatus::Idle && !defer_auto) {
                 true
             } else {
                 st.queue.push(item.clone());
@@ -1259,7 +1278,14 @@ impl FireflyEngine {
         let auto_next = {
             let mut st = self.state.write();
             st.status = PlayerStatus::Error;
-            st.config.play_next_on_error && !st.queue.is_empty()
+            let has_next = match st.config.diange.effective_auto_play_mode() {
+                AutoPlayMode::AutoAll => !st.queue.is_empty(),
+                AutoPlayMode::AudioOnlyAuto => {
+                    st.queue.iter().any(|q| q.media.media_kind != MediaKind::Video)
+                }
+                AutoPlayMode::ManualAll => false,
+            };
+            st.config.play_next_on_error && has_next
         };
         self.publish_full_snapshot();
         if auto_next {
@@ -1272,8 +1298,23 @@ impl FireflyEngine {
     pub async fn play_next(self: &Arc<Self>) -> Result<()> {
         let next_item = {
             let mut st = self.state.write();
-            if !st.queue.is_empty() {
-                Some(st.queue.remove(0))
+            let auto_mode = st.config.diange.effective_auto_play_mode();
+            let next_queue_idx = match auto_mode {
+                AutoPlayMode::AudioOnlyAuto => st
+                    .queue
+                    .iter()
+                    .position(|q| q.media.media_kind != MediaKind::Video),
+                AutoPlayMode::AutoAll | AutoPlayMode::ManualAll => {
+                    if st.queue.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    }
+                }
+            };
+
+            if let Some(q_idx) = next_queue_idx {
+                Some(st.queue.remove(q_idx))
             } else if st.config.play_order_mode == PlayOrderMode::RepeatOne
                 && st.now_playing.is_some()
                 && !st.duration_skip_triggered
@@ -1543,29 +1584,39 @@ impl FireflyEngine {
         Ok(())
     }
 
-    /// Host master switch: toggle manual non-autoplay mode ON/OFF.
-    /// When enabled, viewer requests only accumulate in the queue without auto-playing so
-    /// the host can click to copy song names or open BV links directly in the browser.
-    pub fn set_manual_only_mode(&self, enabled: bool) {
+    /// Host master switch: select 3-way auto-play mode (`AutoAll` | `AudioOnlyAuto` | `ManualAll`).
+    pub fn set_auto_play_mode(&self, mode: AutoPlayMode) {
         {
             let mut st = self.state.write();
-            st.config.diange.manual_only_mode = enabled;
+            st.config.diange.auto_play_mode = mode;
+            st.config.diange.manual_only_mode = mode == AutoPlayMode::ManualAll;
             let _ = self.storage.save_config(&st.config);
         }
-        self.emit_toast(
-            "info",
-            if enabled {
-                "已开启不自动播放模式"
-            } else {
-                "已恢复自动播放模式"
-            },
-            if enabled {
-                "观众点歌仅入队不自动播；点击歌名直接复制，点击 BV 号直接打开浏览器"
-            } else {
-                "观众点歌将在空闲时自动起播并按队列连续播放"
-            },
-        );
+        let (title, detail) = match mode {
+            AutoPlayMode::AutoAll => (
+                "已切换为全部自动播放",
+                "观众点的歌曲与视频均按队列顺序自动播放",
+            ),
+            AutoPlayMode::AudioOnlyAuto => (
+                "已切换为仅歌曲自动播（视频暂存待看）",
+                "歌曲自动连续播放；视频会被略过并保留在点歌台，等主播自己点击播放或打开",
+            ),
+            AutoPlayMode::ManualAll => (
+                "已开启全部不自动播放模式",
+                "观众点歌仅入队不自动播；点击歌名直接复制，点击 BV 号直接打开浏览器",
+            ),
+        };
+        self.emit_toast("info", title, detail);
         self.publish_full_snapshot();
+    }
+
+    /// Backwards-compatible toggle between `ManualAll` and `AutoAll`.
+    pub fn set_manual_only_mode(&self, enabled: bool) {
+        self.set_auto_play_mode(if enabled {
+            AutoPlayMode::ManualAll
+        } else {
+            AutoPlayMode::AutoAll
+        });
     }
 
     /// Manually play a specific item currently in the pending queue (removes it from queue & plays now).
@@ -1739,6 +1790,8 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
+            new_cfg.diange.manual_only_mode =
+                new_cfg.diange.effective_auto_play_mode() == AutoPlayMode::ManualAll;
             st.config = new_cfg.clone();
             self.storage.save_config(&st.config)?;
         }
@@ -1905,19 +1958,20 @@ impl FireflyEngine {
     }
 
     pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {
-        let (matches, manual_only) = {
+        let (matches, mode) = {
             let st = self.state.read();
             let m = st
                 .now_playing
                 .as_ref()
                 .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
                 .unwrap_or(false);
-            (m, st.config.diange.manual_only_mode)
+            (m, st.config.diange.effective_auto_play_mode())
         };
         if matches {
-            if manual_only {
+            if mode == AutoPlayMode::ManualAll {
                 self.stop();
             } else {
+                // In AudioOnlyAuto, play_next() skips any remaining deferred videos and resumes audio songs / idle / stop!
                 self.play_next().await?;
             }
         }
@@ -2096,6 +2150,63 @@ mod tests {
         assert!(snap.now_playing.is_none());
         assert_eq!(snap.queue.len(), 1);
         assert_eq!(snap.queue[0].media.title, "测试手动点歌");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn audio_only_auto_skips_and_preserves_videos_in_queue() {
+        let dir = std::env::temp_dir().join(format!("firefly_audiomode_test_{}", Uuid::new_v4().simple()));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        engine.set_auto_play_mode(AutoPlayMode::AudioOnlyAuto);
+        assert_eq!(
+            engine.snapshot().config.diange.effective_auto_play_mode(),
+            AutoPlayMode::AudioOnlyAuto
+        );
+
+        let video1 = MediaInfo {
+            title: "测试视频1".into(),
+            artist: "UP主".into(),
+            artists: vec!["UP主".into()],
+            album: "Bilibili".into(),
+            cover: Picture::default(),
+            duration_secs: Some(120),
+            media_kind: MediaKind::Video,
+            meta: MediaMeta::new("bilibili-video", "BV1fx411A7hz"),
+        };
+        let video2 = MediaInfo {
+            title: "测试视频2".into(),
+            artist: "UP主2".into(),
+            artists: vec!["UP主2".into()],
+            album: "Bilibili".into(),
+            cover: Picture::default(),
+            duration_secs: Some(90),
+            media_kind: MediaKind::Video,
+            meta: MediaMeta::new("bilibili-video", "BV1GJ411x7h7"),
+        };
+
+        // Enqueueing videos with play_now=false in AudioOnlyAuto must NOT auto-play!
+        engine
+            .enqueue_manual(video1, PlaybackMode::VideoStage, false)
+            .await
+            .expect("enqueue video1");
+        engine
+            .enqueue_manual(video2, PlaybackMode::VideoStage, false)
+            .await
+            .expect("enqueue video2");
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlayerStatus::Idle);
+        assert!(snap.now_playing.is_none());
+        assert_eq!(snap.queue.len(), 2);
+
+        // Calling play_next() with only deferred videos in queue skips them and keeps BOTH videos parked!
+        engine.play_next().await.expect("play_next skips videos");
+        let snap2 = engine.snapshot();
+        assert_eq!(snap2.status, PlayerStatus::Idle);
+        assert_eq!(snap2.queue.len(), 2);
+        assert_eq!(snap2.queue[0].media.meta.identifier, "BV1fx411A7hz");
+        assert_eq!(snap2.queue[1].media.meta.identifier, "BV1GJ411x7h7");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

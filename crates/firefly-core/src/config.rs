@@ -64,6 +64,19 @@ pub enum PlayOrderMode {
     RepeatOne,
 }
 
+/// Controls how viewer song & video requests auto-play from the queue.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPlayMode {
+    /// Default: both songs and BV videos auto-play in queue order.
+    #[default]
+    AutoAll,
+    /// Songs auto-play continuously; BV videos are skipped and kept parked in the queue for the host to click later.
+    AudioOnlyAuto,
+    /// Nothing auto-plays; host clicks songs to copy title or clicks BV videos to open directly in browser.
+    ManualAll,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YinliangConfig {
     pub enabled: bool,
@@ -130,11 +143,26 @@ pub struct DiangeConfig {
     pub skip_on_reach_exceed: bool,
     /// Default playback mode when someone requests a BV via plain `点歌 BV...`
     pub default_bv_video_mode: bool,
-    /// Optional non-autoplay mode: viewer requests only enter the queue without auto-playing,
-    /// so the host can click to copy song titles to search externally or open BV links in browser.
+    /// Legacy boolean mirror of `auto_play_mode == ManualAll` kept for backwards compatibility
     #[serde(default)]
     pub manual_only_mode: bool,
+    /// 3-way request auto-play policy (`auto_all` | `audio_only_auto` | `manual_all`)
+    #[serde(default)]
+    pub auto_play_mode: AutoPlayMode,
     pub sources: HashMap<String, SourceRule>,
+}
+
+impl DiangeConfig {
+    /// Effective auto-play mode (honors legacy `manual_only_mode = true` if `auto_play_mode` wasn't saved yet).
+    pub fn effective_auto_play_mode(&self) -> AutoPlayMode {
+        if self.auto_play_mode != AutoPlayMode::AutoAll {
+            self.auto_play_mode
+        } else if self.manual_only_mode {
+            AutoPlayMode::ManualAll
+        } else {
+            AutoPlayMode::AutoAll
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -242,6 +270,7 @@ impl Default for DiangeConfig {
             skip_on_reach_exceed: true,
             default_bv_video_mode: false,
             manual_only_mode: false,
+            auto_play_mode: AutoPlayMode::AutoAll,
             sources,
         }
     }

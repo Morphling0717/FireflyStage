@@ -157,10 +157,12 @@
   - **3~5 分钟完整曲目 100% 逐样本解码 + Seek 至尾段自然 EOF 自动切歌**：8 / 8 全部通过（每首 1769 万~2545 万 PCM 样本零截断、零解码错误，含网易云 VIP 完整曲与 B 站 `au15664`）。
   - **B 站视频舞台（`video_stage`）整片流式传输**：实测 `BV1fx411A7hz` 完整 57,343,976 字节 MP4 历经 65.48s 100% 传完 + 尾部 64KB Range 206 + `video_ended` 自动切歌全部通过。
 
-### 六、新增可选「不自动播放模式（手动点歌单 / BV 浏览器直跳）」
+### 六、新增三档点播自动播放策略（全部自动 / 仅歌曲自动·视频暂存待看 / 全部不自动）
 - **配置与核心引擎（`crates/firefly-core/src/config.rs`、`lib.rs`、`crates/firefly-server/src/lib.rs`）**
-  - `DiangeConfig` 新增 `manual_only_mode: bool`（默认关闭，向后兼容旧配置），新增一键切换接口 `set_manual_only_mode`（REST `/api/player/manual_mode` + Tauri IPC）与手动点播单曲接口 `play_queue_item`。
-  - 开启后：观众发 `点歌` / `点视频` 仅进入待播队列绝不自动播放，自然播完也不自动续播下一首；若为 BV/av/b23 链接自动解析视频标题并保留 BV 号，普通点歌原样保留观众输入的歌名（避免模糊搜索替换成翻唱/错误曲目）。
+  - `DiangeConfig` 新增 `AutoPlayMode` 三态枚举（`auto_all` / `audio_only_auto` / `manual_all`，并向后兼容旧 `manual_only_mode` 字段），新增 `set_auto_play_mode`（REST `/api/player/auto_play_mode` + Tauri IPC）与单曲手动起播接口 `play_queue_item`。
+  - **`audio_only_auto`（仅歌曲自动播 · 视频暂存待看）**：观众点歌曲正常自动播放与自动切下一首；观众点视频（无论 `点视频 BV...` 还是 `点歌 BV...`）均不自动播放，默认标记 `VideoStage` 并保留在点歌台待播队列中，`play_next()` 自动略过暂存视频继续播放后面的歌曲（或空闲歌单），直到主播随时手动点击播放或浏览器打开。
+  - **`manual_all`（全部不自动播放）**：观众点歌/点视频仅入队绝不自动播放，自然播完也不自动续播；BV/av/b23 链接自动解析标题并保留 BV 号，普通点歌原样保留观众输入的歌名。
 - **桌面端交互与浏览器跳转（`apps/desktop/src-tauri/src/commands.rs`、`StageDashboard.tsx`、`RulesPanel.tsx`、`types.ts`、`bridge.ts`）**
   - 新增安全 Tauri 指令 `open_external_url`（校验 `http/https` 并调用系统默认浏览器打开，Web 远程模式回退 `window.open`）。
-  - 主控台顶部新增「不自动播放模式」一键切换胶囊开关（规则页同步可配）；开启后队列顶部展示操作提示条，**点击普通歌曲卡片直接复制歌名**（含非 HTTPS 局域网剪贴板降级与行内「已复制」反馈），**点击 BV 号卡片直接调起系统浏览器跳转到对应 B 站视频**（支持 `?p=N` 分 P），同时保留可选的内置单曲播放与移出队列按钮。
+  - 主控台顶部升级为三档分段切换胶囊（`全部自动` / `仅歌自动 · 视频暂存` / `全不自动`），规则页同步可选。
+  - 在 `仅歌自动 · 视频暂存` 下，暂存视频在队列中带有醒目「暂存待看」标签，点击卡片或「播放视频」按钮即可在舞台播放，旁边提供「浏览器」按钮一键外跳 B 站；在 `全不自动` 下，点击歌曲直接复制歌名、点击 BV 直接跳浏览器。

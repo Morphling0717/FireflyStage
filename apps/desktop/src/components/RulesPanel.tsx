@@ -16,9 +16,11 @@ import {
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
 import {
+  getAutoPlayMode,
   providerBadge,
   type AppConfig,
   type AudioBackendKind,
+  type AutoPlayMode,
   type BlacklistKind,
   type MpvProbeResult,
   type StageSnapshot,
@@ -195,15 +197,37 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ))}
           </div>
 
+          {/* 3-Way Request Auto-Play Mode */}
+          <div>
+            <label className="mb-1.5 block text-xs text-slate-400">观众点播自动播放策略</label>
+            <select
+              value={getAutoPlayMode(cfg.diange)}
+              onChange={(e) => {
+                const mode = e.target.value as AutoPlayMode;
+                patchConfig({
+                  ...cfg,
+                  diange: {
+                    ...cfg.diange,
+                    auto_play_mode: mode,
+                    manual_only_mode: mode === "manual_all",
+                  },
+                });
+              }}
+              className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
+            >
+              <option value="auto_all">全部自动播放（歌曲与视频均按队列连续播放）</option>
+              <option value="audio_only_auto">
+                仅歌曲自动播放 · 视频暂存待看（自动略过视频留在点歌台，等主播点击再看）
+              </option>
+              <option value="manual_all">
+                全部不自动播放（仅入队：点击歌曲复制歌名自搜 / 点击 BV 直跳浏览器）
+              </option>
+            </select>
+          </div>
+
           {/* Toggles */}
           <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
             {[
-              {
-                label: "不自动播放模式（点歌仅入队，点击复制歌名 / BV 直跳浏览器）",
-                checked: Boolean(cfg.diange.manual_only_mode),
-                onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, manual_only_mode: v } }),
-              },
               {
                 label: "舰长/大航海点播自动插队",
                 checked: cfg.diange.guard_priority_insert,

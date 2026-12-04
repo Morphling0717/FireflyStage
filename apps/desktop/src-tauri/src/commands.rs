@@ -1,4 +1,4 @@
-use firefly_core::config::{AppConfig, PlayOrderMode};
+use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::model::{
     BlacklistEntry, BlacklistKind, PlaybackMode, QueueItem, SavedPlaylist, StageSnapshot,
 };
@@ -354,6 +354,11 @@ pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheck
 #[tauri::command]
 pub fn set_manual_only_mode(state: State<'_, AppState>, enabled: bool) {
     state.engine.set_manual_only_mode(enabled);
+}
+
+#[tauri::command]
+pub fn set_auto_play_mode(state: State<'_, AppState>, mode: AutoPlayMode) {
+    state.engine.set_auto_play_mode(mode);
 }
 
 #[tauri::command]

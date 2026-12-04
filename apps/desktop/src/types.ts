@@ -6,6 +6,7 @@ export type ConnectionState = "disconnected" | "connecting" | "connected" | "rec
 export type BlacklistKind = "keyword" | "title" | "user_uid" | "bvid";
 export type VideoAudioOutput = "obs_overlay" | "desktop_preview";
 export type PlayOrderMode = "sequential" | "shuffle" | "repeat_one";
+export type AutoPlayMode = "auto_all" | "audio_only_auto" | "manual_all";
 export type AudioBackendKind = "native_rodio" | "mpv_ipc";
 
 export interface LoudnessConfig {
@@ -206,7 +207,18 @@ export interface DiangeConfig {
   skip_on_reach_exceed: boolean;
   default_bv_video_mode: boolean;
   manual_only_mode?: boolean;
+  auto_play_mode?: AutoPlayMode;
   sources: Record<string, SourceRule>;
+}
+
+export function getAutoPlayMode(diange: DiangeConfig): AutoPlayMode {
+  if (diange.auto_play_mode && diange.auto_play_mode !== "auto_all") {
+    return diange.auto_play_mode;
+  }
+  if (diange.manual_only_mode) {
+    return "manual_all";
+  }
+  return diange.auto_play_mode ?? "auto_all";
 }
 
 export interface QiegeConfig {

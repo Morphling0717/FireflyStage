@@ -37,8 +37,10 @@ import { fireflyApi } from "../api/bridge";
 import {
   extractBilibiliVideoUrl,
   formatTime,
+  getAutoPlayMode,
   providerBadge,
   type AudioDeviceInfo,
+  type AutoPlayMode,
   type PlayOrderMode,
   type QueueItem,
   type StageSnapshot,
@@ -91,7 +93,10 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
   const feedbackTimerRef = useRef<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
 
-  const manualOnly = Boolean(snapshot.config.diange.manual_only_mode);
+  const autoPlayMode: AutoPlayMode = getAutoPlayMode(snapshot.config.diange);
+  const manualOnly = autoPlayMode === "manual_all";
+  const deferVideos = autoPlayMode === "audio_only_auto";
+  const deferredVideoCount = snapshot.queue.filter((q) => q.media.media_kind === "video").length;
 
   const showRowFeedback = (id: string, label: string, kind: "copy" | "bv" | "err") => {
     setRowFeedback({ id, label, kind });
@@ -188,6 +193,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
     const bvUrl = extractBilibiliVideoUrl(item);
     const isDraggable = listKind === "queue";
     const isManualClickable = manualOnly && listKind === "queue";
+    const isDeferredVideo = deferVideos && listKind === "queue" && isBili;
+    const isRowClickable = isManualClickable || isDeferredVideo;
     const isRowDone = rowFeedback?.id === item.id;
     const isDropTarget = isDraggable && dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
     return (
@@ -197,6 +204,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
         onClick={() => {
           if (isManualClickable) {
             handleManualAction(item);
+          } else if (isDeferredVideo) {
+            fireflyApi.playQueueItem(item.id);
           }
         }}
         title={
@@ -204,6 +213,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             ? bvUrl
               ? `点击在浏览器打开：${bvUrl}`
               : `点击复制歌名：「${item.media.title}」`
+            : isDeferredVideo
+            ? `已暂存待看（自动播放时略过）：点击立即播放视频，或点右侧按钮在浏览器打开`
             : undefined
         }
         onDragStart={() => isDraggable && setDragIndex(idx)}
@@ -229,12 +240,14 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           setDragOverIndex(null);
         }}
         className={`group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all ${
-          isManualClickable ? "cursor-pointer" : ""
+          isRowClickable ? "cursor-pointer" : ""
         } ${
           isDropTarget
             ? "border-amber-300/60 bg-amber-400/12"
             : isRowDone
             ? "border-emerald-400/50 bg-emerald-500/12"
+            : isDeferredVideo
+            ? "border-sky-400/25 bg-sky-500/[0.06] hover:border-sky-400/55 hover:bg-sky-500/[0.12]"
             : isManualClickable && bvUrl
             ? "border-sky-400/15 bg-white/[0.025] hover:border-sky-400/45 hover:bg-sky-500/[0.08]"
             : isManualClickable
@@ -268,6 +281,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${badge.color}`}>
               {badge.label}
             </span>
+            {isDeferredVideo && (
+              <span className="shrink-0 rounded border border-sky-400/40 bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                暂存待看
+              </span>
+            )}
             {item.priority === "guard" && (
               <span className="shrink-0 rounded border border-pink-400/30 bg-pink-500/20 px-1.5 py-0.5 text-[10px] text-pink-200">
                 舰长插队
@@ -325,6 +343,37 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                   className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
                 >
                   <Play className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
+          ) : isDeferredVideo ? (
+            <>
+              <button
+                onClick={() => fireflyApi.playQueueItem(item.id)}
+                title="立即在点歌台播放该视频"
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-300/45 bg-amber-400/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
+              >
+                <Play className="h-3 w-3" /> 播放视频
+              </button>
+              {bvUrl && (
+                <button
+                  onClick={() => handleManualAction(item)}
+                  title={`在系统浏览器打开 ${bvUrl}`}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    isRowDone
+                      ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
+                      : "border-sky-400/40 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25"
+                  }`}
+                >
+                  {isRowDone ? (
+                    <>
+                      <Check className="h-3 w-3" /> 已打开
+                    </>
+                  ) : (
+                    <>
+                      <ExternalLink className="h-3 w-3" /> 浏览器
+                    </>
+                  )}
                 </button>
               )}
             </>
@@ -472,24 +521,50 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
               )}
             </div>
 
-            {/* Host Master Switches: Manual Non-Autoplay Mode + BV Video Stage */}
+            {/* Host Master Switches: 3-Way Auto-Play Policy + BV Video Stage */}
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                onClick={() => fireflyApi.setManualOnlyMode(!manualOnly)}
-                title={
-                  manualOnly
-                    ? "当前为不自动播放模式：观众点歌仅入队，点击复制歌名 / 点击 BV 直跳浏览器。点击可恢复自动播放。"
-                    : "点击开启不自动播放模式：观众点歌后不自动播放，由主播点击复制歌名自搜或直接浏览器打开 BV 视频。"
-                }
-                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
-                  manualOnly
-                    ? "border-violet-400/50 bg-violet-500/20 text-violet-100 shadow-[0_0_20px_rgba(167,139,250,0.22)]"
-                    : "border-white/15 bg-white/5 text-slate-400 hover:border-violet-300/30 hover:text-slate-200"
-                }`}
-              >
-                <Hand className="h-3.5 w-3.5" />
-                {manualOnly ? "不自动播放：已开启" : "不自动播放模式：关"}
-              </button>
+              <div className="inline-flex items-center rounded-full border border-white/12 bg-black/30 p-0.5 text-[11px] font-medium">
+                {(
+                  [
+                    {
+                      id: "auto_all" as AutoPlayMode,
+                      label: "全部自动",
+                      tip: "歌曲与视频均按队列自动连续播放",
+                      activeCls: "bg-amber-400/20 text-amber-200 border-amber-300/40",
+                    },
+                    {
+                      id: "audio_only_auto" as AutoPlayMode,
+                      label: "仅歌自动 · 视频暂存",
+                      tip: "歌曲自动播放；视频会先略过并保留在点歌台，等主播自己点击再看",
+                      activeCls: "bg-sky-400/20 text-sky-200 border-sky-400/45",
+                    },
+                    {
+                      id: "manual_all" as AutoPlayMode,
+                      label: "全不自动",
+                      tip: "观众点歌/点视频均不自动播；点击歌名复制自搜，点击 BV 直跳浏览器",
+                      activeCls: "bg-violet-500/25 text-violet-100 border-violet-400/45",
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = autoPlayMode === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      onClick={() => fireflyApi.setAutoPlayMode(opt.id)}
+                      title={opt.tip}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 transition-all ${
+                        active
+                          ? opt.activeCls
+                          : "border-transparent text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {opt.id === "audio_only_auto" && <Film className="h-3 w-3" />}
+                      {opt.id === "manual_all" && <Hand className="h-3 w-3" />}
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
 
               <button
                 onClick={() => fireflyApi.setGlobalVideoEnabled(!snapshot.config.global_video_enabled)}
@@ -845,34 +920,40 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             )}
           </div>
 
-          {listTab === "queue" && (manualOnly || rowFeedback) && (
+          {listTab === "queue" && (manualOnly || deferVideos || rowFeedback) && (
             <div
               className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs ${
                 rowFeedback?.kind === "err"
                   ? "border-rose-400/40 bg-rose-500/15 text-rose-200"
                   : rowFeedback
                   ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                  : deferVideos
+                  ? "border-sky-400/35 bg-sky-500/12 text-sky-100"
                   : "border-violet-400/30 bg-violet-500/12 text-violet-100"
               }`}
             >
               <div className="flex items-center gap-2">
                 {rowFeedback ? (
                   <Check className="h-3.5 w-3.5 shrink-0" />
+                ) : deferVideos ? (
+                  <Film className="h-3.5 w-3.5 shrink-0 text-sky-300" />
                 ) : (
                   <Hand className="h-3.5 w-3.5 shrink-0 text-violet-300" />
                 )}
                 <span>
                   {rowFeedback
                     ? rowFeedback.label
+                    : deferVideos
+                    ? `仅歌曲自动播 · 视频暂存模式：歌曲会自动略过视频连播；当前暂存 ${deferredVideoCount} 个视频，点击即可播放或浏览器打开`
                     : "不自动播放模式已开启：点击普通歌曲复制歌名自己去平台搜 · 点击 B 站 BV 视频直接打开浏览器跳转"}
                 </span>
               </div>
-              {manualOnly && !rowFeedback && (
+              {!rowFeedback && (
                 <button
-                  onClick={() => fireflyApi.setManualOnlyMode(false)}
+                  onClick={() => fireflyApi.setAutoPlayMode("auto_all")}
                   className="shrink-0 rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
                 >
-                  切回自动播放
+                  切回全部自动
                 </button>
               )}
             </div>

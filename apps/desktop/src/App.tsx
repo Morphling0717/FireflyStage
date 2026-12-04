@@ -7,7 +7,7 @@ import { RulesPanel } from "./components/RulesPanel";
 import { SearchRequestPanel } from "./components/SearchRequestPanel";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { StageDashboard } from "./components/StageDashboard";
-import type { EngineEvent, StageSnapshot, ToastNotice, UpdateCheckResult } from "./types";
+import { getAutoPlayMode, type EngineEvent, type StageSnapshot, type ToastNotice, type UpdateCheckResult } from "./types";
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("stage");
@@ -115,7 +115,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         if (snap.now_playing) {
           fireflyApi.togglePause();
-        } else if (!snap.config.diange.manual_only_mode) {
+        } else if (getAutoPlayMode(snap.config.diange) !== "manual_all") {
           fireflyApi.playNext();
         }
       } else if (e.altKey && e.code === "ArrowRight") {

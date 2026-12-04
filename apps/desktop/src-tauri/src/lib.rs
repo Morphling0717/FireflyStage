@@ -167,6 +167,7 @@ pub fn run() {
             commands::probe_mpv,
             commands::check_for_updates,
             commands::set_manual_only_mode,
+            commands::set_auto_play_mode,
             commands::play_queue_item,
             commands::open_external_url,
         ])
