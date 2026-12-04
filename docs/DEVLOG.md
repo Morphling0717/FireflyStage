@@ -210,3 +210,8 @@
   - 本地 Windows x64 Release 双安装包：
     - NSIS 中文安装器：`target/release/bundle/nsis/FireflyStage_0.1.1_x64-setup.exe`
     - MSI 中文安装包：`target/release/bundle/msi/FireflyStage_0.1.1_x64_zh-CN.msi`
+
+### 十、`v0.1.2` 开发者调试账号权限收口与文案专业化升级
+- 收口后端校验（`config.rs` / `storage.rs` / `lib.rs`）：仅支持移除或重新启用内置开发者调试账号 `UID: 8628183`，前后端均禁止为其他任意账号添加调试权限。
+- 统一将安装器许可告知页（`INSTALL_NOTICE.txt`）、首启横幅（`App.tsx`）、规则页说明（`RulesPanel.tsx`）与切歌/调音量 Toast 文案优化为专业规范的「开发者实机调试与诊断账号」表述。
+- 升级版本号至 `0.1.2`，打 Tag `v0.1.2` 发布 GitHub Release 并同步产出本地 Windows x64 双安装包（`FireflyStage_0.1.2_x64-setup.exe` / `FireflyStage_0.1.2_x64_zh-CN.msi`）。
