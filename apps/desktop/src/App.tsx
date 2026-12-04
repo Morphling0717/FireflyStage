@@ -115,7 +115,7 @@ export const App: React.FC = () => {
         e.preventDefault();
         if (snap.now_playing) {
           fireflyApi.togglePause();
-        } else {
+        } else if (!snap.config.diange.manual_only_mode) {
           fireflyApi.playNext();
         }
       } else if (e.altKey && e.code === "ArrowRight") {

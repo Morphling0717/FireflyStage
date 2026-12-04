@@ -199,6 +199,12 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
             {[
               {
+                label: "不自动播放模式（点歌仅入队，点击复制歌名 / BV 直跳浏览器）",
+                checked: Boolean(cfg.diange.manual_only_mode),
+                onChange: (v: boolean) =>
+                  patchConfig({ ...cfg, diange: { ...cfg.diange, manual_only_mode: v } }),
+              },
+              {
                 label: "舰长/大航海点播自动插队",
                 checked: cfg.diange.guard_priority_insert,
                 onChange: (v: boolean) =>

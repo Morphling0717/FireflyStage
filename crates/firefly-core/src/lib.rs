@@ -299,15 +299,24 @@ impl FireflyEngine {
                         engine.update_playback_position(&track_id, position_secs, None);
                     }
                     PlayerBackendEvent::Finished { track_id } => {
-                        let matches = engine
-                            .state
-                            .read()
-                            .now_playing
-                            .as_ref()
-                            .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::AudioOnly)
-                            .unwrap_or(false);
+                        let (matches, manual_only) = {
+                            let st = engine.state.read();
+                            let m = st
+                                .now_playing
+                                .as_ref()
+                                .map(|np| {
+                                    np.item.id == track_id
+                                        && np.effective_mode == PlaybackMode::AudioOnly
+                                })
+                                .unwrap_or(false);
+                            (m, st.config.diange.manual_only_mode)
+                        };
                         if matches {
-                            let _ = engine.play_next().await;
+                            if manual_only {
+                                engine.stop();
+                            } else {
+                                let _ = engine.play_next().await;
+                            }
                         }
                     }
                     PlayerBackendEvent::Error { track_id, message } => {
@@ -655,17 +664,50 @@ impl FireflyEngine {
             return;
         }
 
-        // Resolve direct ID/URL/BV/b23 first, otherwise search across priority sources
+        let manual_only = self.state.read().config.diange.manual_only_mode;
+
+        // Resolve direct ID/URL/BV/b23 first (always resolves BV/av/b23.tv so browser jump has real title & bvid)
         let mut found_media: Option<MediaInfo> = None;
         if let Some(meta) = self
             .registry
             .resolve_media_across(&cmd.sources, &cmd.keyword)
             .await
         {
-            if let Ok(info) = self.registry.get_media_info(&meta).await {
-                found_media = Some(info);
+            match self.registry.get_media_info(&meta).await {
+                Ok(info) => found_media = Some(info),
+                Err(_) if manual_only && meta.provider == "bilibili-video" => {
+                    // In manual-only mode, still keep the BV/av identifier so host can jump to Bilibili in browser
+                    found_media = Some(MediaInfo {
+                        title: meta.identifier.clone(),
+                        artist: "Bilibili 视频".into(),
+                        artists: vec![],
+                        album: "Bilibili".into(),
+                        cover: firefly_miaosic::Picture::default(),
+                        duration_secs: None,
+                        media_kind: MediaKind::Video,
+                        meta,
+                    });
+                }
+                Err(_) => {}
             }
         }
+
+        // In manual-only mode, for plain keyword requests (non-BV / non-URL), preserve the viewer's
+        // exact requested song name verbatim instead of fuzzy-searching (avoids wrong covers/remixes
+        // when the host clicks to copy the title and search on their own platform!).
+        if found_media.is_none() && manual_only {
+            found_media = Some(MediaInfo {
+                title: cmd.keyword.clone(),
+                artist: "手动点歌（点击复制歌名）".into(),
+                artists: vec![],
+                album: "手动点歌单".into(),
+                cover: firefly_miaosic::Picture::default(),
+                duration_secs: None,
+                media_kind: MediaKind::Audio,
+                meta: firefly_miaosic::MediaMeta::new("manual", cmd.keyword.clone()),
+            });
+        }
+
         if found_media.is_none() {
             let mut fallback_candidate: Option<MediaInfo> = None;
             let multi_source = cmd.sources.len() > 1;
@@ -754,13 +796,14 @@ impl FireflyEngine {
             let prio = diange::compute_priority(&st.config.diange, &dm.user);
             let item = QueueItem::new(media.clone(), dm.user.clone(), desired_mode, prio, false);
 
-            let is_idle_now = st.status == PlayerStatus::Idle
-                || (st.config.diange.skip_idle_on_request
-                    && st
-                        .now_playing
-                        .as_ref()
-                        .map(|np| np.item.is_idle)
-                        .unwrap_or(false));
+            let is_idle_now = !st.config.diange.manual_only_mode
+                && (st.status == PlayerStatus::Idle
+                    || (st.config.diange.skip_idle_on_request
+                        && st
+                            .now_playing
+                            .as_ref()
+                            .map(|np| np.item.is_idle)
+                            .unwrap_or(false)));
 
             if is_idle_now {
                 (item, true)
@@ -770,16 +813,23 @@ impl FireflyEngine {
             }
         };
 
-        let mode_label = if desired_mode == PlaybackMode::VideoStage {
+        let mode_label = if manual_only {
+            "已加入点歌单"
+        } else if desired_mode == PlaybackMode::VideoStage {
             "视频点播"
         } else {
             "点歌成功"
         };
-        self.emit_toast(
-            "success",
-            mode_label,
-            format!("{} 点播了《{}》", dm.user.name, media.title),
-        );
+        let toast_detail = if manual_only {
+            if media.meta.provider == "bilibili-video" {
+                format!("{} 点播了《{}》（点击可直跳 B 站）", dm.user.name, media.title)
+            } else {
+                format!("{} 点播了《{}》（点击可复制歌名）", dm.user.name, media.title)
+            }
+        } else {
+            format!("{} 点播了《{}》", dm.user.name, media.title)
+        };
+        self.emit_toast("success", mode_label, toast_detail);
 
         if should_play_immediately {
             let _ = self.play_item(item).await;
@@ -856,7 +906,7 @@ impl FireflyEngine {
 
         let should_start = {
             let mut st = self.state.write();
-            if play_now || st.status == PlayerStatus::Idle {
+            if play_now || (st.status == PlayerStatus::Idle && !st.config.diange.manual_only_mode) {
                 true
             } else {
                 st.queue.push(item.clone());
@@ -1493,6 +1543,47 @@ impl FireflyEngine {
         Ok(())
     }
 
+    /// Host master switch: toggle manual non-autoplay mode ON/OFF.
+    /// When enabled, viewer requests only accumulate in the queue without auto-playing so
+    /// the host can click to copy song names or open BV links directly in the browser.
+    pub fn set_manual_only_mode(&self, enabled: bool) {
+        {
+            let mut st = self.state.write();
+            st.config.diange.manual_only_mode = enabled;
+            let _ = self.storage.save_config(&st.config);
+        }
+        self.emit_toast(
+            "info",
+            if enabled {
+                "已开启不自动播放模式"
+            } else {
+                "已恢复自动播放模式"
+            },
+            if enabled {
+                "观众点歌仅入队不自动播；点击歌名直接复制，点击 BV 号直接打开浏览器"
+            } else {
+                "观众点歌将在空闲时自动起播并按队列连续播放"
+            },
+        );
+        self.publish_full_snapshot();
+    }
+
+    /// Manually play a specific item currently in the pending queue (removes it from queue & plays now).
+    pub async fn play_queue_item(self: &Arc<Self>, item_id: &str) -> Result<()> {
+        let picked = {
+            let mut st = self.state.write();
+            st.queue
+                .iter()
+                .position(|q| q.id == item_id)
+                .map(|idx| st.queue.remove(idx))
+        };
+        if let Some(item) = picked {
+            self.persist_queue();
+            self.play_item(item).await?;
+        }
+        Ok(())
+    }
+
     pub fn remove_queue_item(&self, item_id: &str) {
         {
             let mut st = self.state.write();
@@ -1814,15 +1905,21 @@ impl FireflyEngine {
     }
 
     pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {
-        let matches = self
-            .state
-            .read()
-            .now_playing
-            .as_ref()
-            .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
-            .unwrap_or(false);
+        let (matches, manual_only) = {
+            let st = self.state.read();
+            let m = st
+                .now_playing
+                .as_ref()
+                .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
+                .unwrap_or(false);
+            (m, st.config.diange.manual_only_mode)
+        };
         if matches {
-            self.play_next().await?;
+            if manual_only {
+                self.stop();
+            } else {
+                self.play_next().await?;
+            }
         }
         Ok(())
     }
@@ -1963,4 +2060,43 @@ fn compute_active_lyrics(
     });
 
     (now_ctx, trans_line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use firefly_miaosic::{MediaMeta, Picture};
+
+    #[tokio::test]
+    async fn manual_only_mode_queues_without_auto_playing() {
+        let dir = std::env::temp_dir().join(format!("firefly_manual_test_{}", Uuid::new_v4().simple()));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        assert!(!engine.snapshot().config.diange.manual_only_mode);
+
+        engine.set_manual_only_mode(true);
+        assert!(engine.snapshot().config.diange.manual_only_mode);
+
+        let media = MediaInfo {
+            title: "测试手动点歌".into(),
+            artist: "测试歌手".into(),
+            artists: vec!["测试歌手".into()],
+            album: String::new(),
+            cover: Picture::default(),
+            duration_secs: Some(180),
+            media_kind: MediaKind::Audio,
+            meta: MediaMeta::new("manual", "测试手动点歌"),
+        };
+        engine
+            .enqueue_manual(media, PlaybackMode::AudioOnly, false)
+            .await
+            .expect("enqueue in manual mode");
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.status, PlayerStatus::Idle);
+        assert!(snap.now_playing.is_none());
+        assert_eq!(snap.queue.len(), 1);
+        assert_eq!(snap.queue[0].media.title, "测试手动点歌");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

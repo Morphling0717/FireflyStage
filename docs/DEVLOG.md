@@ -156,3 +156,11 @@
   - **无 Seek 实时从 `0:00` 完整播至自然结束并自动切下一首**：7 / 7 平台全部通过（网易云、QQ、酷我、酷狗、酷狗伴奏、B 站视频纯音频、B 站音频区，进度均完整推进至 97%~99.9% 并自动切歌）。
   - **3~5 分钟完整曲目 100% 逐样本解码 + Seek 至尾段自然 EOF 自动切歌**：8 / 8 全部通过（每首 1769 万~2545 万 PCM 样本零截断、零解码错误，含网易云 VIP 完整曲与 B 站 `au15664`）。
   - **B 站视频舞台（`video_stage`）整片流式传输**：实测 `BV1fx411A7hz` 完整 57,343,976 字节 MP4 历经 65.48s 100% 传完 + 尾部 64KB Range 206 + `video_ended` 自动切歌全部通过。
+
+### 六、新增可选「不自动播放模式（手动点歌单 / BV 浏览器直跳）」
+- **配置与核心引擎（`crates/firefly-core/src/config.rs`、`lib.rs`、`crates/firefly-server/src/lib.rs`）**
+  - `DiangeConfig` 新增 `manual_only_mode: bool`（默认关闭，向后兼容旧配置），新增一键切换接口 `set_manual_only_mode`（REST `/api/player/manual_mode` + Tauri IPC）与手动点播单曲接口 `play_queue_item`。
+  - 开启后：观众发 `点歌` / `点视频` 仅进入待播队列绝不自动播放，自然播完也不自动续播下一首；若为 BV/av/b23 链接自动解析视频标题并保留 BV 号，普通点歌原样保留观众输入的歌名（避免模糊搜索替换成翻唱/错误曲目）。
+- **桌面端交互与浏览器跳转（`apps/desktop/src-tauri/src/commands.rs`、`StageDashboard.tsx`、`RulesPanel.tsx`、`types.ts`、`bridge.ts`）**
+  - 新增安全 Tauri 指令 `open_external_url`（校验 `http/https` 并调用系统默认浏览器打开，Web 远程模式回退 `window.open`）。
+  - 主控台顶部新增「不自动播放模式」一键切换胶囊开关（规则页同步可配）；开启后队列顶部展示操作提示条，**点击普通歌曲卡片直接复制歌名**（含非 HTTPS 局域网剪贴板降级与行内「已复制」反馈），**点击 BV 号卡片直接调起系统浏览器跳转到对应 B 站视频**（支持 `?p=N` 分 P），同时保留可选的内置单曲播放与移出队列按钮。

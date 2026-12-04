@@ -130,6 +130,10 @@ pub struct DiangeConfig {
     pub skip_on_reach_exceed: bool,
     /// Default playback mode when someone requests a BV via plain `点歌 BV...`
     pub default_bv_video_mode: bool,
+    /// Optional non-autoplay mode: viewer requests only enter the queue without auto-playing,
+    /// so the host can click to copy song titles to search externally or open BV links in browser.
+    #[serde(default)]
+    pub manual_only_mode: bool,
     pub sources: HashMap<String, SourceRule>,
 }
 
@@ -237,6 +241,7 @@ impl Default for DiangeConfig {
             skip_on_play_exceed: true,
             skip_on_reach_exceed: true,
             default_bv_video_mode: false,
+            manual_only_mode: false,
             sources,
         }
     }

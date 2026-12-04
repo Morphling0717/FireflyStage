@@ -129,6 +129,7 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/queue/reorder", post(api_reorder_queue))
         .route("/api/queue/clear", post(api_clear_queue))
         .route("/api/queue/toggle_mode", post(api_toggle_item_mode))
+        .route("/api/queue/play_item", post(api_play_queue_item))
         .route("/api/idle/import", post(api_import_idle))
         .route("/api/idle/remove", post(api_remove_idle))
         .route("/api/idle/clear", post(api_clear_idle))
@@ -149,6 +150,7 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/player/volume", post(api_set_volume))
         .route("/api/player/order_mode", post(api_set_order_mode))
         .route("/api/player/video_toggle", post(api_set_video_enabled))
+        .route("/api/player/manual_mode", post(api_set_manual_only_mode))
         .route("/api/config", post(api_update_config))
         .route("/api/blacklist/add", post(api_add_blacklist))
         .route("/api/blacklist/remove", post(api_remove_blacklist))
@@ -381,6 +383,20 @@ async fn api_toggle_item_mode(
     StatusCode::NO_CONTENT
 }
 
+async fn api_play_queue_item(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    match engine.play_queue_item(&body.id).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_import_idle(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<PlaylistImportBody>,
@@ -577,6 +593,14 @@ async fn api_set_video_enabled(
     Json(body): Json<VideoToggleBody>,
 ) -> impl IntoResponse {
     let _ = engine.set_global_video_enabled(body.enabled).await;
+    StatusCode::NO_CONTENT
+}
+
+async fn api_set_manual_only_mode(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<VideoToggleBody>,
+) -> impl IntoResponse {
+    engine.set_manual_only_mode(body.enabled);
     StatusCode::NO_CONTENT
 }
 

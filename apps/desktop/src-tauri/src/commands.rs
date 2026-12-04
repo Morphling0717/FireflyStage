@@ -350,3 +350,30 @@ pub fn probe_mpv(state: State<'_, AppState>, path: Option<String>) -> MpvProbeRe
 pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
     Ok(state.engine.check_for_updates().await)
 }
+
+#[tauri::command]
+pub fn set_manual_only_mode(state: State<'_, AppState>, enabled: bool) {
+    state.engine.set_manual_only_mode(enabled);
+}
+
+#[tauri::command]
+pub async fn play_queue_item(state: State<'_, AppState>, item_id: String) -> Result<(), String> {
+    state
+        .engine
+        .play_queue_item(&item_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
+        return Err("仅支持打开 http/https 外部链接".into());
+    }
+    use tauri_plugin_shell::ShellExt;
+    #[allow(deprecated)]
+    app.shell()
+        .open(trimmed, None)
+        .map_err(|e| format!("打开系统浏览器失败: {e}"))
+}

@@ -205,6 +205,7 @@ export interface DiangeConfig {
   skip_on_play_exceed: boolean;
   skip_on_reach_exceed: boolean;
   default_bv_video_mode: boolean;
+  manual_only_mode?: boolean;
   sources: Record<string, SourceRule>;
 }
 
@@ -378,7 +379,34 @@ export function providerBadge(provider: string): { label: string; color: string 
       return { label: "B站音频", color: "bg-cyan-500/20 text-cyan-300 border-cyan-500/30" };
     case "local":
       return { label: "本地", color: "bg-amber-500/20 text-amber-300 border-amber-500/30" };
+    case "manual":
+      return { label: "手动点歌", color: "bg-violet-500/20 text-violet-200 border-violet-400/35" };
     default:
       return { label: provider, color: "bg-slate-500/20 text-slate-300 border-slate-500/30" };
   }
+}
+
+/**
+ * Extract a direct Bilibili video browser URL (`https://www.bilibili.com/video/BV...`)
+ * if this queue item represents a BV/av video request, or `null` for normal songs.
+ */
+export function extractBilibiliVideoUrl(item: QueueItem): string | null {
+  const id = (item.media.meta.identifier || "").trim();
+  const provider = item.media.meta.provider;
+
+  if (provider === "bilibili-video" && id) {
+    if (/^(BV[0-9A-Za-z]{10}|av\d+)(\?p=\d+)?$/i.test(id)) {
+      return `https://www.bilibili.com/video/${id}`;
+    }
+  }
+  // Also catch BV/av IDs routed via Bilibili music zone (`bilibili`) or manual raw entry
+  const idMatch = id.match(/^(BV[0-9A-Za-z]{10}(?:\?p=\d+)?|av\d+(?:\?p=\d+)?)$/i);
+  if (idMatch) {
+    return `https://www.bilibili.com/video/${idMatch[1]}`;
+  }
+  const titleBv = item.media.title.match(/\b(BV[0-9A-Za-z]{10})\b/i);
+  if (titleBv && (provider === "manual" || provider === "bilibili-video")) {
+    return `https://www.bilibili.com/video/${titleBv[1]}`;
+  }
+  return null;
 }

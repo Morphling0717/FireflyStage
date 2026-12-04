@@ -5,10 +5,14 @@ import {
   ArrowUp,
   ArrowUpToLine,
   Ban,
+  Check,
+  Copy,
+  ExternalLink,
   Eye,
   EyeOff,
   Film,
   GripVertical,
+  Hand,
   Headphones,
   History,
   ListMusic,
@@ -31,6 +35,7 @@ import {
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
 import {
+  extractBilibiliVideoUrl,
   formatTime,
   providerBadge,
   type AudioDeviceInfo,
@@ -38,6 +43,32 @@ import {
   type QueueItem,
   type StageSnapshot,
 } from "../types";
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback for non-HTTPS LAN webviews
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 interface StageDashboardProps {
   snapshot: StageSnapshot;
@@ -52,7 +83,43 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
   const [newPlName, setNewPlName] = useState("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [rowFeedback, setRowFeedback] = useState<{
+    id: string;
+    label: string;
+    kind: "copy" | "bv" | "err";
+  } | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  const manualOnly = Boolean(snapshot.config.diange.manual_only_mode);
+
+  const showRowFeedback = (id: string, label: string, kind: "copy" | "bv" | "err") => {
+    setRowFeedback({ id, label, kind });
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setRowFeedback(null);
+    }, 2200);
+  };
+
+  const handleManualAction = async (item: QueueItem) => {
+    const bvUrl = extractBilibiliVideoUrl(item);
+    if (bvUrl) {
+      try {
+        await fireflyApi.openExternalUrl(bvUrl);
+        showRowFeedback(item.id, `已在浏览器打开：${item.media.meta.identifier}`, "bv");
+      } catch (e) {
+        showRowFeedback(item.id, `打开浏览器失败：${String(e)}`, "err");
+      }
+      return;
+    }
+
+    const ok = await copyTextToClipboard(item.media.title);
+    if (ok) {
+      showRowFeedback(item.id, `已复制歌名：《${item.media.title}》`, "copy");
+    } else {
+      showRowFeedback(item.id, "复制失败，请检查剪贴板权限", "err");
+    }
+  };
 
   const loadDevices = async () => {
     try {
@@ -118,12 +185,27 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
   const renderQueueRow = (item: QueueItem, idx: number, listKind: "queue" | "idle" | "history") => {
     const badge = providerBadge(item.media.meta.provider);
     const isBili = item.media.media_kind === "video";
+    const bvUrl = extractBilibiliVideoUrl(item);
     const isDraggable = listKind === "queue";
+    const isManualClickable = manualOnly && listKind === "queue";
+    const isRowDone = rowFeedback?.id === item.id;
     const isDropTarget = isDraggable && dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
     return (
       <div
         key={`${listKind}-${item.id}-${idx}`}
         draggable={isDraggable}
+        onClick={() => {
+          if (isManualClickable) {
+            handleManualAction(item);
+          }
+        }}
+        title={
+          isManualClickable
+            ? bvUrl
+              ? `点击在浏览器打开：${bvUrl}`
+              : `点击复制歌名：「${item.media.title}」`
+            : undefined
+        }
         onDragStart={() => isDraggable && setDragIndex(idx)}
         onDragOver={(e) => {
           if (!isDraggable) return;
@@ -147,8 +229,16 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           setDragOverIndex(null);
         }}
         className={`group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all ${
+          isManualClickable ? "cursor-pointer" : ""
+        } ${
           isDropTarget
             ? "border-amber-300/60 bg-amber-400/12"
+            : isRowDone
+            ? "border-emerald-400/50 bg-emerald-500/12"
+            : isManualClickable && bvUrl
+            ? "border-sky-400/15 bg-white/[0.025] hover:border-sky-400/45 hover:bg-sky-500/[0.08]"
+            : isManualClickable
+            ? "border-violet-400/15 bg-white/[0.025] hover:border-violet-400/45 hover:bg-violet-500/[0.08]"
             : "border-white/[0.05] bg-white/[0.025] hover:border-amber-300/20 hover:bg-white/[0.05]"
         }`}
       >
@@ -168,7 +258,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-slate-600">
-              <Music2 className="h-4 w-4" />
+              {bvUrl ? <Film className="h-4 w-4 text-sky-400/70" /> : <Music2 className="h-4 w-4" />}
             </div>
           )}
         </div>
@@ -200,8 +290,67 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
         </div>
 
         {/* Actions */}
-        <div className="flex shrink-0 items-center gap-1.5">
-          {isBili && listKind === "queue" && (
+        <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+          {isManualClickable ? (
+            <>
+              <button
+                onClick={() => handleManualAction(item)}
+                title={bvUrl ? `在浏览器打开 ${bvUrl}` : `复制歌名「${item.media.title}」`}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  isRowDone
+                    ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
+                    : bvUrl
+                    ? "border-sky-400/40 bg-sky-400/15 text-sky-200 hover:bg-sky-400/25"
+                    : "border-violet-400/40 bg-violet-500/15 text-violet-200 hover:bg-violet-500/25"
+                }`}
+              >
+                {isRowDone ? (
+                  <>
+                    <Check className="h-3 w-3" /> {bvUrl ? "已跳转" : "已复制"}
+                  </>
+                ) : bvUrl ? (
+                  <>
+                    <ExternalLink className="h-3 w-3" /> 打开 B 站
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" /> 复制歌名
+                  </>
+                )}
+              </button>
+              {item.media.meta.provider !== "manual" && (
+                <button
+                  onClick={() => fireflyApi.playQueueItem(item.id)}
+                  title="改用内置播放器立即播放"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </>
+          ) : (
+            <button
+              onClick={() => handleManualAction(item)}
+              title={bvUrl ? `在浏览器打开 ${bvUrl}` : `复制歌名「${item.media.title}」`}
+              className={`rounded-lg p-1.5 transition-colors ${
+                isRowDone
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : bvUrl
+                  ? "text-slate-400 hover:bg-sky-400/15 hover:text-sky-300"
+                  : "text-slate-400 hover:bg-white/10 hover:text-slate-200"
+              }`}
+            >
+              {isRowDone ? (
+                <Check className="h-3.5 w-3.5" />
+              ) : bvUrl ? (
+                <ExternalLink className="h-3.5 w-3.5" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          {isBili && listKind === "queue" && !manualOnly && (
             <button
               onClick={() => fireflyApi.toggleItemMode(item.id)}
               title="点击切换该 BV 的播放模式（出视频画面 / 仅播音频）"
@@ -234,7 +383,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
               </button>
               <button
                 onClick={() => fireflyApi.promoteQueueItem(item.id)}
-                title="置顶下一首播放"
+                title="置顶到首位"
                 className="rounded-lg p-1.5 text-slate-400 hover:bg-amber-400/15 hover:text-amber-300"
               >
                 <ArrowUpToLine className="h-4 w-4" />
@@ -253,7 +402,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           {listKind === "queue" && (
             <button
               onClick={() => fireflyApi.removeQueueItem(item.id)}
-              title="移出队列"
+              title={manualOnly ? "标记已处理并移出队列" : "移出队列"}
               className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
             >
               <Trash2 className="h-4 w-4" />
@@ -323,25 +472,44 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
               )}
             </div>
 
-            {/* Host Master Switch for BV Video Stage! */}
-            <button
-              onClick={() => fireflyApi.setGlobalVideoEnabled(!snapshot.config.global_video_enabled)}
-              className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
-                snapshot.config.global_video_enabled
-                  ? "border-sky-400/40 bg-sky-400/15 text-sky-200 shadow-[0_0_20px_rgba(56,189,248,0.18)]"
-                  : "border-white/15 bg-white/5 text-slate-400 hover:text-slate-200"
-              }`}
-            >
-              {snapshot.config.global_video_enabled ? (
-                <>
-                  <Eye className="h-3.5 w-3.5" /> BV 视频画面：已开启
-                </>
-              ) : (
-                <>
-                  <EyeOff className="h-3.5 w-3.5" /> BV 视频画面：仅音频模式
-                </>
-              )}
-            </button>
+            {/* Host Master Switches: Manual Non-Autoplay Mode + BV Video Stage */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => fireflyApi.setManualOnlyMode(!manualOnly)}
+                title={
+                  manualOnly
+                    ? "当前为不自动播放模式：观众点歌仅入队，点击复制歌名 / 点击 BV 直跳浏览器。点击可恢复自动播放。"
+                    : "点击开启不自动播放模式：观众点歌后不自动播放，由主播点击复制歌名自搜或直接浏览器打开 BV 视频。"
+                }
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  manualOnly
+                    ? "border-violet-400/50 bg-violet-500/20 text-violet-100 shadow-[0_0_20px_rgba(167,139,250,0.22)]"
+                    : "border-white/15 bg-white/5 text-slate-400 hover:border-violet-300/30 hover:text-slate-200"
+                }`}
+              >
+                <Hand className="h-3.5 w-3.5" />
+                {manualOnly ? "不自动播放：已开启" : "不自动播放模式：关"}
+              </button>
+
+              <button
+                onClick={() => fireflyApi.setGlobalVideoEnabled(!snapshot.config.global_video_enabled)}
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-medium transition-all ${
+                  snapshot.config.global_video_enabled
+                    ? "border-sky-400/40 bg-sky-400/15 text-sky-200 shadow-[0_0_20px_rgba(56,189,248,0.18)]"
+                    : "border-white/15 bg-white/5 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {snapshot.config.global_video_enabled ? (
+                  <>
+                    <Eye className="h-3.5 w-3.5" /> BV 视频画面：已开启
+                  </>
+                ) : (
+                  <>
+                    <EyeOff className="h-3.5 w-3.5" /> BV 视频画面：仅音频模式
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Media Info */}
@@ -676,6 +844,39 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
               </button>
             )}
           </div>
+
+          {listTab === "queue" && (manualOnly || rowFeedback) && (
+            <div
+              className={`mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-xs ${
+                rowFeedback?.kind === "err"
+                  ? "border-rose-400/40 bg-rose-500/15 text-rose-200"
+                  : rowFeedback
+                  ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                  : "border-violet-400/30 bg-violet-500/12 text-violet-100"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {rowFeedback ? (
+                  <Check className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Hand className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+                )}
+                <span>
+                  {rowFeedback
+                    ? rowFeedback.label
+                    : "不自动播放模式已开启：点击普通歌曲复制歌名自己去平台搜 · 点击 B 站 BV 视频直接打开浏览器跳转"}
+                </span>
+              </div>
+              {manualOnly && !rowFeedback && (
+                <button
+                  onClick={() => fireflyApi.setManualOnlyMode(false)}
+                  className="shrink-0 rounded-lg border border-white/15 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+                >
+                  切回自动播放
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="flex-1 space-y-2 overflow-y-auto pr-1">
             {listTab === "queue" &&

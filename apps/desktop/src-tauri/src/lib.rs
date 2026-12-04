@@ -166,6 +166,9 @@ pub fn run() {
             commands::add_media_to_playlist,
             commands::probe_mpv,
             commands::check_for_updates,
+            commands::set_manual_only_mode,
+            commands::play_queue_item,
+            commands::open_external_url,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FireflyStage desktop application");

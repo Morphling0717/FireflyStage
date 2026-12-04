@@ -113,6 +113,29 @@ export const fireflyApi = {
     });
   },
 
+  async setManualOnlyMode(enabled: boolean): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_manual_only_mode", { enabled });
+    await apiJson("/api/player/manual_mode", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+  },
+
+  async playQueueItem(itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("play_queue_item", { itemId });
+    await apiJson("/api/queue/play_item", {
+      method: "POST",
+      body: JSON.stringify({ id: itemId }),
+    });
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke("open_external_url", { url });
+    }
+    window.open(url, "_blank", "noopener,noreferrer");
+  },
+
   async toggleItemMode(itemId: string): Promise<void> {
     if (isTauriRuntime()) return invoke("toggle_item_mode", { itemId });
     await apiJson("/api/queue/toggle_mode", {
