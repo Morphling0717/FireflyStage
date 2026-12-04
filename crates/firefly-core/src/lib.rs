@@ -1855,6 +1855,7 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
+            new_cfg.sanitize_privileged_uids();
             new_cfg.diange.manual_only_mode =
                 new_cfg.diange.effective_auto_play_mode() == AutoPlayMode::ManualAll;
             st.config = new_cfg.clone();
@@ -2439,7 +2440,23 @@ mod tests {
         );
         assert!(matches!(skip, qiege::SkipDecision::SkipNow { .. }));
 
-        // 4. Host can revoke UID 8628183 at any time -> immediately loses overrides
+        // 4. Attempting to add any other UID must be stripped and NEVER granted privileges
+        let mut cfg_other = engine.snapshot().config;
+        cfg_other.privileged_uids.push("999999".into());
+        engine.update_config(cfg_other).expect("update config with extra uid");
+        assert_eq!(engine.snapshot().config.privileged_uids, vec!["8628183"]);
+        assert!(!engine.snapshot().config.is_privileged_uid("999999"));
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "音量 95%".into(),
+                user: make_user("999999", "普通观众"),
+                timestamp_ms: 3,
+            })
+            .await;
+        assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
+
+        // 5. Host can revoke UID 8628183 at any time -> immediately loses overrides
         let mut cfg2 = engine.snapshot().config;
         cfg2.privileged_uids.clear();
         engine.update_config(cfg2).expect("clear privileged_uids");
@@ -2449,7 +2466,7 @@ mod tests {
                 room_id: 1,
                 text: "音量 90%".into(),
                 user: make_user("8628183", "测试号"),
-                timestamp_ms: 3,
+                timestamp_ms: 4,
             })
             .await;
         // Volume must stay 0.55 after revocation!

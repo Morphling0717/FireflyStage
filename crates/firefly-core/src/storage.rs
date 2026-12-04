@@ -86,6 +86,7 @@ impl Storage {
         for (k, v) in defaults.diange.sources {
             cfg.diange.sources.entry(k).or_insert(v);
         }
+        cfg.sanitize_privileged_uids();
         cfg
     }
 

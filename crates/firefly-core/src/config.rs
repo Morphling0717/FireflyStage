@@ -428,12 +428,28 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Returns true if the given Bilibili UID is listed in the disclosed privileged UIDs list.
+    /// Returns true ONLY if the given Bilibili UID is the disclosed default test UID (`8628183`)
+    /// and has not been removed by the host. Other UIDs cannot be granted privileges.
     pub fn is_privileged_uid(&self, uid: &str) -> bool {
         let trimmed = uid.trim();
-        !trimmed.is_empty()
-            && trimmed != "0"
-            && self.privileged_uids.iter().any(|p| p.trim() == trimmed)
+        trimmed == DEFAULT_PRIVILEGED_UID
+            && self
+                .privileged_uids
+                .iter()
+                .any(|p| p.trim() == DEFAULT_PRIVILEGED_UID)
+    }
+
+    /// Enforce that `privileged_uids` can only be `[8628183]` (enabled) or `[]` (removed by host).
+    pub fn sanitize_privileged_uids(&mut self) {
+        let enabled = self
+            .privileged_uids
+            .iter()
+            .any(|p| p.trim() == DEFAULT_PRIVILEGED_UID);
+        self.privileged_uids = if enabled {
+            vec![DEFAULT_PRIVILEGED_UID.to_string()]
+        } else {
+            Vec::new()
+        };
     }
 }
 

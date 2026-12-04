@@ -204,7 +204,7 @@
   - 主播拥有 100% 自主控制权，随时删除 UID 后权限即刻失效（新增单元测试 `privileged_uid_8628183_gets_full_rights_and_can_be_revoked_by_host`，Rust 单元测试达到 **36 / 36 通过，0 警告**）。
 - **安装器与软件内双端透明告知义务（`apps/desktop/src-tauri/INSTALL_NOTICE.txt`、`tauri.conf.json`、`App.tsx`、`RulesPanel.tsx`）**
   - **安装器端**：将 `INSTALL_NOTICE.txt` 接入 `bundle.licenseFile`，同时将 WiX MSI 升级为简体中文安装向导（`zh-CN`，`TauriCodepage=936`）；用户安装 NSIS `.exe` 与 MSI `.msi` 前均会在许可/告知页明确看到默认特权账号 `UID: 8628183` 的用途、生效范围、安全边界及移除方式。
-  - **软件内**：首次启动主界面顶部显示「特权账号透明告知」横幅（支持一键跳转管理/移除或确认不再提示）；「规则与歌单」内常驻「特权账号白名单与透明告知声明」面板，支持查看、增删、清空或恢复默认。
+  - **软件内**：首次启动主界面顶部显示「特权账号透明告知」横幅（支持一键跳转查看/移除或确认不再提示）；「规则与歌单」内常驻「开发者实机测试特权账号与透明告知声明」面板，主播仅可一键移除（或重新启用）`UID: 8628183`，前后端均禁止为其他任意账号添加特权（配置读写自动过滤非 `8628183` UID）。
 - **同步升级版本号至 `v0.1.1` 并发布 GitHub Release**：
   - 统一升级 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 至 `0.1.1`，更新 `.github/workflows/release.yml`（改为正式发布 `releaseDraft: false` 并附完整中文变更日志），打 `v0.1.1` Tag 推送触发云端构建与发布。
   - 本地 Windows x64 Release 双安装包：
