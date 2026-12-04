@@ -166,3 +166,13 @@
   - 新增安全 Tauri 指令 `open_external_url`（校验 `http/https` 并调用系统默认浏览器打开，Web 远程模式回退 `window.open`）。
   - 主控台顶部升级为三档分段切换胶囊（`全部自动` / `仅歌自动 · 视频暂存` / `全不自动`），规则页同步可选。
   - 在 `仅歌自动 · 视频暂存` 下，暂存视频在队列中带有醒目「暂存待看」标签，点击卡片或「播放视频」按钮即可在舞台播放，旁边提供「浏览器」按钮一键外跳 B 站；在 `全不自动` 下，点击歌曲直接复制歌名、点击 BV 直接跳浏览器。
+
+### 七、v0.1.0 发版前全面回归测试与 Windows 安装包构建
+- **自动化与编译校验**：
+  - `cargo test -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server`：**33 / 33 通过，0 警告**。
+  - `cargo check -p firefly-stage-desktop`：**0 错误 / 0 警告**；`apps/desktop` `pnpm build`：**0 错误**。
+- **20 / 20 全功能真机综合 QA 全部通过**：覆盖 HTTP 静态托管与 OBS `/overlay.html`、WebSocket `/ws`、Windows 音频设备与更新检测、多歌单/队列/黑名单 CRUD、弹幕音量与舰长插队、三档自动播放策略、7 大在线平台（9 种模式，跳过咪咕）真实搜索/播放/R128 测算/视频代理 HTTP 206 H.264、暂停恢复，以及 B 站直播间 6 号房 WSS 实连与断开，音频线程全程 0 Panic。
+- **Windows x64 Release 安装包产出（`tauri build`，thin-LTO 优化）**：
+  - NSIS 中文安装器：`target/release/bundle/nsis/FireflyStage_0.1.0_x64-setup.exe`（`6.75 MiB`，已验证内置 `dist/overlay.html` 资源与 WebView2 引导器）。
+  - MSI 安装包：`target/release/bundle/msi/FireflyStage_0.1.0_x64_en-US.msi`（`8.97 MiB`）。
+- 同步补齐 `.github/workflows/release.yml` 的 `contents: write` 权限与 `pnpm 10`，推送 `main` 并打 `v0.1.0` Tag 触发 GitHub Release 云端草稿发布。
