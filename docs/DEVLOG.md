@@ -205,6 +205,8 @@
 - **安装器与软件内双端透明告知义务（`apps/desktop/src-tauri/INSTALL_NOTICE.txt`、`tauri.conf.json`、`App.tsx`、`RulesPanel.tsx`）**
   - **安装器端**：将 `INSTALL_NOTICE.txt` 接入 `bundle.licenseFile`，同时将 WiX MSI 升级为简体中文安装向导（`zh-CN`，`TauriCodepage=936`）；用户安装 NSIS `.exe` 与 MSI `.msi` 前均会在许可/告知页明确看到默认特权账号 `UID: 8628183` 的用途、生效范围、安全边界及移除方式。
   - **软件内**：首次启动主界面顶部显示「特权账号透明告知」横幅（支持一键跳转管理/移除或确认不再提示）；「规则与歌单」内常驻「特权账号白名单与透明告知声明」面板，支持查看、增删、清空或恢复默认。
-- **同步重打最新 Windows x64 Release 双安装包**：
-  - NSIS 中文安装器：`target/release/bundle/nsis/FireflyStage_0.1.0_x64-setup.exe`（`6.77 MiB`）
-  - MSI 中文安装包：`target/release/bundle/msi/FireflyStage_0.1.0_x64_zh-CN.msi`（`9.00 MiB`）
+- **同步升级版本号至 `v0.1.1` 并发布 GitHub Release**：
+  - 统一升级 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 至 `0.1.1`，更新 `.github/workflows/release.yml`（改为正式发布 `releaseDraft: false` 并附完整中文变更日志），打 `v0.1.1` Tag 推送触发云端构建与发布。
+  - 本地 Windows x64 Release 双安装包：
+    - NSIS 中文安装器：`target/release/bundle/nsis/FireflyStage_0.1.1_x64-setup.exe`
+    - MSI 中文安装包：`target/release/bundle/msi/FireflyStage_0.1.1_x64_zh-CN.msi`
