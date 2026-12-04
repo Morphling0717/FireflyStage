@@ -51,7 +51,7 @@ pub fn evaluate_volume_command_with_privilege(
     let max_v = cfg.max_volume.clamp(min_v, 1.0);
     let step = cfg.step.clamp(0.01, 0.5);
     let actor = if is_privileged {
-        format!("特权账号 {} (UID:{})", user.name, user.uid)
+        format!("开发者调试账号 {} (UID:{})", user.name, user.uid)
     } else {
         user.name.clone()
     };

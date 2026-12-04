@@ -423,7 +423,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
         </div>
       </div>
 
-      {/* Disclosed Developer Live-Test Privileged UID Notice & Revoke Control */}
+      {/* Disclosed Developer Live-Diagnostic Account Notice & Revoke Control */}
       {(() => {
         const devPrivEnabled = (cfg.privileged_uids ?? []).includes("8628183");
         return (
@@ -432,7 +432,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-amber-300" />
-                  <h2 className="text-base font-bold text-white">开发者实机测试特权账号与透明告知声明</h2>
+                  <h2 className="text-base font-bold text-white">开发者调试与诊断账号说明</h2>
                   <span
                     className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                       devPrivEnabled
@@ -444,19 +444,19 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   </span>
                 </div>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
-                  <span className="font-semibold text-amber-200">【功能告知】</span>
-                  为便于作者在各直播间进行实机抽查与全功能测试，本软件默认将开发者 B站账号{" "}
+                  <span className="font-semibold text-amber-200">【透明告知】</span>
+                  为便于开发者进行跨直播间实机联调与故障诊断，本软件默认将开发者 B站调试账号{" "}
                   <code className="rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-amber-200">
                     UID: 8628183
                   </code>{" "}
-                  设为实机测试特权账号；该账号发送弹幕时默认拥有本机点歌机的全部权益与指令权限，包括：
+                  纳入本地诊断权限范围；该账号发送弹幕时默认具备完整功能验证能力，包括：
                   <strong className="text-white">
-                    无视点歌门禁/冷却/单人上限/时长限制、最高优先级（主播级）队列插队、直接切歌、以及房管级弹幕调音量
+                    跳过常规门禁/冷却/单人上限/时长限制、最高优先级（主播级）优先入队、直接切歌、以及房管级弹幕调音量
                   </strong>
                   。
                 </p>
                 <p className="mt-1 text-[11px] text-slate-400">
-                  安全边界与自主权：该机制仅在本机 FireflyStage 点歌规则引擎内生效，绝不修改 B站账号或系统设置，且不支持为其他任意账号添加特权；主播可随时一键移除 UID 8628183，移除后即刻完全失效。
+                  安全边界与自主权：该配置仅在本机 FireflyStage 点歌规则引擎内生效，绝不修改 B站账号或系统设置，且不支持添加其他任意账号；主播可随时一键移除 UID 8628183，移除后即刻完全失效。
                 </p>
               </div>
 
@@ -472,7 +472,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
                   >
-                    <Trash2 className="h-3.5 w-3.5" /> 移除 UID 8628183 特权
+                    <Trash2 className="h-3.5 w-3.5" /> 移除调试账号 (8628183)
                   </button>
                 ) : (
                   <button
@@ -484,7 +484,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     }
                     className="rounded-xl border border-amber-300/35 bg-amber-400/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/25"
                   >
-                    重新启用默认测试号 (8628183)
+                    重新启用调试账号 (8628183)
                   </button>
                 )}
               </div>

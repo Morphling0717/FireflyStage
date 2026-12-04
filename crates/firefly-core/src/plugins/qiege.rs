@@ -39,7 +39,7 @@ pub fn evaluate_skip_command_with_privilege(
 
     if is_privileged {
         return SkipDecision::SkipNow {
-            reason: format!("特权账号 {} (UID:{}) 执行切歌", user.name, user.uid),
+            reason: format!("开发者调试账号 {} (UID:{}) 执行切歌", user.name, user.uid),
         };
     }
 

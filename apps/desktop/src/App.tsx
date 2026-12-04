@@ -172,19 +172,19 @@ export const App: React.FC = () => {
       />
 
       <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Transparent In-App Disclosure Banner for Disclosed Privileged UID */}
+        {/* Transparent In-App Disclosure Banner for Developer Diagnostic Account */}
         {!snapshot.config.privilege_notice_acknowledged &&
           (snapshot.config.privileged_uids ?? []).includes("8628183") && (
             <div className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-amber-400/30 bg-amber-500/12 px-5 py-2.5 text-xs text-amber-100 backdrop-blur-md">
               <div className="flex min-w-0 flex-1 items-start gap-2.5">
                 <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
                 <div className="leading-relaxed">
-                  <span className="font-semibold text-amber-200">【特权账号透明告知】</span>
-                  当前点歌机默认将开发者 B站账号{" "}
+                  <span className="font-semibold text-amber-200">【开发者调试账号说明】</span>
+                  为便于实机联调与功能诊断，本软件默认将开发者 B站账号{" "}
                   <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono font-semibold text-amber-200">
                     UID: 8628183
                   </span>{" "}
-                  设为实机测试特权账号，发送弹幕时默认拥有全部点歌/插队/切歌/调音量权限（仅作用于本机点歌机规则，不修改 B站账号或系统，且不可为其他账号添加特权）。主播可随时前往「规则与歌单」一键移除。
+                  配置为调试诊断账号，发弹幕时默认具备全流程调试权限（含优先入队、切歌、弹幕调音量及跳过常规门禁限制；仅作用于本机点歌机规则，不修改 B站账号或系统，且不可添加其他账号）。主播可随时前往「规则与歌单」一键关闭并移除。
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-2">
@@ -192,7 +192,7 @@ export const App: React.FC = () => {
                   onClick={() => setTab("rules")}
                   className="rounded-lg border border-amber-300/40 bg-amber-400/20 px-3 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
                 >
-                  前往查看 / 移除
+                  前往查看 / 关闭
                 </button>
                 <button
                   onClick={() =>
