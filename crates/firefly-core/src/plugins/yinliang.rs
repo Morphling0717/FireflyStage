@@ -14,11 +14,23 @@ pub fn evaluate_volume_command(
     user: &LiveUser,
     current_volume: f32,
 ) -> VolumeDecision {
-    if !cfg.enabled {
+    evaluate_volume_command_with_privilege(cfg, raw_text, user, current_volume, false)
+}
+
+/// Evaluate a viewer danmaku for volume control commands with explicit privileged UID override.
+pub fn evaluate_volume_command_with_privilege(
+    cfg: &YinliangConfig,
+    raw_text: &str,
+    user: &LiveUser,
+    current_volume: f32,
+    is_privileged: bool,
+) -> VolumeDecision {
+    if !cfg.enabled && !is_privileged {
         return VolumeDecision::Ignored;
     }
 
-    let permitted = (cfg.allow_admin && user.is_admin) || (cfg.allow_guard && user.is_guard());
+    let permitted =
+        is_privileged || (cfg.allow_admin && user.is_admin) || (cfg.allow_guard && user.is_guard());
     if !permitted {
         return VolumeDecision::Ignored;
     }
@@ -28,19 +40,27 @@ pub fn evaluate_volume_command(
         return VolumeDecision::Ignored;
     }
 
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let mut parts = trimmed.splitn(2, |c: char| c.is_whitespace() || c == ':' || c == '：');
     let head = parts.next().unwrap_or_default().trim();
-    let arg = parts.next().map(str::trim).unwrap_or_default();
+    let arg = parts
+        .next()
+        .map(|s| s.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：').trim())
+        .unwrap_or_default();
 
     let min_v = cfg.min_volume.clamp(0.0, 1.0);
     let max_v = cfg.max_volume.clamp(min_v, 1.0);
     let step = cfg.step.clamp(0.01, 0.5);
+    let actor = if is_privileged {
+        format!("特权账号 {} (UID:{})", user.name, user.uid)
+    } else {
+        user.name.clone()
+    };
 
     if cfg.volume_up_cmd.split('|').any(|c| c.trim() == head) {
         let next = (current_volume + step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
-            reason: format!("{} 将音量调大至 {}%", user.name, (next * 100.0).round() as i32),
+            reason: format!("{actor} 将音量调大至 {}%", (next * 100.0).round() as i32),
         };
     }
 
@@ -48,7 +68,7 @@ pub fn evaluate_volume_command(
         let next = (current_volume - step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
-            reason: format!("{} 将音量调小至 {}%", user.name, (next * 100.0).round() as i32),
+            reason: format!("{actor} 将音量调小至 {}%", (next * 100.0).round() as i32),
         };
     }
 
@@ -59,7 +79,7 @@ pub fn evaluate_volume_command(
             let next = normalized.clamp(min_v, max_v);
             return VolumeDecision::SetVolume {
                 new_volume: next,
-                reason: format!("{} 将音量设为 {}%", user.name, (next * 100.0).round() as i32),
+                reason: format!("{actor} 将音量设为 {}%", (next * 100.0).round() as i32),
             };
         }
     }

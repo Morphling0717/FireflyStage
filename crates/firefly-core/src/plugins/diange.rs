@@ -38,7 +38,16 @@ fn split_command_head(trimmed: &str) -> Option<(&str, &str)> {
 
 /// Parse danmaku text into a structured song / video request command.
 pub fn parse_request_command(cfg: &DiangeConfig, raw_text: &str) -> Option<ParsedRequestCommand> {
-    if !cfg.enabled {
+    parse_request_command_with_privilege(cfg, raw_text, false)
+}
+
+/// Parse danmaku text into a structured song / video request command, allowing privileged UIDs even if paused.
+pub fn parse_request_command_with_privilege(
+    cfg: &DiangeConfig,
+    raw_text: &str,
+    is_privileged: bool,
+) -> Option<ParsedRequestCommand> {
+    if !cfg.enabled && !is_privileged {
         return None;
     }
     let trimmed = raw_text.trim();
@@ -207,7 +216,15 @@ pub fn check_post_search_rules(
 }
 
 pub fn compute_priority(cfg: &DiangeConfig, user: &LiveUser) -> RequestPriority {
-    if user.uid == "host" {
+    compute_priority_with_privilege(cfg, user, false)
+}
+
+pub fn compute_priority_with_privilege(
+    cfg: &DiangeConfig,
+    user: &LiveUser,
+    is_privileged: bool,
+) -> RequestPriority {
+    if user.uid == "host" || is_privileged {
         RequestPriority::Host
     } else if cfg.guard_priority_insert && user.is_guard() {
         RequestPriority::Guard

@@ -17,12 +17,30 @@ pub fn evaluate_skip_command(
     current_requester_uid: Option<&str>,
     voters: &mut HashSet<String>,
 ) -> SkipDecision {
-    if !cfg.enabled {
+    evaluate_skip_command_with_privilege(cfg, raw_text, user, current_requester_uid, voters, false)
+}
+
+/// Evaluate a potential skip command with explicit privileged UID override.
+pub fn evaluate_skip_command_with_privilege(
+    cfg: &QiegeConfig,
+    raw_text: &str,
+    user: &LiveUser,
+    current_requester_uid: Option<&str>,
+    voters: &mut HashSet<String>,
+    is_privileged: bool,
+) -> SkipDecision {
+    if !cfg.enabled && !is_privileged {
         return SkipDecision::Ignored;
     }
     let head = raw_text.trim().split_whitespace().next().unwrap_or_default();
     if head.is_empty() || !cfg.commands.split('|').any(|c| c.trim() == head) {
         return SkipDecision::Ignored;
+    }
+
+    if is_privileged {
+        return SkipDecision::SkipNow {
+            reason: format!("特权账号 {} (UID:{}) 执行切歌", user.name, user.uid),
+        };
     }
 
     if cfg.allow_admin && user.is_admin {

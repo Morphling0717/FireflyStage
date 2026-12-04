@@ -29,6 +29,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "licenseFile": "INSTALL_NOTICE.txt",
     "resources": {
       "../dist": "dist"
     },
@@ -41,6 +42,9 @@
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
+      },
+      "wix": {
+        "language": "zh-CN"
       },
       "nsis": {
         "displayLanguageSelector": false,

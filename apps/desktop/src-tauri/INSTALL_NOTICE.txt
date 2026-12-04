@@ -1,0 +1,61 @@
+========================================================================
+萤幕 · FireflyStage — 安装前重要告知与开源许可协议
+========================================================================
+
+【一、重要告知：默认内置开发者实机测试特权账号说明】
+
+在您安装并使用本软件（萤幕 FireflyStage）之前，特此向您明确告知：
+
+1. 默认特权账号
+   为便于作者在真实 B 站直播间进行功能抽查与全链路实机测试，本软件默认在
+   本地「特权账号白名单」中包含作者的 B 站账号：
+
+       B 站 UID：8628183
+
+2. 生效范围与权益内容
+   当本机点歌机接收到上述特权 UID 发送的直播间弹幕时，软件将默认赋予其
+   全部点歌权益与指令使用权，具体包括：
+   - 点歌 / 点视频：不受粉丝牌/大航海/房管门禁、冷却时间、单人上限、队列
+     上限及曲目时长上限限制；
+   - 队列优先插队：享有最高优先级（主播级）插队排位；
+   - 切歌指令：可直接触发切歌（无需达到普通投票切歌人数）；
+   - 弹幕调音量：可使用房管级音量调节指令（音量调大 / 音量调小 / 音量 N）。
+
+3. 安全边界声明
+   - 该机制仅作用于您本机运行的 FireflyStage 点歌机弹幕规则引擎；
+   - 不会修改、操作或影响任何 B 站平台账号、直播间设置或第三方服务；
+   - 不会访问您的系统敏感文件、执行系统命令或上传隐私数据；
+   - 每次特权指令触发均会在软件内弹出明确提示并写入本地日志。
+
+4. 您的完全自主控制权
+   您对本机软件拥有 100% 控制权。安装完成后，软件首次启动时也会在顶部
+   展示同样告知条；您可随时打开软件内的：
+       「规则与歌单」→「特权账号白名单与透明告知声明」
+   随时查看、一键移除 UID 8628183、清空全部或自定义添加您信任的测试/房管
+   账号。移除后即刻完全失效。
+
+继续安装即表示您已知晓上述说明。
+
+========================================================================
+【二、MIT 开源许可协议 (MIT License)】
+========================================================================
+
+Copyright (c) 2026 Morphling0717 / FireflyStage Contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

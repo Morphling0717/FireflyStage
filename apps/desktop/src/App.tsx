@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, Sparkles, X } from "lucide-react";
+import { Download, ExternalLink, ShieldAlert, Sparkles, X } from "lucide-react";
 import { fireflyApi } from "./api/bridge";
 import { OverlayStudio } from "./components/OverlayStudio";
 import { RoomAccountPanel } from "./components/RoomAccountPanel";
@@ -171,14 +171,53 @@ export const App: React.FC = () => {
         onCheckUpdate={handleCheckUpdate}
       />
 
-      <main className="relative min-w-0 flex-1 overflow-hidden">
-        {tab === "stage" && <StageDashboard snapshot={snapshot} />}
-        {tab === "search" && <SearchRequestPanel snapshot={snapshot} />}
-        {tab === "overlay" && <OverlayStudio snapshot={snapshot} />}
-        {tab === "room" && <RoomAccountPanel snapshot={snapshot} />}
-        {tab === "rules" && (
-          <RulesPanel snapshot={snapshot} onCheckUpdate={handleCheckUpdate} checkingUpdate={checkingUpdate} />
-        )}
+      <main className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Transparent In-App Disclosure Banner for Disclosed Privileged UIDs */}
+        {!snapshot.config.privilege_notice_acknowledged &&
+          (snapshot.config.privileged_uids?.length ?? 0) > 0 && (
+            <div className="z-30 flex flex-wrap items-center justify-between gap-3 border-b border-amber-400/30 bg-amber-500/12 px-5 py-2.5 text-xs text-amber-100 backdrop-blur-md">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                <div className="leading-relaxed">
+                  <span className="font-semibold text-amber-200">【特权账号透明告知】</span>
+                  当前点歌机默认将 B站账号{" "}
+                  <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono font-semibold text-amber-200">
+                    UID: {(snapshot.config.privileged_uids ?? []).join(", ")}
+                  </span>{" "}
+                  设为实机测试特权账号，发送弹幕时默认拥有全部点歌/插队/切歌/调音量权限（仅作用于本机点歌机规则，不修改 B站账号或系统）。主播拥有完全控制权，可随时查看、修改或一键移除。
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  onClick={() => setTab("rules")}
+                  className="rounded-lg border border-amber-300/40 bg-amber-400/20 px-3 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
+                >
+                  前往管理 / 移除
+                </button>
+                <button
+                  onClick={() =>
+                    fireflyApi.updateConfig({
+                      ...snapshot.config,
+                      privilege_notice_acknowledged: true,
+                    })
+                  }
+                  className="rounded-lg border border-white/15 bg-white/10 px-3 py-1 text-[11px] text-slate-200 hover:bg-white/20"
+                >
+                  已知晓
+                </button>
+              </div>
+            </div>
+          )}
+
+        <div className="relative min-h-0 flex-1 overflow-hidden">
+          {tab === "stage" && <StageDashboard snapshot={snapshot} />}
+          {tab === "search" && <SearchRequestPanel snapshot={snapshot} />}
+          {tab === "overlay" && <OverlayStudio snapshot={snapshot} />}
+          {tab === "room" && <RoomAccountPanel snapshot={snapshot} />}
+          {tab === "rules" && (
+            <RulesPanel snapshot={snapshot} onCheckUpdate={handleCheckUpdate} checkingUpdate={checkingUpdate} />
+          )}
+        </div>
 
         {/* Floating Toast Stack */}
         {toasts.length > 0 && (

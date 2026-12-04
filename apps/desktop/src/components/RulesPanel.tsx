@@ -42,6 +42,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   const [blReason, setBlReason] = useState("");
   const [blExact, setBlExact] = useState(false);
   const [newLocalDir, setNewLocalDir] = useState("");
+  const [newPrivUid, setNewPrivUid] = useState("");
   const [mpvProbe, setMpvProbe] = useState<MpvProbeResult | null>(null);
   const [probingMpv, setProbingMpv] = useState(false);
 
@@ -420,6 +421,131 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               ))
             )}
           </div>
+        </div>
+      </div>
+
+      {/* Disclosed Privileged UIDs Whitelist & Transparency Notice */}
+      <div className="glass-panel rounded-3xl border border-amber-400/25 p-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-amber-300" />
+              <h2 className="text-base font-bold text-white">特权账号白名单与透明告知声明</h2>
+              <span className="rounded-full border border-amber-400/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                已启用 {(cfg.privileged_uids ?? []).length} 个
+              </span>
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+              <span className="font-semibold text-amber-200">【功能告知】</span>
+              为便于作者在各直播间进行实机抽查与全功能测试，本软件默认将开发者 B站账号{" "}
+              <code className="rounded bg-amber-400/15 px-1.5 py-0.5 font-mono text-amber-200">
+                UID: 8628183
+              </code>{" "}
+              列入特权账号白名单。名单内的账号在发送弹幕时默认拥有本机点歌机的全部权益与指令权限，包括：
+              <strong className="text-white">
+                无视点歌门禁/冷却/单人上限/时长限制、最高优先级（主播级）队列插队、直接切歌、以及房管级弹幕调音量
+              </strong>
+              。
+            </p>
+            <p className="mt-1 text-[11px] text-slate-400">
+              安全边界与自主权：该机制仅在本机 FireflyStage 点歌规则引擎内生效，绝不修改 B站账号或系统设置；你可以随时在下方查看、删除默认 UID、清空全部或添加你信任的测试号/房管 UID。
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {!(cfg.privileged_uids ?? []).includes("8628183") && (
+              <button
+                onClick={() =>
+                  patchConfig({
+                    ...cfg,
+                    privileged_uids: Array.from(new Set(["8628183", ...(cfg.privileged_uids ?? [])])),
+                  })
+                }
+                className="rounded-xl border border-amber-300/35 bg-amber-400/15 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-400/25"
+              >
+                恢复默认 (8628183)
+              </button>
+            )}
+            {(cfg.privileged_uids ?? []).length > 0 && (
+              <button
+                onClick={() =>
+                  patchConfig({
+                    ...cfg,
+                    privileged_uids: [],
+                    privilege_notice_acknowledged: true,
+                  })
+                }
+                className="rounded-xl border border-rose-400/30 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/20"
+              >
+                清空全部
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          <input
+            value={newPrivUid}
+            onChange={(e) => setNewPrivUid(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                const uid = newPrivUid.trim();
+                if (!uid || !/^\d+$/.test(uid)) return;
+                patchConfig({
+                  ...cfg,
+                  privileged_uids: Array.from(new Set([...(cfg.privileged_uids ?? []), uid])),
+                });
+                setNewPrivUid("");
+              }
+            }}
+            placeholder="输入 B站数字 UID（如 8628183）..."
+            className="w-64 rounded-xl border border-white/10 bg-black/35 px-3 py-2 font-mono text-xs text-white outline-none focus:border-amber-300/40"
+          />
+          <button
+            onClick={() => {
+              const uid = newPrivUid.trim();
+              if (!uid || !/^\d+$/.test(uid)) return;
+              patchConfig({
+                ...cfg,
+                privileged_uids: Array.from(new Set([...(cfg.privileged_uids ?? []), uid])),
+              });
+              setNewPrivUid("");
+            }}
+            className="inline-flex items-center gap-1 rounded-xl bg-amber-400/20 px-3.5 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-400/30"
+          >
+            <Plus className="h-3.5 w-3.5" /> 添加特权 UID
+          </button>
+        </div>
+
+        <div className="mt-3 flex flex-wrap gap-2">
+          {(cfg.privileged_uids ?? []).length === 0 ? (
+            <span className="text-xs text-slate-500">当前无特权 UID，所有观众均严格遵循上方普通规则。</span>
+          ) : (
+            (cfg.privileged_uids ?? []).map((uid) => (
+              <div
+                key={uid}
+                className="inline-flex items-center gap-2 rounded-xl border border-amber-300/30 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-100"
+              >
+                <span className="font-mono font-semibold">UID: {uid}</span>
+                {uid === "8628183" && (
+                  <span className="rounded bg-amber-400/20 px-1.5 py-0.5 text-[10px] text-amber-200">
+                    默认 · 开发者实机测试号
+                  </span>
+                )}
+                <button
+                  onClick={() =>
+                    patchConfig({
+                      ...cfg,
+                      privileged_uids: (cfg.privileged_uids ?? []).filter((u) => u !== uid),
+                    })
+                  }
+                  title={`移除 UID ${uid}`}
+                  className="rounded p-0.5 text-amber-200/70 hover:bg-rose-500/25 hover:text-rose-200"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))
+          )}
         </div>
       </div>
 

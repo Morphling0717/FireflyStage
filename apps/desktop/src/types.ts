@@ -275,6 +275,8 @@ export interface AppConfig {
   loudness: LoudnessConfig;
   smtc_enabled: boolean;
   auto_check_updates: boolean;
+  privileged_uids?: string[];
+  privilege_notice_acknowledged?: boolean;
   diange: DiangeConfig;
   qiege: QiegeConfig;
   yinliang: YinliangConfig;

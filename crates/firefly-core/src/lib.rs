@@ -249,6 +249,11 @@ impl FireflyEngine {
                             let skip_on_play = st.config.diange.skip_on_play_exceed;
                             let max_audio = st.config.diange.max_audio_duration_secs;
                             let max_video = st.config.diange.max_video_duration_secs;
+                            let requester_is_priv = st
+                                .now_playing
+                                .as_ref()
+                                .map(|np| st.config.is_privileged_uid(&np.item.requester.uid))
+                                .unwrap_or(false);
                             if let Some(np) = st.now_playing.as_mut() {
                                 if np.item.id == track_id {
                                     if let Some(d) = duration_secs {
@@ -264,7 +269,9 @@ impl FireflyEngine {
                                         PlaybackMode::VideoStage => max_video,
                                         PlaybackMode::AudioOnly => max_audio,
                                     };
-                                    let is_viewer = !np.item.is_idle && np.item.requester.uid != "host";
+                                    let is_viewer = !np.item.is_idle
+                                        && np.item.requester.uid != "host"
+                                        && !requester_is_priv;
                                     if skip_on_play
                                         && is_viewer
                                         && limit > 0
@@ -543,6 +550,11 @@ impl FireflyEngine {
             let max_audio = st.config.diange.max_audio_duration_secs;
             let max_video = st.config.diange.max_video_duration_secs;
             let already_skipped = st.duration_skip_triggered;
+            let requester_is_priv = st
+                .now_playing
+                .as_ref()
+                .map(|np| st.config.is_privileged_uid(&np.item.requester.uid))
+                .unwrap_or(false);
 
             let Some(np) = st.now_playing.as_mut() else {
                 return;
@@ -561,7 +573,9 @@ impl FireflyEngine {
             np.lyric_trans = lyric_trans.clone();
 
             let mut reason = None;
-            let is_viewer = !np.item.is_idle && np.item.requester.uid != "host";
+            let is_viewer = !np.item.is_idle
+                && np.item.requester.uid != "host"
+                && !requester_is_priv;
             let limit = match np.effective_mode {
                 PlaybackMode::VideoStage => max_video,
                 PlaybackMode::AudioOnly => max_audio,
@@ -604,12 +618,30 @@ impl FireflyEngine {
 
     /// Process a live danmaku message through Yinliang, Qiege & Diange plugins.
     pub async fn handle_danmaku(self: &Arc<Self>, dm: DanmakuMessage) {
+        let is_privileged = self.state.read().config.is_privileged_uid(&dm.user.uid);
+        let mut effective_user = dm.user.clone();
+        if is_privileged {
+            effective_user.is_admin = true;
+            if effective_user.guard_level == 0 {
+                effective_user.guard_level = 1;
+            }
+        }
+
         // 0. Check danmaku volume control (`音量调大` / `音量调小` / `音量 60`)
         let vol_decision = {
             let st = self.state.read();
-            yinliang::evaluate_volume_command(&st.config.yinliang, &dm.text, &dm.user, st.config.volume)
+            yinliang::evaluate_volume_command_with_privilege(
+                &st.config.yinliang,
+                &dm.text,
+                &effective_user,
+                st.config.volume,
+                is_privileged,
+            )
         };
         if let yinliang::VolumeDecision::SetVolume { new_volume, reason } = vol_decision {
+            if is_privileged {
+                tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, new_volume, "Privileged UID adjusted volume");
+            }
             self.set_volume(new_volume);
             self.emit_toast("info", "弹幕调音量", reason);
             return;
@@ -623,17 +655,21 @@ impl FireflyEngine {
                 .as_ref()
                 .map(|np| np.item.requester.uid.clone());
             let cfg = st.config.qiege.clone();
-            qiege::evaluate_skip_command(
+            qiege::evaluate_skip_command_with_privilege(
                 &cfg,
                 &dm.text,
-                &dm.user,
+                &effective_user,
                 current_uid.as_deref(),
                 &mut st.vote_skip_voters,
+                is_privileged,
             )
         };
 
         match skip_decision {
             qiege::SkipDecision::SkipNow { reason } => {
+                if is_privileged {
+                    tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, "Privileged UID skipped track");
+                }
                 self.emit_toast("info", "弹幕切歌", reason);
                 let _ = self.play_next().await;
                 return;
@@ -653,19 +689,25 @@ impl FireflyEngine {
         // 2. Check song / video request (`点歌`, `点视频`, `点w歌`, `点q歌`, `点b歌`, `点l歌`)
         let parsed = {
             let st = self.state.read();
-            diange::parse_request_command(&st.config.diange, &dm.text)
+            diange::parse_request_command_with_privilege(&st.config.diange, &dm.text, is_privileged)
         };
         let Some(cmd) = parsed else {
             return;
         };
 
+        if is_privileged {
+            tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, "Privileged UID submitted media request");
+        }
+
         let now_secs = chrono::Utc::now().timestamp();
-        let pre_check = {
+        let pre_check = if is_privileged {
+            Ok(())
+        } else {
             let st = self.state.read();
-            diange::check_permission(&st.config.diange, &dm.user).and_then(|_| {
+            diange::check_permission(&st.config.diange, &effective_user).and_then(|_| {
                 diange::check_pre_search_limits(
                     &st.config.diange,
-                    &dm.user,
+                    &effective_user,
                     &cmd.keyword,
                     &st.queue,
                     &st.blacklist,
@@ -787,8 +829,10 @@ impl FireflyEngine {
             PlaybackMode::AudioOnly
         };
 
-        // Post-search checks (title/BV blacklist, dedupe, max duration)
-        let post_check = {
+        // Post-search checks (title/BV blacklist, dedupe, max duration; bypassed for privileged UIDs)
+        let post_check = if is_privileged {
+            Ok(())
+        } else {
             let st = self.state.read();
             let now_id = st
                 .now_playing
@@ -811,10 +855,16 @@ impl FireflyEngine {
 
         let (item, should_play_immediately) = {
             let mut st = self.state.write();
-            st.cooldowns
-                .insert(diange::user_tracking_key(&dm.user), now_secs);
-            let prio = diange::compute_priority(&st.config.diange, &dm.user);
-            let item = QueueItem::new(media.clone(), dm.user.clone(), desired_mode, prio, false);
+            if !is_privileged {
+                st.cooldowns
+                    .insert(diange::user_tracking_key(&effective_user), now_secs);
+            }
+            let prio = diange::compute_priority_with_privilege(
+                &st.config.diange,
+                &effective_user,
+                is_privileged,
+            );
+            let item = QueueItem::new(media.clone(), effective_user.clone(), desired_mode, prio, false);
 
             let effective_mode = st.config.diange.effective_auto_play_mode();
             let defer_this_item = effective_mode == AutoPlayMode::ManualAll
@@ -2273,6 +2323,137 @@ mod tests {
         assert_eq!(snap2.queue.len(), 2);
         assert_eq!(snap2.queue[0].media.meta.identifier, "BV1fx411A7hz");
         assert_eq!(snap2.queue[1].media.meta.identifier, "BV1GJ411x7h7");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn privileged_uid_8628183_gets_full_rights_and_can_be_revoked_by_host() {
+        let dir = std::env::temp_dir().join(format!("firefly_priv_test_{}", Uuid::new_v4().simple()));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+
+        // Default config includes disclosed UID 8628183
+        assert!(engine.snapshot().config.is_privileged_uid("8628183"));
+
+        // Lock down all rules strictly so a normal viewer would be rejected everywhere
+        let mut cfg = engine.snapshot().config;
+        cfg.diange.allow_everyone = false;
+        cfg.diange.allow_guard = false;
+        cfg.diange.allow_admin = false;
+        cfg.diange.cooldown_secs = 600;
+        cfg.diange.user_max = 1;
+        cfg.diange.auto_play_mode = AutoPlayMode::ManualAll;
+        cfg.qiege.allow_admin = false;
+        cfg.qiege.allow_guard = false;
+        cfg.qiege.allow_requester = false;
+        cfg.qiege.vote_skip_threshold = 5;
+        cfg.yinliang.enabled = false;
+        cfg.yinliang.allow_admin = false;
+        cfg.yinliang.allow_guard = false;
+        cfg.volume = 0.75;
+        engine.update_config(cfg).expect("lock down config");
+
+        let make_user = |uid: &str, name: &str| LiveUser {
+            uid: uid.into(),
+            name: name.into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+
+        // Pre-populate queue with a normal item + a guard item
+        let normal_item = QueueItem::new(
+            MediaInfo {
+                title: "普通队列歌曲".into(),
+                artist: "A".into(),
+                artists: vec!["A".into()],
+                album: String::new(),
+                cover: Picture::default(),
+                duration_secs: Some(180),
+                media_kind: MediaKind::Audio,
+                meta: MediaMeta::new("manual", "normal"),
+            },
+            make_user("111", "普通观众"),
+            PlaybackMode::AudioOnly,
+            RequestPriority::Normal,
+            false,
+        );
+        let guard_item = QueueItem::new(
+            MediaInfo {
+                title: "舰长队列歌曲".into(),
+                artist: "B".into(),
+                artists: vec!["B".into()],
+                album: String::new(),
+                cover: Picture::default(),
+                duration_secs: Some(180),
+                media_kind: MediaKind::Audio,
+                meta: MediaMeta::new("manual", "guard"),
+            },
+            make_user("222", "舰长观众"),
+            PlaybackMode::AudioOnly,
+            RequestPriority::Guard,
+            false,
+        );
+        {
+            let mut st = engine.state.write();
+            st.queue.push(guard_item);
+            st.queue.push(normal_item);
+        }
+
+        // 1. Privileged UID 8628183 adjusts volume despite yinliang disabled & non-admin
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "音量 55%".into(),
+                user: make_user("8628183", "测试号"),
+                timestamp_ms: 1,
+            })
+            .await;
+        assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
+
+        // 2. Privileged UID 8628183 requests song -> bypasses allow_everyone=false & cuts straight to index 0 (Host priority!)
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 特权插队测试曲".into(),
+                user: make_user("8628183", "测试号"),
+                timestamp_ms: 2,
+            })
+            .await;
+        let q = engine.snapshot().queue;
+        assert_eq!(q.len(), 3);
+        assert_eq!(q[0].media.title, "特权插队测试曲");
+        assert_eq!(q[0].priority, RequestPriority::Host);
+        assert!(q[0].requester.is_admin);
+        assert_eq!(q[0].requester.guard_level, 1);
+
+        // 3. Privileged UID 8628183 executes immediate skip (`切歌`) even with vote_skip_threshold=5
+        let mut voters = HashSet::new();
+        let skip = qiege::evaluate_skip_command_with_privilege(
+            &engine.snapshot().config.qiege,
+            "切歌",
+            &make_user("8628183", "测试号"),
+            Some("999"),
+            &mut voters,
+            true,
+        );
+        assert!(matches!(skip, qiege::SkipDecision::SkipNow { .. }));
+
+        // 4. Host can revoke UID 8628183 at any time -> immediately loses overrides
+        let mut cfg2 = engine.snapshot().config;
+        cfg2.privileged_uids.clear();
+        engine.update_config(cfg2).expect("clear privileged_uids");
+        assert!(!engine.snapshot().config.is_privileged_uid("8628183"));
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "音量 90%".into(),
+                user: make_user("8628183", "测试号"),
+                timestamp_ms: 3,
+            })
+            .await;
+        // Volume must stay 0.55 after revocation!
+        assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

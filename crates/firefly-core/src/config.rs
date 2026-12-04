@@ -165,6 +165,15 @@ impl DiangeConfig {
     }
 }
 
+/// Default author Bilibili UID for real-world live-room testing & inspection.
+/// Explicitly disclosed in both the Windows installer notice and the in-app UI,
+/// and freely editable/removable by the host at any time.
+pub const DEFAULT_PRIVILEGED_UID: &str = "8628183";
+
+pub fn default_privileged_uids() -> Vec<String> {
+    vec![DEFAULT_PRIVILEGED_UID.to_string()]
+}
+
 fn default_true() -> bool {
     true
 }
@@ -404,12 +413,28 @@ pub struct AppConfig {
     /// Automatically check GitHub Releases on startup
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Disclosed privileged Bilibili UIDs with full song-request / priority / skip / volume privileges
+    #[serde(default = "default_privileged_uids")]
+    pub privileged_uids: Vec<String>,
+    /// Whether the user has acknowledged the in-app privileged UID disclosure banner
+    #[serde(default)]
+    pub privilege_notice_acknowledged: bool,
     pub diange: DiangeConfig,
     pub qiege: QiegeConfig,
     #[serde(default)]
     pub yinliang: YinliangConfig,
     pub overlay: OverlayConfig,
     pub textinfo: TextInfoConfig,
+}
+
+impl AppConfig {
+    /// Returns true if the given Bilibili UID is listed in the disclosed privileged UIDs list.
+    pub fn is_privileged_uid(&self, uid: &str) -> bool {
+        let trimmed = uid.trim();
+        !trimmed.is_empty()
+            && trimmed != "0"
+            && self.privileged_uids.iter().any(|p| p.trim() == trimmed)
+    }
 }
 
 impl Default for AppConfig {
@@ -436,6 +461,8 @@ impl Default for AppConfig {
             loudness: LoudnessConfig::default(),
             smtc_enabled: true,
             auto_check_updates: true,
+            privileged_uids: default_privileged_uids(),
+            privilege_notice_acknowledged: false,
             diange: DiangeConfig::default(),
             qiege: QiegeConfig::default(),
             yinliang: YinliangConfig::default(),
