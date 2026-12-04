@@ -158,7 +158,7 @@ impl FireflyEngine {
         let engine = Arc::new(Self {
             registry,
             proxy_store: Arc::new(MediaProxyStore::default()),
-            events: EventBus::new(512),
+            events: EventBus::new(2048),
             storage,
             audio,
             liveroom: Mutex::new(liveroom),
@@ -448,7 +448,21 @@ impl FireflyEngine {
                             eng.handle_danmaku(dm).await;
                         });
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Ok(LiveRoomEvent::LoginNotice {
+                        room_id, message, ..
+                    }) => {
+                        engine.emit_toast(
+                            "warning",
+                            "B站弹幕未登录脱敏提醒",
+                            format!(
+                                "直播间 {room_id}：{message}。请前往「直播间与账号」扫码登录 B站账号，即可获取完整昵称、UID 与粉丝牌"
+                            ),
+                        );
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(skipped, "LiveRoom event broadcast lagged");
+                        continue;
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
@@ -797,7 +811,8 @@ impl FireflyEngine {
 
         let (item, should_play_immediately) = {
             let mut st = self.state.write();
-            st.cooldowns.insert(dm.user.uid.clone(), now_secs);
+            st.cooldowns
+                .insert(diange::user_tracking_key(&dm.user), now_secs);
             let prio = diange::compute_priority(&st.config.diange, &dm.user);
             let item = QueueItem::new(media.clone(), dm.user.clone(), desired_mode, prio, false);
 
@@ -2010,6 +2025,9 @@ impl FireflyEngine {
         let res = p.qr_login_poll(session).await.map_err(|e| anyhow!(e))?;
         if res.status == QrLoginStatus::Success {
             self.persist_sessions();
+            if session.provider == "bilibili-video" {
+                self.refresh_bilibili_direct_rooms();
+            }
             self.emit_toast(
                 "success",
                 format!("{} 登录成功", p.display_name()),
@@ -2026,7 +2044,55 @@ impl FireflyEngine {
             .ok_or_else(|| anyhow!("未知音源: {provider}"))?;
         p.set_cookie(cookie).await.map_err(|e| anyhow!(e))?;
         self.persist_sessions();
+        if provider == "bilibili-video" {
+            self.refresh_bilibili_direct_rooms();
+        }
         Ok(p.auth_status().await)
+    }
+
+    /// Reconnect active BilibiliDirect rooms (without explicit cookie_override) so they immediately
+    /// upgrade to authenticated full danmaku reception after Bilibili QR login / cookie update.
+    fn refresh_bilibili_direct_rooms(&self) {
+        let default_cookie = self
+            .registry
+            .get("bilibili-video")
+            .and_then(|p| p.save_session());
+        let active_ids: HashSet<String> = self
+            .liveroom
+            .lock()
+            .active_slot_ids()
+            .into_iter()
+            .collect();
+        if active_ids.is_empty() {
+            return;
+        }
+        let targets: Vec<(String, RoomConnectionKind)> = {
+            let st = self.state.read();
+            st.config
+                .saved_rooms
+                .iter()
+                .filter(|r| active_ids.contains(&r.id))
+                .filter(|r| match &r.target {
+                    RoomConnectionKind::BilibiliDirect {
+                        cookie_override, ..
+                    } => cookie_override
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none(),
+                    _ => false,
+                })
+                .map(|r| (r.id.clone(), r.target.clone()))
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let mut mgr = self.liveroom.lock();
+        for (slot_id, kind) in targets {
+            tracing::info!(%slot_id, "Reconnecting Bilibili live room with newly authenticated cookie");
+            mgr.connect_slot(slot_id, kind, default_cookie.clone());
+        }
     }
 
     pub async fn logout_provider(&self, provider: &str) -> Result<()> {

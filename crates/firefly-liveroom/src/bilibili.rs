@@ -25,7 +25,9 @@ pub struct BilibiliRoomTarget {
 
 struct DanmuServerInfo {
     real_room_id: u64,
+    anchor_uid: u64,
     uid: u64,
+    is_logged_in: bool,
     buvid: String,
     token: String,
     ws_urls: Vec<String>,
@@ -35,11 +37,47 @@ fn extract_cookie_value(cookie: &str, key: &str) -> Option<String> {
     for part in cookie.split(';') {
         if let Some((k, v)) = part.trim().split_once('=') {
             if k.trim() == key {
-                return Some(v.trim().to_string());
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
             }
         }
     }
     None
+}
+
+fn merge_buvid_into_cookie(cookie: &str, b3: &str, b4: &str) -> String {
+    let mut parts: Vec<String> = cookie
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !b3.is_empty() && extract_cookie_value(cookie, "buvid3").is_none() {
+        parts.push(format!("buvid3={b3}"));
+    }
+    if !b4.is_empty() && extract_cookie_value(cookie, "buvid4").is_none() {
+        parts.push(format!("buvid4={b4}"));
+    }
+    parts.join("; ")
+}
+
+async fn fetch_spi_buvid(client: &reqwest::Client) -> Option<(String, String)> {
+    let resp = client
+        .get("https://api.bilibili.com/x/frontend/finger/spi")
+        .header("Referer", "https://www.bilibili.com/")
+        .send()
+        .await
+        .ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    let b3 = json["data"]["b_3"].as_str().unwrap_or_default().trim().to_string();
+    let b4 = json["data"]["b_4"].as_str().unwrap_or_default().trim().to_string();
+    if b3.is_empty() {
+        None
+    } else {
+        Some((b3, b4))
+    }
 }
 
 async fn resolve_danmu_server(
@@ -47,13 +85,31 @@ async fn resolve_danmu_server(
     wbi: &WbiSigner,
     target: &BilibiliRoomTarget,
 ) -> Result<DanmuServerInfo, String> {
-    let cookie = target.cookie.as_deref().unwrap_or("");
-    let uid = extract_cookie_value(cookie, "DedeUserID")
+    let raw_cookie = target.cookie.as_deref().unwrap_or("").trim();
+    let uid = extract_cookie_value(raw_cookie, "DedeUserID")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(0);
-    let buvid = extract_cookie_value(cookie, "buvid3").unwrap_or_default();
+    let has_sessdata = extract_cookie_value(raw_cookie, "SESSDATA").is_some();
+    let is_logged_in = uid > 0 && has_sessdata;
 
-    // 1. Resolve real room_id (handles short room IDs like 102 -> real id)
+    // Bilibili live WSS requires a valid `buvid3` in BOTH `getDanmuInfo` Cookie and AuthPayload.buvid.
+    // Without `buvid3`, anonymous connections suffer ~75% silent danmaku drops after 10s, and QR-login
+    // cookies from passport.bilibili.com do not include `buvid3` by default.
+    let (effective_cookie, buvid) = match extract_cookie_value(raw_cookie, "buvid3") {
+        Some(existing) => (raw_cookie.to_string(), existing),
+        None => match fetch_spi_buvid(client).await {
+            Some((b3, b4)) => {
+                let merged = merge_buvid_into_cookie(raw_cookie, &b3, &b4);
+                (merged, b3)
+            }
+            None => {
+                tracing::warn!(room_id = target.room_id, "Failed to fetch buvid3 from finger/spi");
+                (raw_cookie.to_string(), String::new())
+            }
+        },
+    };
+
+    // 1. Resolve real room_id & anchor_uid (handles short room IDs like 102 -> real id)
     let room_init_url = format!(
         "https://api.live.bilibili.com/room/v1/Room/room_init?id={}",
         target.room_id
@@ -61,8 +117,8 @@ async fn resolve_danmu_server(
     let mut init_req = client
         .get(&room_init_url)
         .header("Referer", "https://live.bilibili.com/");
-    if !cookie.is_empty() {
-        init_req = init_req.header("Cookie", cookie);
+    if !effective_cookie.is_empty() {
+        init_req = init_req.header("Cookie", &effective_cookie);
     }
     let init_json: serde_json::Value = init_req
         .send()
@@ -72,9 +128,20 @@ async fn resolve_danmu_server(
         .await
         .map_err(|e| format!("room_init json failed: {e}"))?;
 
+    if let Some(code) = init_json["code"].as_i64() {
+        if code != 0 {
+            let msg = init_json["message"]
+                .as_str()
+                .or_else(|| init_json["msg"].as_str())
+                .unwrap_or("房间不存在或接口异常");
+            return Err(format!("room_init 返回错误 ({code}): {msg}"));
+        }
+    }
+
     let real_room_id = init_json["data"]["room_id"]
         .as_u64()
         .unwrap_or(target.room_id);
+    let anchor_uid = init_json["data"]["uid"].as_u64().unwrap_or(0);
 
     // 2. Fetch danmu host & token via WBI-signed getDanmuInfo
     let mut params = BTreeMap::new();
@@ -82,7 +149,7 @@ async fn resolve_danmu_server(
     params.insert("type".into(), "0".into());
 
     let query = wbi
-        .sign_params(client, Some(cookie), &params)
+        .sign_params(client, Some(&effective_cookie), &params)
         .await
         .unwrap_or_else(|_| format!("id={real_room_id}&type=0"));
 
@@ -91,26 +158,41 @@ async fn resolve_danmu_server(
     let mut info_req = client
         .get(&info_url)
         .header("Referer", format!("https://live.bilibili.com/{real_room_id}"));
-    if !cookie.is_empty() {
-        info_req = info_req.header("Cookie", cookie);
+    if !effective_cookie.is_empty() {
+        info_req = info_req.header("Cookie", &effective_cookie);
     }
 
-    let mut token = String::new();
+    let resp = info_req
+        .send()
+        .await
+        .map_err(|e| format!("getDanmuInfo 请求失败: {e}"))?;
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("getDanmuInfo JSON 解析失败: {e}"))?;
+
+    let info_code = json["code"].as_i64().unwrap_or(-1);
+    if info_code != 0 {
+        let msg = json["message"].as_str().unwrap_or("风控拦截或接口错误");
+        tracing::warn!(room_id = real_room_id, code = info_code, %msg, "getDanmuInfo returned non-zero code");
+        return Err(format!("getDanmuInfo 返回错误 ({info_code}): {msg}"));
+    }
+
+    let token = json["data"]["token"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if token.is_empty() {
+        return Err("getDanmuInfo 未返回鉴权 token".into());
+    }
+
     let mut ws_urls = Vec::new();
-    if let Ok(resp) = info_req.send().await {
-        if let Ok(json) = resp.json::<serde_json::Value>().await {
-            token = json["data"]["token"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            if let Some(hosts) = json["data"]["host_list"].as_array() {
-                for h in hosts {
-                    let host = h["host"].as_str().unwrap_or_default();
-                    let wss_port = h["wss_port"].as_u64().unwrap_or(443);
-                    if !host.is_empty() {
-                        ws_urls.push(format!("wss://{host}:{wss_port}/sub"));
-                    }
-                }
+    if let Some(hosts) = json["data"]["host_list"].as_array() {
+        for h in hosts {
+            let host = h["host"].as_str().unwrap_or_default();
+            let wss_port = h["wss_port"].as_u64().unwrap_or(443);
+            if !host.is_empty() {
+                ws_urls.push(format!("wss://{host}:{wss_port}/sub"));
             }
         }
     }
@@ -119,9 +201,21 @@ async fn resolve_danmu_server(
         ws_urls.push("wss://broadcastlv.chat.bilibili.com:443/sub".into());
     }
 
+    tracing::info!(
+        room_id = real_room_id,
+        anchor_uid,
+        uid,
+        is_logged_in,
+        has_buvid = !buvid.is_empty(),
+        hosts = ws_urls.len(),
+        "Resolved Bilibili danmu server"
+    );
+
     Ok(DanmuServerInfo {
         real_room_id,
+        anchor_uid,
         uid,
+        is_logged_in,
         buvid,
         token,
         ws_urls,
@@ -130,28 +224,94 @@ async fn resolve_danmu_server(
 
 /// Parse Bilibili JSON command into structured `LiveRoomEvent`.
 pub fn parse_bilibili_command(room_id: u64, val: &serde_json::Value) -> Option<LiveRoomEvent> {
+    parse_bilibili_command_with_anchor(room_id, 0, val)
+}
+
+/// Parse Bilibili JSON command with optional `anchor_uid` so the room owner is automatically recognized as admin.
+pub fn parse_bilibili_command_with_anchor(
+    room_id: u64,
+    anchor_uid: u64,
+    val: &serde_json::Value,
+) -> Option<LiveRoomEvent> {
     let cmd = val["cmd"].as_str()?;
+
+    if cmd == "LOG_IN_NOTICE" {
+        let msg = val["data"]["notice_msg"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("为保护用户隐私，未登录无法查看他人昵称")
+            .to_string();
+        return Some(LiveRoomEvent::LoginNotice {
+            slot_id: String::new(),
+            room_id,
+            message: msg,
+        });
+    }
+
     // Handle `DANMU_MSG:4:0:2:2:2:0` variants as well as `DANMU_MSG`
     if cmd == "DANMU_MSG" || cmd.starts_with("DANMU_MSG:") {
         let info = val["info"].as_array()?;
         let text = info.get(1)?.as_str()?.to_string();
         let user_arr = info.get(2)?.as_array()?;
-        let uid = user_arr
+        let extra_user = info
+            .first()
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.get(15))
+            .and_then(|v| v.get("user"));
+
+        let uid_num = user_arr
             .first()
             .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-            .map(|n| n.to_string())
-            .unwrap_or_default();
+            .filter(|&n| n > 0)
+            .or_else(|| {
+                extra_user
+                    .and_then(|u| u.get("uid"))
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            })
+            .unwrap_or(0);
+        let uid = uid_num.to_string();
+
         let name = user_arr
             .get(1)
             .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                extra_user
+                    .and_then(|u| u.get("base"))
+                    .and_then(|b| b.get("name"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or("匿名观众")
             .to_string();
-        let is_admin = user_arr.get(2).and_then(|v| v.as_u64()).unwrap_or(0) == 1;
 
-        let medal = info.get(3).and_then(|v| v.as_array()).and_then(|arr| {
-            if arr.len() >= 2 {
-                let level = arr[0].as_u64().unwrap_or(0) as u32;
-                let medal_name = arr[1].as_str().unwrap_or_default().to_string();
+        let is_room_mod = user_arr.get(2).and_then(|v| v.as_u64()).unwrap_or(0) == 1;
+        let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
+        let is_admin = is_room_mod || is_anchor;
+
+        let medal = info
+            .get(3)
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                if arr.len() >= 2 {
+                    let level = arr[0].as_u64().unwrap_or(0) as u32;
+                    let medal_name = arr[1].as_str().unwrap_or_default().to_string();
+                    if !medal_name.is_empty() {
+                        Some(FanMedal {
+                            name: medal_name,
+                            level,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                let m = extra_user.and_then(|u| u.get("medal"))?;
+                let medal_name = m.get("name")?.as_str()?.to_string();
+                let level = m.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 if !medal_name.is_empty() {
                     Some(FanMedal {
                         name: medal_name,
@@ -160,14 +320,18 @@ pub fn parse_bilibili_command(room_id: u64, val: &serde_json::Value) -> Option<L
                 } else {
                     None
                 }
-            } else {
-                None
-            }
-        });
+            });
 
         let guard_level = info
             .get(7)
             .and_then(|v| v.as_u64())
+            .filter(|&g| g > 0)
+            .or_else(|| {
+                extra_user
+                    .and_then(|u| u.get("guard"))
+                    .and_then(|g| g.get("level"))
+                    .and_then(|v| v.as_u64())
+            })
             .unwrap_or(0) as u8;
 
         return Some(LiveRoomEvent::Danmaku(DanmakuMessage {
@@ -277,6 +441,7 @@ pub fn spawn_bilibili_room_task(
             .expect("build liveroom http client");
         let wbi = Arc::new(WbiSigner::new());
         let mut backoff_secs = 2u64;
+        let mut host_attempt = 0usize;
 
         loop {
             if *stop_rx.borrow() {
@@ -309,8 +474,9 @@ pub fn spawn_bilibili_room_task(
                 }
             };
 
-            let ws_url = info.ws_urls[0].clone();
-            let mut req = match ws_url.into_client_request() {
+            let ws_url = info.ws_urls[host_attempt % info.ws_urls.len()].clone();
+            host_attempt = host_attempt.wrapping_add(1);
+            let mut req = match ws_url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
                     tracing::error!(%e, "Invalid WS URL");
@@ -325,12 +491,12 @@ pub fn spawn_bilibili_room_task(
             let ws_stream = match tokio_tungstenite::connect_async(req).await {
                 Ok((stream, _)) => stream,
                 Err(err) => {
-                    tracing::warn!(room_id = info.real_room_id, %err, "WebSocket handshake failed");
+                    tracing::warn!(room_id = info.real_room_id, %ws_url, %err, "WebSocket handshake failed");
                     let _ = tx.send(LiveRoomEvent::StatusChanged {
                         slot_id: target.slot_id.clone(),
                         room_id: target.room_id,
                         state: ConnectionState::Reconnecting,
-                        message: Some(format!("WSS 握手失败，{backoff_secs}s 后重试")),
+                        message: Some(format!("WSS 握手失败，{backoff_secs}s 后切换节点重试")),
                     });
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
@@ -360,16 +526,21 @@ pub fn spawn_bilibili_room_task(
                 continue;
             }
 
-            backoff_secs = 2;
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: info.real_room_id,
-                state: ConnectionState::Connected,
-                message: Some(format!("已连接直播间 {}", info.real_room_id)),
-            });
+            let connected_msg = if info.is_logged_in {
+                format!("已连接直播间 {}（已登录·完整弹幕）", info.real_room_id)
+            } else {
+                format!("已连接直播间 {}（未登录·30秒后昵称脱敏，建议扫码登录B站）", info.real_room_id)
+            };
 
-            let mut hb_interval = tokio::time::interval(Duration::from_secs(30));
+            // Start 30s heartbeat AFTER initial 30s (do not race AuthReply at t=0!)
+            let mut hb_interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
             let mut seq = 1u32;
+            let mut auth_confirmed = false;
+            let mut login_notice_emitted = false;
+            let mut last_rx = tokio::time::Instant::now();
 
             loop {
                 tokio::select! {
@@ -384,6 +555,10 @@ pub fn spawn_bilibili_room_task(
                         return;
                     }
                     _ = hb_interval.tick() => {
+                        if last_rx.elapsed() > Duration::from_secs(75) {
+                            tracing::warn!(room_id = info.real_room_id, "WebSocket silent for >75s, reconnecting");
+                            break;
+                        }
                         seq = seq.wrapping_add(1);
                         if write.send(Message::Binary(encode_heartbeat_packet(seq).into())).await.is_err() {
                             break;
@@ -392,21 +567,80 @@ pub fn spawn_bilibili_room_task(
                     msg = read.next() => {
                         match msg {
                             Some(Ok(Message::Binary(bin))) => {
+                                last_rx = tokio::time::Instant::now();
+                                let mut auth_failed = false;
                                 for pkt in decode_packets(&bin) {
                                     match pkt {
                                         DecodedPacket::JsonCommand(json) => {
-                                            if let Some(ev) = parse_bilibili_command(info.real_room_id, &json) {
-                                                let _ = tx.send(ev);
+                                            if let Some(ev) = parse_bilibili_command_with_anchor(
+                                                info.real_room_id,
+                                                info.anchor_uid,
+                                                &json,
+                                            ) {
+                                                match ev {
+                                                    LiveRoomEvent::LoginNotice { room_id, message, .. } => {
+                                                        if !login_notice_emitted {
+                                                            login_notice_emitted = true;
+                                                            tracing::warn!(room_id, %message, "Bilibili LOG_IN_NOTICE received");
+                                                            let _ = tx.send(LiveRoomEvent::LoginNotice {
+                                                                slot_id: target.slot_id.clone(),
+                                                                room_id,
+                                                                message,
+                                                            });
+                                                            let _ = tx.send(LiveRoomEvent::StatusChanged {
+                                                                slot_id: target.slot_id.clone(),
+                                                                room_id: info.real_room_id,
+                                                                state: ConnectionState::Connected,
+                                                                message: Some(format!(
+                                                                    "已连接直播间 {}（未登录·昵称/UID已脱敏，建议扫码登录B站）",
+                                                                    info.real_room_id
+                                                                )),
+                                                            });
+                                                        }
+                                                    }
+                                                    other => {
+                                                        let _ = tx.send(other);
+                                                    }
+                                                }
                                             }
                                         }
                                         DecodedPacket::AuthReply { code } => {
-                                            tracing::debug!(room_id = info.real_room_id, code, "Auth reply received");
+                                            if code == 0 {
+                                                if !auth_confirmed {
+                                                    auth_confirmed = true;
+                                                    backoff_secs = 2;
+                                                    tracing::info!(room_id = info.real_room_id, %ws_url, is_logged_in = info.is_logged_in, "Bilibili WSS auth succeeded");
+                                                    let _ = tx.send(LiveRoomEvent::StatusChanged {
+                                                        slot_id: target.slot_id.clone(),
+                                                        room_id: info.real_room_id,
+                                                        state: ConnectionState::Connected,
+                                                        message: Some(connected_msg.clone()),
+                                                    });
+                                                }
+                                            } else {
+                                                tracing::warn!(room_id = info.real_room_id, code, "Bilibili WSS auth rejected");
+                                                let _ = tx.send(LiveRoomEvent::StatusChanged {
+                                                    slot_id: target.slot_id.clone(),
+                                                    room_id: info.real_room_id,
+                                                    state: ConnectionState::Reconnecting,
+                                                    message: Some(format!("直播间鉴权失败 (code={code})，正在重试")),
+                                                });
+                                                auth_failed = true;
+                                                break;
+                                            }
                                         }
                                         DecodedPacket::HeartbeatReply { popularity } => {
                                             tracing::trace!(room_id = info.real_room_id, popularity, "Heartbeat reply");
                                         }
                                     }
                                 }
+                                if auth_failed {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                last_rx = tokio::time::Instant::now();
+                                let _ = write.send(Message::Pong(payload)).await;
                             }
                             Some(Ok(Message::Close(_))) | None => {
                                 break;
@@ -478,5 +712,49 @@ mod tests {
             }
             _ => panic!("expected danmaku"),
         }
+    }
+
+    #[test]
+    fn recognizes_room_owner_as_admin_and_parses_login_notice() {
+        let owner_dm = serde_json::json!({
+            "cmd": "DANMU_MSG:4:0:2:2:2:0",
+            "info": [
+                [],
+                "切歌",
+                [406986743, "主播本人", 0, 0, 0, 10000, 1, ""],
+                [],
+                [],
+                [],
+                0,
+                0
+            ]
+        });
+        match parse_bilibili_command_with_anchor(22747736, 406986743, &owner_dm).unwrap() {
+            LiveRoomEvent::Danmaku(dm) => {
+                assert!(dm.user.is_admin, "room owner should be recognized as admin");
+                assert_eq!(dm.user.uid, "406986743");
+            }
+            other => panic!("expected danmaku, got {other:?}"),
+        }
+
+        let notice = serde_json::json!({
+            "cmd": "LOG_IN_NOTICE",
+            "data": { "notice_msg": "为保护用户隐私，未登录无法查看他人昵称" }
+        });
+        match parse_bilibili_command(22747736, &notice).unwrap() {
+            LiveRoomEvent::LoginNotice { room_id, message, .. } => {
+                assert_eq!(room_id, 22747736);
+                assert!(message.contains("未登录"));
+            }
+            other => panic!("expected LoginNotice, got {other:?}"),
+        }
+
+        let merged = merge_buvid_into_cookie("SESSDATA=abc; DedeUserID=123", "B3VAL", "B4VAL");
+        assert!(merged.contains("SESSDATA=abc"));
+        assert!(merged.contains("buvid3=B3VAL"));
+        assert!(merged.contains("buvid4=B4VAL"));
+        // Does not duplicate if buvid3 already exists
+        let already = merge_buvid_into_cookie("buvid3=OLD; SESSDATA=abc", "NEW", "");
+        assert_eq!(extract_cookie_value(&already, "buvid3").as_deref(), Some("OLD"));
     }
 }

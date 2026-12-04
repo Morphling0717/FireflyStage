@@ -834,7 +834,30 @@ impl MediaProvider for BilibiliVideoProvider {
         match code {
             0 => {
                 if !set_cookies.is_empty() {
-                    let joined = set_cookies.join("; ");
+                    let mut all_cookies = set_cookies;
+                    // Also fetch buvid3/buvid4 from finger/spi so saved Bilibili session works cleanly
+                    // for WBI APIs and live danmaku WSS without triggering -352 or anonymous throttling.
+                    if let Ok(spi_resp) = self
+                        .client
+                        .get("https://api.bilibili.com/x/frontend/finger/spi")
+                        .header("Referer", "https://www.bilibili.com/")
+                        .send()
+                        .await
+                    {
+                        if let Ok(spi_json) = spi_resp.json::<serde_json::Value>().await {
+                            if let Some(b3) = spi_json["data"]["b_3"].as_str().filter(|s| !s.is_empty()) {
+                                if !all_cookies.iter().any(|c| c.starts_with("buvid3=")) {
+                                    all_cookies.push(format!("buvid3={b3}"));
+                                }
+                            }
+                            if let Some(b4) = spi_json["data"]["b_4"].as_str().filter(|s| !s.is_empty()) {
+                                if !all_cookies.iter().any(|c| c.starts_with("buvid4=")) {
+                                    all_cookies.push(format!("buvid4={b4}"));
+                                }
+                            }
+                        }
+                    }
+                    let joined = all_cookies.join("; ");
                     *self.cookie.write() = joined;
                 }
                 let st = self.auth_status().await;

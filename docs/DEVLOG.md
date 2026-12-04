@@ -176,3 +176,23 @@
   - NSIS 中文安装器：`target/release/bundle/nsis/FireflyStage_0.1.0_x64-setup.exe`（`6.75 MiB`，已验证内置 `dist/overlay.html` 资源与 WebView2 引导器）。
   - MSI 安装包：`target/release/bundle/msi/FireflyStage_0.1.0_x64_en-US.msi`（`8.97 MiB`）。
 - 同步补齐 `.github/workflows/release.yml` 的 `contents: write` 权限与 `pnpm 10`，推送 `main` 并打 `v0.1.0` Tag 触发 GitHub Release 云端草稿发布。
+
+### 八、真实 B 站热门直播间全量弹幕接收专项实测与修复
+针对“是否能在真实 B 站直播间完整收到**所有**弹幕”开展跨房间、跨心跳周期（70s / 65s）的并行对照实测，对比了未登录无 `buvid3`、未登录有 `buvid3`、已登录无 `buvid3`、已登录有 `buvid3` 四种真实长连模式，**定位并修复了 6 处关键真机弹幕隐患**：
+
+1. **修复未登录无 `buvid3` 导致 10 秒后静默丢弃 76% 弹幕的严重问题（`crates/firefly-liveroom/src/bilibili.rs`、`crates/firefly-miaosic/src/providers/bilivideo.rs`）**
+   - 70s 实测（房间 `22747736`，共 81 条真实弹幕）证实：若未携带 `buvid3`，B 站 WSS 虽然返回 `AuthReply { code: 0 }` 且心跳正常，但 10 秒后会静默丢弃约 76% 弹幕（实测仅收到 21/81，稳态召回率仅 **24.0%**），且 B 站扫码登录默认不下发 `buvid3`。
+   - 修复：`resolve_danmu_server` 检测到 Cookie 缺失 `buvid3` 时，自动请求 `https://api.bilibili.com/x/frontend/finger/spi` 拉取真实 `b_3`/`b_4` 并同时注入 `getDanmuInfo` Cookie 与 `AuthPayload.buvid`；`bilivideo.rs` 扫码登录成功时亦同步持久化 `buvid3`/`buvid4`。
+2. **修复 `LOG_IN_NOTICE` 静默脱敏无提示 & 登录 B 站后自动无感重连房间（`crates/firefly-liveroom/src/bilibili.rs`、`crates/firefly-core/src/lib.rs`、`RoomAccountPanel.tsx`）**
+   - 实测确认未登录连接（即使带 `buvid3` 完整收到全部弹幕）会在连入约 **30 秒** 后收到 B 站 `LOG_IN_NOTICE`（“为保护用户隐私，未登录无法查看他人昵称”），随后观众 UID 归零、昵称脱敏为 `X***`。
+   - 新增 `LiveRoomEvent::LoginNotice` 事件与房间状态明确文案 + 一次弹窗提醒；同时当用户在「直播间与账号」扫码登录或更新 B 站 Cookie 时，自动重连已挂载的直连房间，立即无感升级为完整实名弹幕。
+3. **修复 `uid="0"` 匿名观众冷却/上限/切歌互相串扰 & 支持冒号点歌语法（`crates/firefly-core/src/plugins/diange.rs`、`qiege.rs`）**
+   - 未登录 30 秒后所有脱敏观众 `uid` 均为 `"0"`，原实现会导致全局共享单人冷却/排队上限/切歌票数甚至误触发“点播人主动切歌”。现改为对 `uid="0"` 按 `anon:{name}` 隔离追踪且禁止 `uid="0"` 触发点播人切歌；同步支持 `点歌：夜曲` / `点视频:BV...` 冒号分隔。
+4. **修复主播本人在自己直播间发弹幕未识别为房管/主播权限（`crates/firefly-liveroom/src/bilibili.rs`）**
+   - B 站 `DANMU_MSG` 中主播本人的 `info[2][2]` 常为 `0`；现从 `room_init` 解析 `anchor_uid`，自动将 `uid == anchor_uid` 识别为 `is_admin = true`，并补充 `info[0][15].user` 新版字段回退。
+5. **加固 WSS 鉴权/心跳/节点容灾与高并发缓冲（`crates/firefly-liveroom/src/bilibili.rs`、`lib.rs`、`crates/firefly-core/src/lib.rs`）**
+   - `getDanmuInfo` 校验非零错误码与空 token、`AuthReply` 校验 `code == 0` 后才置为 `Connected`、修复 `t=0` 抢跑心跳改为 30s 正常周期 + 75s 静默死连接看门狗、支持 `host_list` 多节点轮换容灾、过滤空 `cookie_override` 避免误覆盖已登录态，并将 `LiveRoomManager` 与 `EventBus` 广播缓冲从 `512` 扩容至 `2048`（溢出打印告警）。
+6. **修复后真机端到端 100% 召回率复测通过（房间 `6154037`「Asaki大人」）**
+   - **已登录模式（65s，跨 2 轮心跳）**：FireflyStage 实收 56 条弹幕，与独立参考客户端稳态窗口比对 **48 / 48（100.0% 召回率）**，`realUid=56`、`zeroUid=0`、`masked=0`、`medal=51`、`guard=12`、`LOG_IN_NOTICE=0`。
+   - **未登录匿名模式（42s，自动拉取 `buvid3`）**：召回率由修复前 **24.0% 提升至 100.0%（14 / 14）**，并在第 30.3 秒准确捕获 `LOG_IN_NOTICE` 弹出引导登录提示。
+   - Rust 单元测试扩充至 **35 / 35 通过（0 警告）**，并同步重打本地 Windows x64 Release 安装包。

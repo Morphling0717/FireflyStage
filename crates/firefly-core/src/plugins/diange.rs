@@ -12,6 +12,30 @@ pub struct ParsedRequestCommand {
     pub explicit_video_command: bool,
 }
 
+/// Stable per-user identity key for cooldowns and per-user queue limits.
+/// Prevents masked anonymous Bilibili viewers (`uid == "0"`) from all colliding on a single key.
+pub fn user_tracking_key(user: &LiveUser) -> String {
+    if !user.uid.is_empty() && user.uid != "0" {
+        user.uid.clone()
+    } else {
+        format!("anon:{}", user.name)
+    }
+}
+
+/// Split command head & keyword on the first whitespace or ASCII/fullwidth colon (`:` / `：`).
+fn split_command_head(trimmed: &str) -> Option<(&str, &str)> {
+    let idx = trimmed.find(|c: char| c.is_whitespace() || c == ':' || c == '：')?;
+    let head = trimmed[..idx].trim();
+    let rest = trimmed[idx..]
+        .trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：')
+        .trim();
+    if head.is_empty() || rest.is_empty() {
+        None
+    } else {
+        Some((head, rest))
+    }
+}
+
 /// Parse danmaku text into a structured song / video request command.
 pub fn parse_request_command(cfg: &DiangeConfig, raw_text: &str) -> Option<ParsedRequestCommand> {
     if !cfg.enabled {
@@ -22,12 +46,7 @@ pub fn parse_request_command(cfg: &DiangeConfig, raw_text: &str) -> Option<Parse
         return None;
     }
 
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let head = parts.next()?.trim();
-    let keyword = parts.next()?.trim();
-    if head.is_empty() || keyword.is_empty() {
-        return None;
-    }
+    let (head, keyword) = split_command_head(trimmed)?;
 
     // 1. Explicit video stage command (e.g. `点视频 BV...` or `点视频 鬼畜关键词`)
     if cfg.video_commands.split('|').any(|c| c.trim() == head) {
@@ -124,10 +143,12 @@ pub fn check_pre_search_limits(
         return Err(format!("点歌队列已满（上限 {} 首）", cfg.queue_max));
     }
 
+    let user_key = user_tracking_key(user);
+
     if cfg.user_max > 0 && !user.is_admin {
         let count = queue
             .iter()
-            .filter(|q| !q.is_idle && q.requester.uid == user.uid)
+            .filter(|q| !q.is_idle && user_tracking_key(&q.requester) == user_key)
             .count();
         if count >= cfg.user_max {
             return Err(format!("{} 队列中已有 {} 首，达到单人上限", user.name, count));
@@ -135,7 +156,7 @@ pub fn check_pre_search_limits(
     }
 
     if cfg.cooldown_secs > 0 && !user.is_admin {
-        if let Some(&last_ts) = cooldowns.get(&user.uid) {
+        if let Some(&last_ts) = cooldowns.get(&user_key) {
             let elapsed = now_secs - last_ts;
             if elapsed < cfg.cooldown_secs as i64 {
                 let remain = cfg.cooldown_secs as i64 - elapsed;
@@ -286,6 +307,39 @@ mod tests {
         let r3 = parse_request_command(&cfg, "点q歌 晴天").unwrap();
         assert_eq!(r3.sources, vec!["qq"]);
         assert_eq!(r3.keyword, "晴天");
+
+        // Colon separators (fullwidth & ASCII)
+        let r4 = parse_request_command(&cfg, "点歌：稻香").unwrap();
+        assert_eq!(r4.keyword, "稻香");
+        let r5 = parse_request_command(&cfg, "点视频:BV1GJ411x7h7").unwrap();
+        assert_eq!(r5.keyword, "BV1GJ411x7h7");
+        assert!(r5.explicit_video_command);
+    }
+
+    #[test]
+    fn masked_zero_uid_users_do_not_collide_on_cooldown() {
+        let mut cfg = DiangeConfig::default();
+        cfg.cooldown_secs = 60;
+        let u_a = LiveUser {
+            uid: "0".into(),
+            name: "张***".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let u_b = LiveUser {
+            uid: "0".into(),
+            name: "李***".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let mut cooldowns = HashMap::new();
+        cooldowns.insert(user_tracking_key(&u_a), 1000);
+        // Same masked user is still in cooldown
+        assert!(check_pre_search_limits(&cfg, &u_a, "夜曲", &[], &[], &cooldowns, 1010).is_err());
+        // Different masked user is NOT blocked by u_a's cooldown
+        assert!(check_pre_search_limits(&cfg, &u_b, "晴天", &[], &[], &cooldowns, 1010).is_ok());
     }
 
     #[test]

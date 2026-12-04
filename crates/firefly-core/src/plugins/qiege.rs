@@ -37,14 +37,20 @@ pub fn evaluate_skip_command(
         };
     }
 
-    if cfg.allow_requester && current_requester_uid == Some(user.uid.as_str()) {
+    let has_real_uid = !user.uid.is_empty() && user.uid != "0";
+    if cfg.allow_requester && has_real_uid && current_requester_uid == Some(user.uid.as_str()) {
         return SkipDecision::SkipNow {
             reason: format!("点播人 {} 主动切歌", user.name),
         };
     }
 
     if cfg.vote_skip_threshold > 0 {
-        voters.insert(user.uid.clone());
+        let voter_key = if has_real_uid {
+            user.uid.clone()
+        } else {
+            format!("anon:{}", user.name)
+        };
+        voters.insert(voter_key);
         let count = voters.len();
         if count >= cfg.vote_skip_threshold {
             return SkipDecision::SkipNow {

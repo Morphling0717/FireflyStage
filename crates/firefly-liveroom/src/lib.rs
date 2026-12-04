@@ -159,6 +159,12 @@ pub enum LiveRoomEvent {
     Gift(GiftEvent),
     GuardBuy(GuardEvent),
     SuperChat(SuperChatEvent),
+    LoginNotice {
+        #[serde(default)]
+        slot_id: String,
+        room_id: u64,
+        message: String,
+    },
     StatusChanged {
         #[serde(default)]
         slot_id: String,
@@ -189,7 +195,7 @@ impl Default for LiveRoomManager {
 
 impl LiveRoomManager {
     pub fn new() -> Self {
-        let (tx, _) = broadcast::channel(512);
+        let (tx, _) = broadcast::channel(2048);
         Self {
             tx,
             slots: HashMap::new(),
@@ -230,7 +236,9 @@ impl LiveRoomManager {
                 bilibili::BilibiliRoomTarget {
                     slot_id: slot_id.clone(),
                     room_id,
-                    cookie: cookie_override.or(default_cookie),
+                    cookie: cookie_override
+                        .filter(|s| !s.trim().is_empty())
+                        .or(default_cookie),
                 },
                 self.tx.clone(),
                 stop_rx,

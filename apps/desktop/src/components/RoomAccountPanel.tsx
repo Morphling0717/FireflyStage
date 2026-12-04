@@ -222,27 +222,34 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
 
         {/* Add Room Form */}
         {roomMode === "direct" ? (
-          <div className="mt-4 flex flex-wrap items-center gap-3">
-            <input
-              value={roomInput}
-              onChange={(e) => setRoomInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
-              placeholder="输入 B站直播间号（支持短号，可多次添加）"
-              className="w-72 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
-            />
-            <input
-              value={roomLabel}
-              onChange={(e) => setRoomLabel(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
-              placeholder="备注名称（可选，如 主直播间 / 联动房）"
-              className="w-56 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
-            />
-            <button
-              onClick={addAndConnectRoom}
-              className="inline-flex items-center gap-1.5 rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:from-amber-200"
-            >
-              <Plus className="h-4 w-4" /> 添加并连接
-            </button>
+          <div className="mt-4 space-y-2">
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                value={roomInput}
+                onChange={(e) => setRoomInput(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
+                placeholder="输入 B站直播间号（支持短号，可多次添加）"
+                className="w-72 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
+              />
+              <input
+                value={roomLabel}
+                onChange={(e) => setRoomLabel(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
+                placeholder="备注名称（可选，如 主直播间 / 联动房）"
+                className="w-56 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
+              />
+              <button
+                onClick={addAndConnectRoom}
+                className="inline-flex items-center gap-1.5 rounded-2xl bg-gradient-to-r from-amber-300 to-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:from-amber-200"
+              >
+                <Plus className="h-4 w-4" /> 添加并连接
+              </button>
+            </div>
+            {statuses.length > 0 && !statuses.find((s) => s.provider === "bilibili-video")?.logged_in && (
+              <p className="text-[11px] text-amber-200/80">
+                提示：当前尚未登录 B站账号，直连模式可完整接收全部弹幕，但 30 秒后 B站会对观众昵称/UID 脱敏；在下方扫码登录「B站视频 / BV号」即可自动升级为完整实名弹幕。
+              </p>
+            )}
           </div>
         ) : (
           <div className="mt-4 space-y-3 rounded-2xl border border-sky-400/20 bg-sky-950/15 p-4">
