@@ -163,13 +163,49 @@ fn mid_regex() -> &'static Regex {
 fn song_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"y\.qq\.com/n/ryqq/songDetail/([0-9A-Za-z]{14})").expect("valid qq url regex")
+        Regex::new(r"y\.qq\.com/(?:n/ryqq(?:_v2)?/songDetail/|[^#\s]*?song\.html[^#\s]*?[?&]songmid=)([0-9A-Za-z]{14})")
+            .expect("valid qq url regex")
     })
 }
 
-fn playlist_url_regex() -> &'static Regex {
+fn playlist_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"ryqq/playlist/(\d+)").expect("valid qq playlist regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"y\.qq\.com/(?:n/)?(?:ryqq(?:_v2)?/playlist|yqq/(?:playsquare|playlist))/(\d+)")
+            .expect("valid qq playlist path regex")
+    })
+}
+
+fn playlist_query_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"y\.qq\.com/[^\s]*?(?:taoge|playlist)(?:\.html|/index\.html)?[^\s]*?[?&](?:id|tid|disstid)=(\d+)")
+            .expect("valid qq playlist query regex")
+    })
+}
+
+fn playlist_tid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"y\.qq\.com/[^\s]*?[?&](?:disstid|tid)=(\d{5,})")
+            .expect("valid qq playlist tid regex")
+    })
+}
+
+fn toplist_url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"y\.qq\.com/(?:n/ryqq(?:_v2)?/toplist/|[^\s]*?toplist\.html[^\s]*?[?&]id=)(\d+)")
+            .expect("valid qq toplist regex")
+    })
+}
+
+fn qq_html_diss_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#""(?:disstid|diss_id|tid)"\s*:\s*"?(\d{6,})"?"#)
+            .expect("valid qq html diss regex")
+    })
 }
 
 fn ptui_cb_regex() -> &'static Regex {
@@ -1168,6 +1204,222 @@ impl QQMusicProvider {
         }
     }
 
+    fn current_cookie_header(&self) -> Option<String> {
+        let cred = self.cred.read().clone();
+        if !cred.is_valid() {
+            return None;
+        }
+        let lt = cred.formatted_login_type();
+        Some(format!(
+            "uin={}; qqmusic_key={}; qm_keyst={}; tmeLoginType={lt}",
+            cred.uin, cred.music_key, cred.music_key
+        ))
+    }
+
+    fn parse_playlist_song(&self, info: &serde_json::Value) -> Option<MediaInfo> {
+        let mid = info["mid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["songmid"].as_str().filter(|s| !s.is_empty()))?;
+        let title = info["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["name"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| info["songname"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let (artist, artists) = Self::parse_singers(&info["singer"]);
+        let album_mid = info["album"]["mid"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["albummid"].as_str())
+            .unwrap_or_default();
+        let album = info["album"]["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["album"]["name"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| info["albumname"].as_str())
+            .unwrap_or_default()
+            .to_string();
+        let duration_secs = info["interval"]
+            .as_u64()
+            .or_else(|| info["interval"].as_str().and_then(|s| s.parse().ok()));
+
+        Some(MediaInfo {
+            title,
+            artist,
+            artists,
+            album,
+            cover: Self::album_cover(album_mid),
+            duration_secs,
+            media_kind: MediaKind::Audio,
+            meta: MediaMeta::new(self.name(), mid),
+        })
+    }
+
+    async fn fetch_toplist(&self, top_id: i64, meta: &MediaMeta) -> Result<Playlist> {
+        let param = serde_json::json!({
+            "topId": top_id,
+            "offset": 0,
+            "num": 200,
+            "period": "",
+        });
+        let data = match self
+            .api_request("musicToplist.ToplistInfoServer", "GetDetail", param.clone())
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let mut req = self
+                    .client
+                    .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                    .header("Referer", "https://y.qq.com/")
+                    .header("Content-Type", "application/json")
+                    .json(&serde_json::json!({
+                        "comm": { "ct": 24, "cv": 0 },
+                        "req": {
+                            "module": "musicToplist.ToplistInfoServer",
+                            "method": "GetDetail",
+                            "param": param,
+                        }
+                    }));
+                if let Some(ck) = self.current_cookie_header() {
+                    req = req.header("Cookie", ck);
+                }
+                let json: serde_json::Value = req.send().await?.json().await?;
+                json["req"].clone()
+            }
+        };
+
+        let title = data["data"]["data"]["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("QQ音乐排行榜")
+            .to_string();
+        let mut medias = Vec::new();
+        if let Some(list) = data["data"]["songInfoList"].as_array() {
+            for info in list {
+                if let Some(m) = self.parse_playlist_song(info) {
+                    medias.push(m);
+                }
+            }
+        }
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到 QQ 音乐排行榜({top_id})曲目"),
+            });
+        }
+        Ok(Playlist {
+            title,
+            medias,
+            meta: meta.clone(),
+        })
+    }
+
+    async fn fetch_playlist_musicu_uniform(&self, disstid: i64) -> Result<(String, Vec<MediaInfo>)> {
+        let mut title = format!("QQ歌单 {disstid}");
+        let mut medias = Vec::new();
+        let cookie = self.current_cookie_header();
+
+        for page in 0..20usize {
+            let mut req = self
+                .client
+                .post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .header("Referer", "https://y.qq.com/")
+                .header("Content-Type", "application/json")
+                .json(&serde_json::json!({
+                    "comm": { "ct": 24, "cv": 0 },
+                    "req": {
+                        "module": "music.srfDissInfo.aiDissInfo",
+                        "method": "uniform_get_Dissinfo",
+                        "param": {
+                            "disstid": disstid,
+                            "enc_host_uin": "",
+                            "tag": 1,
+                            "userinfo": 1,
+                            "song_begin": page * 100,
+                            "song_num": 100,
+                        }
+                    }
+                }));
+            if let Some(ck) = cookie.as_deref() {
+                req = req.header("Cookie", ck);
+            }
+            let json: serde_json::Value = req.send().await?.json().await?;
+            let inner = &json["req"];
+            if inner["code"].as_i64().unwrap_or(-1) != 0 {
+                break;
+            }
+            if inner["data"]["code"].as_i64().unwrap_or(0) != 0 {
+                break;
+            }
+            if page == 0 {
+                if let Some(t) = inner["data"]["dirinfo"]["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    title = t.to_string();
+                }
+            }
+            let total = inner["data"]["total_song_num"].as_u64().unwrap_or(0) as usize;
+            let Some(list) = inner["data"]["songlist"].as_array() else {
+                break;
+            };
+            if list.is_empty() {
+                break;
+            }
+            for info in list {
+                if let Some(m) = self.parse_playlist_song(info) {
+                    medias.push(m);
+                }
+            }
+            if (total > 0 && medias.len() >= total) || list.len() < 100 {
+                break;
+            }
+        }
+        Ok((title, medias))
+    }
+
+    async fn fetch_playlist_legacy_fcg(&self, disstid: i64) -> Result<(String, Vec<MediaInfo>)> {
+        let mut req = self
+            .client
+            .get("https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg")
+            .header("Referer", "https://y.qq.com/")
+            .query(&[
+                ("type", "1"),
+                ("json", "1"),
+                ("utf8", "1"),
+                ("onlysong", "0"),
+                ("new_format", "1"),
+                ("disstid", &disstid.to_string()),
+                ("format", "json"),
+                ("inCharset", "utf8"),
+                ("outCharset", "utf-8"),
+                ("platform", "yqq.json"),
+                ("needNewCode", "0"),
+            ]);
+        if let Some(ck) = self.current_cookie_header() {
+            req = req.header("Cookie", ck);
+        }
+        let json: serde_json::Value = req.send().await?.json().await?;
+        let cd = &json["cdlist"][0];
+        let title = cd["dissname"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("QQ歌单 {disstid}"));
+        let mut medias = Vec::new();
+        if let Some(list) = cd["songlist"].as_array() {
+            for info in list {
+                if let Some(m) = self.parse_playlist_song(info) {
+                    medias.push(m);
+                }
+            }
+        }
+        Ok((title, medias))
+    }
+
     fn decode_lyric_field(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1415,22 +1667,87 @@ impl MediaProvider for QQMusicProvider {
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
         let trimmed = input.trim();
-        if let Some(cap) = playlist_url_regex().captures(trimmed) {
+        if let Some(cap) = toplist_url_regex().captures(trimmed) {
+            return Some(MediaMeta::new(
+                self.name(),
+                format!("toplist_{}", cap.get(1)?.as_str()),
+            ));
+        }
+        if let Some(cap) = playlist_path_regex().captures(trimmed) {
+            return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
+        }
+        if let Some(cap) = playlist_query_regex().captures(trimmed) {
+            return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
+        }
+        if let Some(cap) = playlist_tid_regex().captures(trimmed) {
             return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
         }
         None
     }
 
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
+        }
+        let Some(url) = crate::extract_first_http_url(input) else {
+            return Ok(None);
+        };
+        let lower = url.to_ascii_lowercase();
+        if !lower.contains("y.qq.com") && !lower.contains("url.cn") {
+            return Ok(None);
+        }
+
+        let resp = match self
+            .client
+            .get(&url)
+            .header("Referer", "https://y.qq.com/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::debug!(%url, %err, "Failed to follow QQ Music share link");
+                return Ok(None);
+            }
+        };
+
+        let final_url = resp.url().as_str().to_string();
+        if let Some(meta) = self.match_playlist(&final_url) {
+            return Ok(Some(meta));
+        }
+
+        if let Ok(html) = resp.text().await {
+            if let Some(meta) = self.match_playlist(&html) {
+                return Ok(Some(meta));
+            }
+            if let Some(cap) = qq_html_diss_regex().captures(&html) {
+                if let Some(id) = cap.get(1) {
+                    return Ok(Some(MediaMeta::new(self.name(), id.as_str())));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
+        if let Some(top_str) = meta.identifier.strip_prefix("toplist_") {
+            let top_id: i64 = top_str
+                .parse()
+                .map_err(|_| MiaosicError::InvalidIdentifier(meta.identifier.clone()))?;
+            return self.fetch_toplist(top_id, meta).await;
+        }
+
         let disstid: i64 = meta
             .identifier
             .parse()
             .map_err(|_| MiaosicError::InvalidIdentifier(meta.identifier.clone()))?;
         let mut medias = Vec::new();
         let mut title = format!("QQ歌单 {}", meta.identifier);
+        let mut primary_err: Option<String> = None;
 
-        for page in 1..=10 {
-            let data = self
+        // Tier 1: Signed CgiGetDiss (works for both public playlists and logged-in user's own playlists)
+        for page in 1..=20 {
+            let data = match self
                 .api_request(
                     "music.srfDissInfo.DissInfo",
                     "CgiGetDiss",
@@ -1445,46 +1762,81 @@ impl MediaProvider for QQMusicProvider {
                         "onlysonglist": 0,
                     }),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    primary_err = Some(err.to_string());
+                    break;
+                }
+            };
+
+            let inner_code = data["data"]["code"].as_i64().unwrap_or(0);
+            if inner_code != 0 {
+                primary_err = Some(format!(
+                    "CgiGetDiss data.code={inner_code}: {}",
+                    data["data"]["msg"].as_str().unwrap_or_default()
+                ));
+                break;
+            }
 
             if page == 1 {
-                if let Some(t) = data["data"]["dirinfo"]["title"].as_str() {
-                    if !t.is_empty() {
-                        title = t.to_string();
-                    }
+                if let Some(t) = data["data"]["dirinfo"]["title"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| data["data"]["dirinfo"]["dissname"].as_str().filter(|s| !s.is_empty()))
+                {
+                    title = t.to_string();
                 }
             }
 
             let total = data["data"]["total_song_num"].as_u64().unwrap_or(0) as usize;
-            if let Some(list) = data["data"]["songlist"].as_array() {
-                if list.is_empty() {
-                    break;
-                }
-                for info in list {
-                    let mid = info["mid"].as_str().unwrap_or_default();
-                    if mid.is_empty() {
-                        continue;
-                    }
-                    let (artist, artists) = Self::parse_singers(&info["singer"]);
-                    let album_mid = info["album"]["mid"].as_str().unwrap_or_default();
-                    medias.push(MediaInfo {
-                        title: info["title"].as_str().unwrap_or_default().to_string(),
-                        artist,
-                        artists,
-                        album: info["album"]["title"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string(),
-                        cover: Self::album_cover(album_mid),
-                        duration_secs: info["interval"].as_u64(),
-                        media_kind: MediaKind::Audio,
-                        meta: MediaMeta::new(self.name(), mid),
-                    });
-                }
-            }
-            if medias.len() >= total {
+            let Some(list) = data["data"]["songlist"].as_array() else {
+                break;
+            };
+            if list.is_empty() {
                 break;
             }
+            for info in list {
+                if let Some(m) = self.parse_playlist_song(info) {
+                    medias.push(m);
+                }
+            }
+            if (total > 0 && medias.len() >= total) || list.len() < 100 {
+                break;
+            }
+        }
+
+        // Tier 2: Unsigned musicu.fcg uniform_get_Dissinfo fallback
+        if medias.is_empty() {
+            if let Ok((t, m)) = self.fetch_playlist_musicu_uniform(disstid).await {
+                if !m.is_empty() {
+                    title = t;
+                    medias = m;
+                }
+            }
+        }
+
+        // Tier 3: Legacy c.y.qq.com fcg_ucc_getcdinfo_byids_cp.fcg fallback
+        if medias.is_empty() {
+            if let Ok((t, m)) = self.fetch_playlist_legacy_fcg(disstid).await {
+                if !m.is_empty() {
+                    title = t;
+                    medias = m;
+                }
+            }
+        }
+
+        if medias.is_empty() {
+            let detail = primary_err
+                .map(|e| format!("（{e}）"))
+                .unwrap_or_default();
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!(
+                    "未能获取 QQ 音乐歌单 {disstid} 的曲目，请确认歌单已设为公开或先在账号管理中登录 QQ 音乐{detail}"
+                ),
+            });
         }
 
         Ok(Playlist {
@@ -1681,10 +2033,38 @@ mod tests {
             "0039MnYb0qxYhV"
         );
         assert_eq!(
-            p.match_playlist("https://y.qq.com/n/ryqq/playlist/8804215843")
+            p.match_media("https://y.qq.com/n/ryqq_v2/songDetail/0039MnYb0qxYhV")
                 .unwrap()
                 .identifier,
-            "8804215843"
+            "0039MnYb0qxYhV"
+        );
+        for url in [
+            "https://y.qq.com/n/ryqq/playlist/8804215843",
+            "https://y.qq.com/n/ryqq_v2/playlist/8804215843",
+            "https://y.qq.com/n/yqq/playsquare/8804215843.html",
+            "https://y.qq.com/n/yqq/playlist/8804215843.html",
+            "https://i.y.qq.com/n2/m/share/details/taoge.html?ADTAG=qfshare&id=8804215843&platform=11",
+            "https://i2.y.qq.com/n3/other/pages/details/playlist.html?id=8804215843&redirect_from=node_v2",
+            "https://y.qq.com/w/taoge.html?tid=8804215843",
+            "分享主播的歌单「晚安」https://y.qq.com/n/ryqq_v2/playlist/8804215843 @QQ音乐",
+        ] {
+            assert_eq!(
+                p.match_playlist(url).unwrap_or_else(|| panic!("must match {url}")).identifier,
+                "8804215843",
+                "failed URL: {url}"
+            );
+        }
+        assert_eq!(
+            p.match_playlist("https://y.qq.com/n/ryqq_v2/toplist/26")
+                .unwrap()
+                .identifier,
+            "toplist_26"
+        );
+        assert_eq!(
+            p.match_playlist("https://i.y.qq.com/n2/m/share/details/toplist.html?id=26")
+                .unwrap()
+                .identifier,
+            "toplist_26"
         );
     }
 }

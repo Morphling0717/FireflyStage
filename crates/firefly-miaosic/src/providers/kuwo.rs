@@ -391,7 +391,8 @@ fn kuwo_song_url_regex() -> &'static Regex {
 fn kuwo_playlist_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"kuwo\.cn/playlist(?:_detail)?/(\d+)").expect("valid kuwo playlist regex")
+        Regex::new(r"kuwo\.cn/(?:(?:[^?#\s]*/)?playlist(?:_detail)?/(\d+)|[^#\s]*?[?&]pid=(\d+))")
+            .expect("valid kuwo playlist regex")
     })
 }
 
@@ -1227,52 +1228,102 @@ impl MediaProvider for KuwoProvider {
     }
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
-        if let Some(cap) = kuwo_playlist_regex().captures(input.trim()) {
-            return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
+        let cap = kuwo_playlist_regex().captures(input.trim())?;
+        let id = cap.get(1).or_else(|| cap.get(2))?.as_str();
+        Some(MediaMeta::new(self.name(), id))
+    }
+
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
         }
-        None
+        let Some(url) = crate::extract_first_http_url(input) else {
+            return Ok(None);
+        };
+        if !url.to_ascii_lowercase().contains("kuwo.cn") {
+            return Ok(None);
+        }
+        let resp = match self
+            .client
+            .get(&url)
+            .header("Referer", "https://www.kuwo.cn/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        let final_url = resp.url().as_str().to_string();
+        if let Some(meta) = self.match_playlist(&final_url) {
+            return Ok(Some(meta));
+        }
+        if let Ok(html) = resp.text().await {
+            if let Some(meta) = self.match_playlist(&html) {
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
     }
 
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
         let (cookie, _) = self.current_web_auth();
-        let json: serde_json::Value = self
-            .client
-            .get("http://nplserver.kuwo.cn/pl.svc")
-            .header("Cookie", &cookie)
-            .query(&[
-                ("op", "getlistinfo"),
-                ("pid", &meta.identifier),
-                ("pn", "0"),
-                ("rn", "100"),
-                ("encode", "utf8"),
-                ("keyset", "pl2012"),
-                ("identity", "kuwo"),
-                ("pcmp4", "1"),
-                ("vipver", "1"),
-                ("newver", "1"),
-            ])
-            .send()
-            .await?
-            .json()
-            .await?;
-
-        let title = json["title"]
-            .as_str()
-            .or_else(|| json["name"].as_str())
-            .or_else(|| json["listname"].as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("酷我歌单")
-            .to_string();
-
+        let mut title = format!("酷我歌单 {}", meta.identifier);
         let mut medias = Vec::new();
-        if let Some(list) = json["musiclist"].as_array() {
+
+        for page in 0..10usize {
+            let pn = page.to_string();
+            let json: serde_json::Value = self
+                .client
+                .get("http://nplserver.kuwo.cn/pl.svc")
+                .header("Cookie", &cookie)
+                .query(&[
+                    ("op", "getlistinfo"),
+                    ("pid", meta.identifier.as_str()),
+                    ("pn", pn.as_str()),
+                    ("rn", "100"),
+                    ("encode", "utf8"),
+                    ("keyset", "pl2012"),
+                    ("identity", "kuwo"),
+                    ("pcmp4", "1"),
+                    ("vipver", "1"),
+                    ("newver", "1"),
+                ])
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            if page == 0 {
+                if let Some(t) = json["title"]
+                    .as_str()
+                    .or_else(|| json["name"].as_str())
+                    .or_else(|| json["listname"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    title = decode_basic_html_entities(t);
+                }
+            }
+
+            let total = json["total"]
+                .as_u64()
+                .or_else(|| json["total"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0) as usize;
+
+            let Some(list) = json["musiclist"].as_array() else {
+                break;
+            };
+            if list.is_empty() {
+                break;
+            }
             for item in list {
-                let raw_id = item["id"]
+                let id_owned = item["id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| item["musicrid"].as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| item["id"].as_i64().map(|n| n.to_string()))
+                    .or_else(|| item["musicrid"].as_str().map(|s| s.to_string()))
                     .unwrap_or_default();
-                let rid = raw_id.strip_prefix("MUSIC_").unwrap_or(raw_id);
+                let rid = id_owned.strip_prefix("MUSIC_").unwrap_or(&id_owned);
                 if rid.is_empty() {
                     continue;
                 }
@@ -1297,6 +1348,9 @@ impl MediaProvider for KuwoProvider {
                 } else {
                     Picture::default()
                 };
+                let duration_secs = item["duration"]
+                    .as_u64()
+                    .or_else(|| item["duration"].as_str().and_then(|s| s.parse().ok()));
                 medias.push(MediaInfo {
                     title: decode_basic_html_entities(
                         item["name"]
@@ -1308,11 +1362,22 @@ impl MediaProvider for KuwoProvider {
                     artists: if artist.is_empty() { vec![] } else { vec![artist] },
                     album: decode_basic_html_entities(item["album"].as_str().unwrap_or_default()),
                     cover,
-                    duration_secs: item["duration"].as_u64(),
+                    duration_secs,
                     media_kind: MediaKind::Audio,
                     meta: MediaMeta::new(self.name(), rid),
                 });
             }
+
+            if (total > 0 && medias.len() >= total) || list.len() < 100 {
+                break;
+            }
+        }
+
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到酷我歌单({})曲目，请检查链接或歌单是否公开", meta.identifier),
+            });
         }
 
         Ok(Playlist {
@@ -1433,6 +1498,24 @@ mod tests {
         );
         assert_eq!(
             p.match_playlist("https://www.kuwo.cn/playlist_detail/1082685104")
+                .unwrap()
+                .identifier,
+            "1082685104"
+        );
+        assert_eq!(
+            p.match_playlist("https://m.kuwo.cn/newh5app/playlist_detail/1082685104")
+                .unwrap()
+                .identifier,
+            "1082685104"
+        );
+        assert_eq!(
+            p.match_playlist("https://h5app.kuwo.cn/m/playlist/1082685104?from=share")
+                .unwrap()
+                .identifier,
+            "1082685104"
+        );
+        assert_eq!(
+            p.match_playlist("https://m.kuwo.cn/share?pid=1082685104")
                 .unwrap()
                 .identifier,
             "1082685104"

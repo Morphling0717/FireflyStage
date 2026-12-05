@@ -1120,6 +1120,13 @@ impl FireflyEngine {
             .await
             .map_err(|e| anyhow!(e))?;
         let count = playlist.medias.len();
+        if count == 0 {
+            return Err(anyhow!(
+                "未能从该歌单获取到曲目（可能为私密歌单、空歌单或需要登录对应平台账号）"
+            ));
+        }
+        let stored_uri = firefly_miaosic::extract_first_http_url(trimmed_uri)
+            .unwrap_or_else(|| trimmed_uri.to_string());
         let new_items: Vec<QueueItem> = playlist
             .medias
             .into_iter()
@@ -1143,7 +1150,7 @@ impl FireflyEngine {
             if create_new {
                 let new_id = Uuid::new_v4().simple().to_string();
                 let mut sp = SavedPlaylist::new(new_id.clone(), playlist.title.clone(), new_items);
-                sp.source_uri = Some(trimmed_uri.to_string());
+                sp.source_uri = Some(stored_uri);
                 sp.auto_daily_sync = is_netease_daily;
                 sp.last_synced_date = Some(today);
                 sp.updated_at_ms = now_ms;
@@ -1159,7 +1166,7 @@ impl FireflyEngine {
                 if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == target_id) {
                     pl.items.extend(new_items);
                     if pl.source_uri.is_none() {
-                        pl.source_uri = Some(trimmed_uri.to_string());
+                        pl.source_uri = Some(stored_uri);
                     }
                     pl.last_synced_date = Some(today);
                     pl.updated_at_ms = now_ms;
@@ -1295,6 +1302,11 @@ impl FireflyEngine {
             .await
             .map_err(|e| anyhow!(e))?;
         let count = playlist.medias.len();
+        if count == 0 {
+            return Err(anyhow!(
+                "刷新同步未获取到任何曲目（已保留原有歌单内容，请检查来源链接或登录状态）"
+            ));
+        }
         let new_items: Vec<QueueItem> = playlist
             .medias
             .into_iter()

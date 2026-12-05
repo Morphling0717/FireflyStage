@@ -309,3 +309,20 @@
 7. **自动检测本地 OBS 进程 + OBS WebSocket v5 一键加源与刷新缓存（`crates/firefly-core/src/obs.rs`、`OverlayStudio.tsx`）**：
    - 零外部依赖通过 Win32 Toolhelp32 API 毫秒级检测本机已打开的 `obs64.exe` / `obs32.exe` 进程，并通过官方 OBS 28+ 内置 WebSocket v5（SHA-256 挑战-应答认证，连接信息持久化到 SQLite `obs_ws`）拉取场景列表与现有浏览器源；
    - 支持一键在选定 OBS 场景自动创建或更新「萤幕 · 点歌板」、「萤幕 · 独立视频源」（自动勾选 `reroute_audio` 通过 OBS 控制音频并按画布分辨率居中摆放）、「萤幕 · 独立歌词源」，以及一键远程触发全部萤幕源「刷新当前页面缓存」（`refreshnocache`），包含完整 Mock OBS WebSocket v5 端到端单元测试。
+
+
+### Milestone 9: 全平台歌单导入与短链解析全面修复（QQ音乐 / 网易云 / 酷狗 / 酷我 / 咪咕 / B站 / 本地目录）
+1. **统一异步短链解析与分享文案提取** (`crates/firefly-miaosic/src/lib.rs`)：
+   - 为 `MediaProvider` 新增异步 `resolve_playlist` 接口，并在 `MediaRegistry::match_and_fetch_playlist` 中采用「本地正则快速匹配 → 异步短链重定向与页面提取」双阶段解析，新增 `extract_first_http_url` 从带中文文案的分享剪贴板内容中精准提取干净链接。
+2. **QQ 音乐（腾讯）歌单导入核心修复** (`crates/firefly-miaosic/src/providers/qq.rs`)：
+   - 修复原正则仅匹配旧版 `ryqq/playlist/` 导致全部新版 QQ 音乐歌单无法识别的问题，现全面支持新版 Web `ryqq_v2/playlist/{id}`、旧版 `ryqq/playlist/` 与 `yqq/playsquare/`、移动端分享页 `i.y.qq.com/.../taoge.html?id=` / `i2.y.qq.com/.../playlist.html?id=`、`tid=`/`disstid=` 参数、App 分享短链 `c6.y.qq.com/base/fcgi-bin/u?__=...` / `c.y.qq.com/...` 以及排行榜 `toplist/{id}`；同步修复单曲 `ryqq_v2/songDetail/` 匹配。
+   - `get_playlist` 升级为三层容错拉取（`CgiGetDiss` 签名接口 20 页分页 → `musicu.fcg` `uniform_get_Dissinfo` → `fcg_ucc_getcdinfo_byids_cp.fcg` 兜底），并在全部返回空时明确报错，杜绝静默保存 0 首空歌单。
+3. **全平台歌单深度排查与修复**：
+   - **酷狗音乐** (`kugou.rs`)：新增支持网页版 `kugou.com/yy/special/single/{id}.html`、`m.kugou.com/plist/list/{id}`、`specialid=` 与 `t1.kugou.com` 分享短链（直连 `mobilecdn.kugou.com/api/v3/special/song` 分页拉取）；清理 `collection_` 接口曲目标题重复前缀。
+   - **酷我音乐** (`kuwo.rs`)：补全移动端 `m.kuwo.cn/newh5app/playlist_detail/{id}` 与 `?pid=` 匹配；修复上游 `duration` 为字符串导致时长全为 `None` 的解析问题，并补全超过 100 首的分页拉取（实测 573 首完整导入）。
+   - **网易云音乐** (`netease.rs`)：修复查询参数顺序限制（支持 `userid=...&id=...`）、新增 `discover/toplist?id=` 排行榜及 `163cn.tv` 短链解析。
+   - **咪咕音乐** (`migu.rs`)：新增 `c.migu.cn` 短链重定向解析与字符串 `totalCount` 兼容。
+   - **B站** (`bilivideo.rs`)：新增 `bilibili.com/medialist/detail/ml{id}` / `list/ml{id}` 收藏夹、UP 主视频列表 `type=series`（`x/series/archives`）、真实 `mid` 透传、自动合集/系列兜底以及 `b23.tv` 歌单短链展开。
+   - **本地目录** (`local.rs`)：自动剥离 Windows「复制文件地址」自带的首尾双引号。
+   - **核心持久化保护** (`crates/firefly-core/src/lib.rs`)：导入/刷新获取到 0 首时返回明确中文提示，不再写入空歌单或覆盖已有曲目；持久化保存干净 `source_uri` 以便一键刷新。
+4. **真机全平台校验**：新增 `live_verify_all_platform_playlists`，实测 QQ 音乐（Web v2 66首 / 移动分享 66首 / 热歌榜 200首 / 一键刷新 / 重启 SQLite 持久化）、网易云（200首）、酷我（573首含时长）、酷狗（网页 230首 + collection 230首）、咪咕（26首）、B站（合集 26首 + 收藏夹 429首）全部通过。

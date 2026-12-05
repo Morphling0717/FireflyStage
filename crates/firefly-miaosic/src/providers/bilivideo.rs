@@ -43,18 +43,36 @@ fn em_tag_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"</?em[^>]*>").expect("valid em regex"))
 }
 
-fn coll_regex() -> &'static Regex {
+fn coll_detail_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"space\.bilibili\.com/\d+/(?:channel/collectiondetail\?sid=|lists/)(\d+)")
-            .expect("valid coll regex")
+        Regex::new(r"space\.bilibili\.com/(\d+)/channel/collectiondetail[^#\s]*?[?&]sid=(\d+)")
+            .expect("valid coll detail regex")
+    })
+}
+
+fn series_detail_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"space\.bilibili\.com/(\d+)/channel/seriesdetail[^#\s]*?[?&]sid=(\d+)")
+            .expect("valid series detail regex")
+    })
+}
+
+fn space_lists_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"space\.bilibili\.com/(\d+)/lists/(\d+)").expect("valid space lists regex")
     })
 }
 
 fn fav_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"space\.bilibili\.com/\d+/favlist\?fid=(\d+)").expect("valid fav regex")
+        Regex::new(
+            r"(?:space\.bilibili\.com/\d+/favlist[^#\s]*?[?&]fid=(\d+)|bilibili\.com/(?:medialist/detail|list)/ml(\d+))",
+        )
+        .expect("valid fav regex")
     })
 }
 
@@ -651,29 +669,63 @@ impl MediaProvider for BilibiliVideoProvider {
     }
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
-        if let Some(cap) = coll_regex().captures(input) {
+        if let Some(cap) = series_detail_regex().captures(input) {
             return Some(MediaMeta::new(
                 self.name(),
-                format!("coll_{}", cap.get(1)?.as_str()),
+                format!("series_{}_{}", cap.get(1)?.as_str(), cap.get(2)?.as_str()),
             ));
         }
-        if let Some(cap) = fav_regex().captures(input) {
+        if let Some(cap) = coll_detail_regex().captures(input) {
             return Some(MediaMeta::new(
                 self.name(),
-                format!("fav_{}", cap.get(1)?.as_str()),
+                format!("coll_{}_{}", cap.get(1)?.as_str(), cap.get(2)?.as_str()),
             ));
+        }
+        if let Some(cap) = space_lists_regex().captures(input) {
+            let mid = cap.get(1)?.as_str();
+            let list_id = cap.get(2)?.as_str();
+            let prefix = if input.to_ascii_lowercase().contains("type=series") {
+                "series"
+            } else {
+                "coll"
+            };
+            return Some(MediaMeta::new(self.name(), format!("{prefix}_{mid}_{list_id}")));
+        }
+        if let Some(cap) = fav_regex().captures(input) {
+            let fid = cap.get(1).or_else(|| cap.get(2))?.as_str();
+            return Some(MediaMeta::new(self.name(), format!("fav_{fid}")));
         }
         None
     }
 
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
+        }
+        let Some(m) = b23_regex().find(input) else {
+            return Ok(None);
+        };
+        let resp = match self.no_redirect_client.get(m.as_str()).send().await {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
+            if let Ok(target) = loc.to_str() {
+                return Ok(self.match_playlist(target));
+            }
+        }
+        Ok(None)
+    }
+
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
         let cookie = self.current_cookie();
-        if let Some(season_id) = meta.identifier.strip_prefix("coll_") {
+        if let Some(rest) = meta.identifier.strip_prefix("coll_") {
+            let (mid, season_id) = rest.split_once('_').unwrap_or(("0", rest));
             let mut medias = Vec::new();
             let mut title = format!("Bilibili 合集 {season_id}");
             for page in 1..=20 {
                 let url = format!(
-                    "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid=0&season_id={season_id}&sort_reverse=false&page_num={page}&page_size=30"
+                    "https://api.bilibili.com/x/polymer/web-space/seasons_archives_list?mid={mid}&season_id={season_id}&sort_reverse=false&page_num={page}&page_size=30"
                 );
                 let json: serde_json::Value = self
                     .client
@@ -712,6 +764,99 @@ impl MediaProvider for BilibiliVideoProvider {
                         meta: MediaMeta::new(self.name(), bvid),
                     });
                 }
+                if archives.len() < 30 {
+                    break;
+                }
+            }
+
+            // Fallback: `/lists/{id}` without `?type=series` may actually be a Bilibili video series
+            if medias.is_empty() && mid != "0" {
+                let series_meta = MediaMeta::new(self.name(), format!("series_{mid}_{season_id}"));
+                if let Ok(pl) = self.get_playlist(&series_meta).await {
+                    if !pl.medias.is_empty() {
+                        return Ok(pl);
+                    }
+                }
+            }
+
+            if medias.is_empty() {
+                return Err(MiaosicError::ExternalApi {
+                    provider: self.name().into(),
+                    message: format!("未获取到 B站合集({season_id})视频，请检查链接是否有效"),
+                });
+            }
+            return Ok(Playlist {
+                title,
+                medias,
+                meta: meta.clone(),
+            });
+        }
+
+        if let Some(rest) = meta.identifier.strip_prefix("series_") {
+            let (mid, series_id) = rest
+                .split_once('_')
+                .ok_or_else(|| MiaosicError::InvalidIdentifier(meta.identifier.clone()))?;
+            let mut title = format!("Bilibili 视频列表 {series_id}");
+            if let Ok(resp) = self
+                .client
+                .get(format!("https://api.bilibili.com/x/series/series?series_id={series_id}"))
+                .header("Referer", "https://www.bilibili.com/")
+                .header("Cookie", &cookie)
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    if let Some(name) = json["data"]["meta"]["name"].as_str().filter(|s| !s.is_empty()) {
+                        title = name.to_string();
+                    }
+                }
+            }
+            let mut medias = Vec::new();
+            for page in 1..=20 {
+                let url = format!(
+                    "https://api.bilibili.com/x/series/archives?mid={mid}&series_id={series_id}&only_normal=true&sort=desc&pn={page}&ps=30"
+                );
+                let json: serde_json::Value = self
+                    .client
+                    .get(&url)
+                    .header("Referer", "https://www.bilibili.com/")
+                    .header("Cookie", &cookie)
+                    .send()
+                    .await?
+                    .json()
+                    .await?;
+                if json["code"].as_i64().unwrap_or(-1) != 0 {
+                    break;
+                }
+                let archives = match json["data"]["archives"].as_array() {
+                    Some(arr) if !arr.is_empty() => arr,
+                    _ => break,
+                };
+                for item in archives {
+                    let bvid = item["bvid"].as_str().unwrap_or_default().to_string();
+                    if bvid.is_empty() {
+                        continue;
+                    }
+                    medias.push(MediaInfo {
+                        title: item["title"].as_str().unwrap_or_default().to_string(),
+                        artist: "Bilibili".into(),
+                        artists: vec![],
+                        album: title.clone(),
+                        cover: Picture::from_url(item["pic"].as_str().unwrap_or_default()),
+                        duration_secs: item["duration"].as_u64(),
+                        media_kind: MediaKind::Video,
+                        meta: MediaMeta::new(self.name(), bvid),
+                    });
+                }
+                if archives.len() < 30 {
+                    break;
+                }
+            }
+            if medias.is_empty() {
+                return Err(MiaosicError::ExternalApi {
+                    provider: self.name().into(),
+                    message: format!("未获取到 B站视频列表({series_id})内容"),
+                });
             }
             return Ok(Playlist {
                 title,
@@ -772,6 +917,12 @@ impl MediaProvider for BilibiliVideoProvider {
                 if !json["data"]["has_more"].as_bool().unwrap_or(false) {
                     break;
                 }
+            }
+            if medias.is_empty() {
+                return Err(MiaosicError::ExternalApi {
+                    provider: self.name().into(),
+                    message: format!("未获取到 B站收藏夹({media_id})视频，请确认收藏夹已公开或先登录B站"),
+                });
             }
             return Ok(Playlist {
                 title,
@@ -1011,10 +1162,40 @@ mod tests {
             "fav_987654"
         );
         assert_eq!(
+            p.match_playlist("https://space.bilibili.com/12345/favlist?ftype=create&fid=987654")
+                .unwrap()
+                .identifier,
+            "fav_987654"
+        );
+        assert_eq!(
+            p.match_playlist("https://www.bilibili.com/medialist/detail/ml987654")
+                .unwrap()
+                .identifier,
+            "fav_987654"
+        );
+        assert_eq!(
+            p.match_playlist("https://www.bilibili.com/list/ml987654")
+                .unwrap()
+                .identifier,
+            "fav_987654"
+        );
+        assert_eq!(
             p.match_playlist("https://space.bilibili.com/12345/lists/555666")
                 .unwrap()
                 .identifier,
-            "coll_555666"
+            "coll_12345_555666"
+        );
+        assert_eq!(
+            p.match_playlist("https://space.bilibili.com/12345/lists/555666?type=series")
+                .unwrap()
+                .identifier,
+            "series_12345_555666"
+        );
+        assert_eq!(
+            p.match_playlist("https://space.bilibili.com/12345/channel/collectiondetail?sid=555666")
+                .unwrap()
+                .identifier,
+            "coll_12345_555666"
         );
     }
 }

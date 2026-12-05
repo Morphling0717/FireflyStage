@@ -416,3 +416,161 @@ async fn live_verify_user_feedback_batch() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== 全部用户反馈项真机验证通过 ==========");
 }
+
+#[tokio::test]
+#[ignore]
+async fn live_verify_all_platform_playlists() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "firefly_playlists_verify_{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    // Copy user's local DB (+WAL) read-only into isolated temp dir so we test with real QQ/NetEase/Kugou/Bilibili sessions
+    let user_data_dir = FireflyEngine::default_data_dir();
+    for fname in ["firefly.db", "firefly.db-wal", "firefly.db-shm"] {
+        let src = user_data_dir.join(fname);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, tmp_dir.join(fname));
+        }
+    }
+
+    let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init isolated FireflyEngine");
+    engine.set_muted(true);
+    engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+    let auths = engine.registry.list_auth_statuses().await;
+    println!("\n========== 账号登录态检查 ==========");
+    for a in &auths {
+        println!(
+            "  {} ({}): logged_in={}",
+            a.display_name, a.provider, a.logged_in
+        );
+    }
+
+    println!("\n========== 全平台歌单导入 + 持久化真机验证 ==========");
+    let cases: &[(&str, &str)] = &[
+        (
+            "QQ音乐 Web v2 (ryqq_v2)",
+            "分享歌单「测试」https://y.qq.com/n/ryqq_v2/playlist/7707261125 @QQ音乐",
+        ),
+        (
+            "QQ音乐 移动端分享链接 (taoge.html)",
+            "https://i.y.qq.com/n2/m/share/details/taoge.html?ADTAG=qfshare&id=7707261125",
+        ),
+        (
+            "QQ音乐 排行榜 (ryqq_v2/toplist)",
+            "https://y.qq.com/n/ryqq_v2/toplist/26",
+        ),
+        (
+            "网易云 排行榜 (toplist)",
+            "https://music.163.com/#/discover/toplist?id=3778678",
+        ),
+        (
+            "酷我 移动端分享链接 + 分页 + 时长",
+            "https://m.kuwo.cn/newh5app/playlist_detail/1082685104",
+        ),
+        (
+            "酷狗 网页歌单 (special/single)",
+            "https://www.kugou.com/yy/special/single/9277467.html",
+        ),
+        (
+            "酷狗 collection_id 歌单",
+            "collection_3_520032091_161_0",
+        ),
+        (
+            "咪咕 歌单 (v3/music/playlist)",
+            "https://music.migu.cn/v3/music/playlist/148328706",
+        ),
+        (
+            "B站 UP主合集 (space lists)",
+            "https://space.bilibili.com/946974/lists/2046621",
+        ),
+        (
+            "B站 收藏夹 (medialist/detail/ml)",
+            "https://www.bilibili.com/medialist/detail/ml50169648",
+        ),
+    ];
+
+    let mut qq_saved_id: Option<String> = None;
+    for (label, uri) in cases {
+        let before_ids: std::collections::HashSet<String> = engine
+            .snapshot()
+            .saved_playlists
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let res = engine.import_playlist_to(None, uri).await;
+        match res {
+            Ok(cnt) => {
+                assert!(cnt > 0, "{label} must import > 0 tracks");
+                let snap = engine.snapshot();
+                let created = snap
+                    .saved_playlists
+                    .iter()
+                    .find(|p| !before_ids.contains(&p.id))
+                    .expect("newly imported playlist must be present in snapshot");
+                let first = &created.items[0].media;
+                println!(
+                    "[OK] {label}: 《{}》 共 {} 首 | 首曲: {} - {} ({:?}s) | source_uri={:?}",
+                    created.name,
+                    cnt,
+                    first.title,
+                    first.artist,
+                    first.duration_secs,
+                    created.source_uri
+                );
+                if label.starts_with("QQ音乐 Web v2") {
+                    qq_saved_id = Some(created.id.clone());
+                    // Clean URL extraction check
+                    assert_eq!(
+                        created.source_uri.as_deref(),
+                        Some("https://y.qq.com/n/ryqq_v2/playlist/7707261125")
+                    );
+                }
+                if label.starts_with("酷我") {
+                    assert!(cnt > 100, "Kuwo playlist pagination should load > 100 songs, got {cnt}");
+                    assert!(
+                        first.duration_secs.unwrap_or(0) > 0,
+                        "Kuwo string duration must parse cleanly"
+                    );
+                }
+            }
+            Err(e) => {
+                panic!("[FAIL] {label} ({uri}): {e}");
+            }
+        }
+    }
+
+    // Verify refresh_playlist works on saved QQ playlist
+    let qq_id = qq_saved_id.expect("qq saved id");
+    let refreshed_cnt = engine
+        .refresh_playlist(&qq_id)
+        .await
+        .expect("refresh saved QQ playlist");
+    assert!(refreshed_cnt > 0);
+    println!("[OK] QQ 歌单一键刷新成功: {refreshed_cnt} 首");
+
+    // Verify SQLite persistence across full engine restart!
+    let count_before_restart = engine.snapshot().saved_playlists.len();
+    drop(engine);
+    let engine2 = FireflyEngine::new(Some(tmp_dir.clone())).expect("reopen FireflyEngine");
+    let snap2 = engine2.snapshot();
+    assert_eq!(snap2.saved_playlists.len(), count_before_restart);
+    let persisted_qq = snap2
+        .saved_playlists
+        .iter()
+        .find(|p| p.id == qq_id)
+        .expect("QQ playlist must persist across restart");
+    assert_eq!(persisted_qq.items.len(), refreshed_cnt);
+    println!(
+        "[OK] 重启后 SQLite 持久化校验通过：共 {} 个歌单，QQ歌单《{}》保留 {} 首曲目",
+        snap2.saved_playlists.len(),
+        persisted_qq.name,
+        persisted_qq.items.len()
+    );
+
+    drop(engine2);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("\n========== 全平台歌单导入真机验证 100% 通过 ==========");
+}

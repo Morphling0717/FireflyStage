@@ -416,6 +416,38 @@ impl MediaProvider for MiguProvider {
         None
     }
 
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
+        }
+        let Some(url) = crate::extract_first_http_url(input) else {
+            return Ok(None);
+        };
+        if !url.to_ascii_lowercase().contains("migu.cn") {
+            return Ok(None);
+        }
+        let resp = match self
+            .client
+            .get(&url)
+            .header("Referer", MIGU_REFERER)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        let final_url = resp.url().as_str().to_string();
+        if let Some(meta) = self.match_playlist(&final_url) {
+            return Ok(Some(meta));
+        }
+        if let Ok(html) = resp.text().await {
+            if let Some(meta) = self.match_playlist(&html) {
+                return Ok(Some(meta));
+            }
+        }
+        Ok(None)
+    }
+
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
         let cookie = self.cookie.read().clone();
         let mut title = format!("咪咕歌单 {}", meta.identifier);
@@ -467,10 +499,20 @@ impl MediaProvider for MiguProvider {
                     medias.push(m);
                 }
             }
-            let total = json["data"]["totalCount"].as_u64().unwrap_or(0) as usize;
+            let total = json["data"]["totalCount"]
+                .as_u64()
+                .or_else(|| json["data"]["totalCount"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0) as usize;
             if list.len() < 50 || (total > 0 && medias.len() >= total) {
                 break;
             }
+        }
+
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到咪咕歌单({})曲目，请检查链接是否正确", meta.identifier),
+            });
         }
 
         Ok(Playlist {

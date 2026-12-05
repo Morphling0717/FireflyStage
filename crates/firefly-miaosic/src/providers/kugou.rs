@@ -54,6 +54,29 @@ fn collection_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"collection_\d+_\d+_\d+_\d+").expect("valid coll regex"))
 }
 
+fn special_url_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"kugou\.com/(?:yy/special/single|plist/list)/(\d+)")
+            .expect("valid kugou special url regex")
+    })
+}
+
+fn special_query_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"kugou\.com/[^\s]*?[?&]specialid=(\d+)").expect("valid kugou specialid regex")
+    })
+}
+
+fn kugou_html_special_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#""(?:specialid|special_id)"\s*:\s*"?(\d+)"?"#)
+            .expect("valid kugou html specialid regex")
+    })
+}
+
 fn md5_hex(input: &str) -> String {
     let mut h = Md5::new();
     h.update(input.as_bytes());
@@ -329,6 +352,108 @@ impl KugouProvider {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
     }
+
+    async fn fetch_special_playlist(&self, special_id: &str, meta: &MediaMeta) -> Result<Playlist> {
+        let mut title = format!("酷狗歌单 {special_id}");
+        if let Ok(resp) = self
+            .client
+            .get("http://mobilecdn.kugou.com/api/v3/special/info")
+            .query(&[("specialid", special_id)])
+            .send()
+            .await
+        {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(name) = json["data"]["specialname"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    title = name.to_string();
+                }
+            }
+        }
+
+        let mut medias = Vec::new();
+        for page in 1..=15usize {
+            let page_str = page.to_string();
+            let json: serde_json::Value = self
+                .client
+                .get("http://mobilecdn.kugou.com/api/v3/special/song")
+                .query(&[
+                    ("specialid", special_id),
+                    ("page", page_str.as_str()),
+                    ("pagesize", "100"),
+                    ("plat", "0"),
+                    ("version", "9108"),
+                ])
+                .send()
+                .await?
+                .json()
+                .await?;
+
+            let total = json["data"]["total"].as_u64().unwrap_or(0) as usize;
+            let Some(list) = json["data"]["info"].as_array() else {
+                break;
+            };
+            if list.is_empty() {
+                break;
+            }
+            for s in list {
+                let hash = s["hash"].as_str().unwrap_or_default();
+                if hash.is_empty() {
+                    continue;
+                }
+                let filename = s["filename"].as_str().unwrap_or_default();
+                let (artist, song_title) = if let Some((a, t)) = filename.split_once(" - ") {
+                    (a.trim().to_string(), t.trim().to_string())
+                } else {
+                    (String::new(), filename.trim().to_string())
+                };
+                let artists = if artist.is_empty() {
+                    Vec::new()
+                } else {
+                    artist
+                        .split('、')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(|p| p.to_string())
+                        .collect()
+                };
+                let cover = s["trans_param"]["union_cover"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .replace("{size}", "240");
+                medias.push(MediaInfo {
+                    title: if song_title.is_empty() {
+                        s["remark"].as_str().unwrap_or_default().to_string()
+                    } else {
+                        song_title
+                    },
+                    artist,
+                    artists,
+                    album: s["album_name"].as_str().unwrap_or_default().to_string(),
+                    cover: Picture::from_url(cover),
+                    duration_secs: s["duration"].as_u64(),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new(self.name(), hash.to_lowercase()),
+                });
+            }
+            if (total > 0 && medias.len() >= total) || list.len() < 100 {
+                break;
+            }
+        }
+
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到酷狗歌单({special_id})曲目"),
+            });
+        }
+        Ok(Playlist {
+            title,
+            medias,
+            meta: meta.clone(),
+        })
+    }
 }
 
 #[async_trait]
@@ -562,10 +687,66 @@ impl MediaProvider for KugouProvider {
         if let Some(m) = collection_regex().find(input) {
             return Some(MediaMeta::new(self.name(), m.as_str()));
         }
+        if let Some(cap) = special_url_regex().captures(input) {
+            return Some(MediaMeta::new(
+                self.name(),
+                format!("special_{}", cap.get(1)?.as_str()),
+            ));
+        }
+        if let Some(cap) = special_query_regex().captures(input) {
+            return Some(MediaMeta::new(
+                self.name(),
+                format!("special_{}", cap.get(1)?.as_str()),
+            ));
+        }
         None
     }
 
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
+        }
+        let Some(url) = crate::extract_first_http_url(input) else {
+            return Ok(None);
+        };
+        if !url.to_ascii_lowercase().contains("kugou.com") {
+            return Ok(None);
+        }
+        let resp = match self
+            .client
+            .get(&url)
+            .header("Referer", "https://www.kugou.com/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        let final_url = resp.url().as_str().to_string();
+        if let Some(meta) = self.match_playlist(&final_url) {
+            return Ok(Some(meta));
+        }
+        if let Ok(html) = resp.text().await {
+            if let Some(meta) = self.match_playlist(&html) {
+                return Ok(Some(meta));
+            }
+            if let Some(cap) = kugou_html_special_regex().captures(&html) {
+                if let Some(id) = cap.get(1) {
+                    return Ok(Some(MediaMeta::new(
+                        self.name(),
+                        format!("special_{}", id.as_str()),
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
+        if let Some(special_id) = meta.identifier.strip_prefix("special_") {
+            return self.fetch_special_playlist(special_id, meta).await;
+        }
+
         let coll_id = self.resolve_collection_id(&meta.identifier).await?;
         let title = self
             .fetch_playlist_title(&coll_id)
@@ -625,8 +806,18 @@ impl MediaProvider for KugouProvider {
                     .as_str()
                     .unwrap_or_default()
                     .replace("{size}", "240");
+                let raw_name = s["name"].as_str().unwrap_or_default();
+                let clean_title = if let Some((_, song_part)) = raw_name.split_once(" - ") {
+                    if !artists.is_empty() && !song_part.trim().is_empty() {
+                        song_part.trim().to_string()
+                    } else {
+                        raw_name.to_string()
+                    }
+                } else {
+                    raw_name.to_string()
+                };
                 medias.push(MediaInfo {
-                    title: s["name"].as_str().unwrap_or_default().to_string(),
+                    title: clean_title,
                     artist: artists.join(", "),
                     artists,
                     album: s["albuminfo"]["name"]
@@ -642,6 +833,13 @@ impl MediaProvider for KugouProvider {
             if (page + 1) * 100 >= total {
                 break;
             }
+        }
+
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到酷狗歌单({coll_id})曲目，请检查链接或先扫码登录酷狗"),
+            });
         }
 
         Ok(Playlist {
@@ -956,6 +1154,24 @@ mod tests {
                 .unwrap()
                 .identifier,
             "collection_3_600319512_2_0"
+        );
+        assert_eq!(
+            k.match_playlist("https://www.kugou.com/yy/special/single/9277467.html")
+                .unwrap()
+                .identifier,
+            "special_9277467"
+        );
+        assert_eq!(
+            k.match_playlist("https://m.kugou.com/plist/list/9277467")
+                .unwrap()
+                .identifier,
+            "special_9277467"
+        );
+        assert_eq!(
+            k.match_playlist("https://m.kugou.com/share/zlist.html?specialid=9277467")
+                .unwrap()
+                .identifier,
+            "special_9277467"
         );
 
         let key = kugou_sign_key("1005", hash, "mid123", "0");

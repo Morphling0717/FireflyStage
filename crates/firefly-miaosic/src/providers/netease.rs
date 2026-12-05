@@ -49,7 +49,8 @@ fn song_url_regex() -> &'static Regex {
 fn playlist_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"music\.163\.com/.*playlist(?:\?id=|/)(\d+)").expect("valid playlist url regex")
+        Regex::new(r"music\.163\.com/.*(?:playlist|toplist)(?:/(\d+)|[^#\s]*?[?&]id=(\d+))")
+            .expect("valid playlist url regex")
     })
 }
 
@@ -469,9 +470,29 @@ impl MediaProvider for NeteaseProvider {
             return Some(MediaMeta::new(self.name(), "daily_recommend"));
         }
         if let Some(cap) = playlist_url_regex().captures(trimmed) {
-            return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
+            let id = cap.get(1).or_else(|| cap.get(2))?.as_str();
+            return Some(MediaMeta::new(self.name(), id));
         }
         None
+    }
+
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        if let Some(meta) = self.match_playlist(input) {
+            return Ok(Some(meta));
+        }
+        let Some(url) = crate::extract_first_http_url(input) else {
+            return Ok(None);
+        };
+        let lower = url.to_ascii_lowercase();
+        if !lower.contains("163cn.tv") && !lower.contains("music.163.com") {
+            return Ok(None);
+        }
+        let resp = match self.client.get(&url).send().await {
+            Ok(r) => r,
+            Err(_) => return Ok(None),
+        };
+        let final_url = resp.url().as_str().to_string();
+        Ok(self.match_playlist(&final_url))
     }
 
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
@@ -590,6 +611,13 @@ impl MediaProvider for NeteaseProvider {
                     });
                 }
             }
+        }
+
+        if medias.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!("未获取到网易云歌单({id})曲目，请确认歌单已公开或先登录网易云账号"),
+            });
         }
 
         Ok(Playlist {
@@ -792,6 +820,18 @@ mod tests {
                 .unwrap()
                 .identifier,
             "2382819181"
+        );
+        assert_eq!(
+            p.match_playlist("https://y.music.163.com/m/playlist?userid=95906480&id=2382819181")
+                .unwrap()
+                .identifier,
+            "2382819181"
+        );
+        assert_eq!(
+            p.match_playlist("https://music.163.com/#/discover/toplist?id=3778678")
+                .unwrap()
+                .identifier,
+            "3778678"
         );
     }
 }

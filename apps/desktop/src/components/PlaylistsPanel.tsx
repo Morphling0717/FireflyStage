@@ -328,7 +328,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
                 value={importUri}
                 onChange={(e) => setImportUri(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && handleImport()}
-                placeholder="粘贴歌单链接，例如 https://music.163.com/#/playlist?id=... 或每日推荐链接..."
+                placeholder="粘贴歌单链接或分享文案（支持网易云/日推、QQ音乐网页与短链、酷狗、酷我、咪咕、B站收藏夹/合集）..."
                 className="min-w-[220px] flex-1 rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 text-xs text-white outline-none focus:border-amber-300/45"
               />
               <button

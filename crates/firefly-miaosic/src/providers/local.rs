@@ -182,7 +182,8 @@ impl MediaProvider for LocalProvider {
     }
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
-        let p = Path::new(input.trim());
+        let cleaned = input.trim().trim_matches('"').trim_matches('\'').trim();
+        let p = Path::new(cleaned);
         if p.is_dir() {
             return Some(MediaMeta::new(self.name(), p.to_string_lossy().to_string()));
         }

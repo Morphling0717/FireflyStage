@@ -192,6 +192,12 @@ pub trait MediaProvider: Send + Sync {
         None
     }
 
+    /// Async playlist matcher allowing providers to expand short share links
+    /// (e.g. `c6.y.qq.com`, `163cn.tv`, `t1.kugou.com`, `b23.tv`, `c.migu.cn`).
+    async fn resolve_playlist(&self, input: &str) -> Result<Option<MediaMeta>> {
+        Ok(self.match_playlist(input))
+    }
+
     async fn get_playlist(&self, _meta: &MediaMeta) -> Result<Playlist> {
         Err(MiaosicError::NotSupported(self.name().to_string()))
     }
@@ -375,16 +381,29 @@ impl MediaRegistry {
     }
 
     pub async fn match_and_fetch_playlist(&self, uri: &str) -> Result<Playlist> {
+        let trimmed = uri.trim();
         let names = self.list_names();
-        for name in names {
-            if let Some(p) = self.get(&name) {
-                if let Some(meta) = p.match_playlist(uri) {
+
+        // Pass 1: fast offline regex/path match across all providers
+        for name in &names {
+            if let Some(p) = self.get(name) {
+                if let Some(meta) = p.match_playlist(trimmed) {
                     return p.get_playlist(&meta).await;
                 }
             }
         }
+
+        // Pass 2: async short-link expansion & share-page extraction
+        for name in &names {
+            if let Some(p) = self.get(name) {
+                if let Ok(Some(meta)) = p.resolve_playlist(trimmed).await {
+                    return p.get_playlist(&meta).await;
+                }
+            }
+        }
+
         Err(MiaosicError::InvalidIdentifier(format!(
-            "No provider matched playlist URL: {uri}"
+            "无法识别该歌单链接（支持网易云/日推、QQ音乐网页与短链、酷狗、酷我、咪咕、B站收藏夹/合集/视频列表、本地目录）: {trimmed}"
         )))
     }
 
@@ -408,5 +427,29 @@ impl MediaRegistry {
                 }
             }
         }
+    }
+}
+
+/// Extract the first `http://` or `https://` URL embedded in pasted share text,
+/// stripping trailing quotes, brackets, or CJK punctuation that often stick to the end.
+pub fn extract_first_http_url(input: &str) -> Option<String> {
+    let idx = input
+        .find("https://")
+        .or_else(|| input.find("http://"))?;
+    let slice = &input[idx..];
+    let end = slice
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '「' | '」' | '《' | '》' | '【' | '】' | '（' | '）' | '，' | '。' | '；' | '！' | '？'
+                )
+        })
+        .unwrap_or(slice.len());
+    let cleaned = slice[..end].trim_end_matches(&['.', ',', ';', ')', ']', '}', '!'][..]);
+    if cleaned.len() > "http://a.b".len() {
+        Some(cleaned.to_string())
+    } else {
+        None
     }
 }
