@@ -29,6 +29,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
   const [roomLabel, setRoomLabel] = useState("");
   const [roomInput, setRoomInput] = useState(snapshot.room_id ? String(snapshot.room_id) : "");
   const [roomAutoConn, setRoomAutoConn] = useState(true);
+  const [roomFormError, setRoomFormError] = useState<string | null>(null);
 
   // OpenBLive fields
   const [openCode, setOpenCode] = useState("");
@@ -91,11 +92,30 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
     }
   };
 
+  const parseRoomIdInput = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+    const urlMatch = trimmed.match(/live\.bilibili\.com\/(?:blanc\/|h5\/)?(\d+)/i);
+    if (urlMatch) {
+      const n = Number(urlMatch[1]);
+      return Number.isSafeInteger(n) && n > 0 ? n : null;
+    }
+    return null;
+  };
+
   const addAndConnectRoom = async () => {
+    setRoomFormError(null);
     const id = `room_${Date.now().toString(36)}`;
     if (roomMode === "direct") {
-      const rid = Number(roomInput.trim());
-      if (!Number.isFinite(rid) || rid <= 0) return;
+      const rid = parseRoomIdInput(roomInput);
+      if (!rid) {
+        setRoomFormError("请输入有效的 B站纯数字房间号，或直接粘贴 live.bilibili.com/房间号 链接");
+        return;
+      }
       const profile: SavedRoomProfile = {
         id,
         label: roomLabel.trim() || `直播间 ${rid}`,
@@ -112,7 +132,10 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
     } else {
       const code = openCode.trim();
       const appId = Number(openAppId.trim());
-      if (!code || !Number.isFinite(appId) || appId <= 0) return;
+      if (!code || !Number.isFinite(appId) || appId <= 0) {
+        setRoomFormError("请填写有效的主播身份码（code）和纯数字项目 App ID");
+        return;
+      }
       const profile: SavedRoomProfile = {
         id,
         label: roomLabel.trim() || `OpenBLive (${code.slice(0, 6)}…)`,
@@ -231,9 +254,12 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
             <div className="flex flex-wrap items-center gap-3">
               <input
                 value={roomInput}
-                onChange={(e) => setRoomInput(e.target.value)}
+                onChange={(e) => {
+                  setRoomInput(e.target.value);
+                  if (roomFormError) setRoomFormError(null);
+                }}
                 onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
-                placeholder="输入 B站直播间号（支持短号，可多次添加）"
+                placeholder="输入 B站直播间号或粘贴 live.bilibili.com 链接"
                 className="w-72 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
               />
               <input
@@ -250,6 +276,11 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                 <Plus className="h-4 w-4" /> 添加并连接
               </button>
             </div>
+            {roomFormError && (
+              <div className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
+                {roomFormError}
+              </div>
+            )}
             {statuses.length > 0 && !statuses.find((s) => s.provider === "bilibili-video")?.logged_in && (
               <p className="text-[11px] text-amber-200/80">
                 提示：当前尚未登录 B站账号，直连模式可完整接收全部弹幕，但 30 秒后 B站会对观众昵称/UID 脱敏；在下方扫码登录「B站视频 / BV号」即可自动升级为完整实名弹幕。

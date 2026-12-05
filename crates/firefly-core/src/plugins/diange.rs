@@ -117,6 +117,79 @@ pub fn parse_request_command_with_privilege(
     None
 }
 
+/// Parse viewer cancel / withdraw song request commands (e.g. `取消点歌`, `撤回点歌`, `取消点歌 晴天`, `取消点歌 2`).
+/// Returns `Some(None)` for bare command, `Some(Some(arg))` when an optional title/index argument is given.
+pub fn parse_cancel_command(cfg: &DiangeConfig, raw_text: &str) -> Option<Option<String>> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() || cfg.cancel_commands.trim().is_empty() {
+        return None;
+    }
+    let matches_cmd = |head: &str| {
+        cfg.cancel_commands
+            .split('|')
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .any(|c| c.eq_ignore_ascii_case(head))
+    };
+    if matches_cmd(trimmed) {
+        return Some(None);
+    }
+    if let Some((head, arg)) = split_command_head(trimmed) {
+        if matches_cmd(head) {
+            return Some(Some(arg.to_string()));
+        }
+    }
+    None
+}
+
+/// Remove a matching queued request for `user`.
+/// - Normal viewers can only withdraw their own queued requests (most recent by default, or matching `target_arg`).
+/// - Admins / Hosts / Developers can withdraw by 1-based queue index (`1..=len`) or title/requester keyword;
+///   with no argument, they withdraw their own most recent queued request to avoid accidental deletion of viewer songs.
+pub fn cancel_queued_request(
+    queue: &mut Vec<QueueItem>,
+    user: &LiveUser,
+    is_privileged: bool,
+    target_arg: Option<&str>,
+) -> Option<QueueItem> {
+    let user_key = user_tracking_key(user);
+    let can_cancel_others = is_privileged || user.is_admin || user.is_host_or_anchor();
+    let arg = target_arg.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(query) = arg {
+        if can_cancel_others {
+            if let Ok(one_based) = query.parse::<usize>() {
+                if one_based >= 1 && one_based <= queue.len() {
+                    return Some(queue.remove(one_based - 1));
+                }
+            }
+            let q_lower = query.to_lowercase();
+            if let Some(pos) = queue.iter().rposition(|item| {
+                !item.is_idle
+                    && (item.media.title.to_lowercase().contains(&q_lower)
+                        || item.requester.name.to_lowercase().contains(&q_lower))
+            }) {
+                return Some(queue.remove(pos));
+            }
+            return None;
+        }
+        let q_lower = query.to_lowercase();
+        if let Some(pos) = queue.iter().rposition(|item| {
+            !item.is_idle
+                && user_tracking_key(&item.requester) == user_key
+                && item.media.title.to_lowercase().contains(&q_lower)
+        }) {
+            return Some(queue.remove(pos));
+        }
+        return None;
+    }
+
+    let pos = queue
+        .iter()
+        .rposition(|item| !item.is_idle && user_tracking_key(&item.requester) == user_key)?;
+    Some(queue.remove(pos))
+}
+
 /// Validate viewer permission against DiangeConfig.
 pub fn check_permission(cfg: &DiangeConfig, user: &LiveUser) -> Result<(), String> {
     if user.is_host_or_anchor() {
@@ -188,6 +261,35 @@ pub fn check_pre_search_limits_with_sc(
     now_secs: i64,
     bypass_soft_limits: bool,
 ) -> Result<(), String> {
+    check_pre_search_limits_with_in_flight(
+        cfg,
+        user,
+        keyword,
+        queue,
+        blacklist,
+        cooldowns,
+        now_secs,
+        bypass_soft_limits,
+        0,
+        0,
+    )
+}
+
+/// Validate pre-search limits including currently in-flight concurrent searches so spam bursts
+/// cannot bypass `queue_max`, `user_max`, or `cooldown_secs`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_pre_search_limits_with_in_flight(
+    cfg: &DiangeConfig,
+    user: &LiveUser,
+    keyword: &str,
+    queue: &[QueueItem],
+    blacklist: &[BlacklistEntry],
+    cooldowns: &HashMap<String, i64>,
+    now_secs: i64,
+    bypass_soft_limits: bool,
+    in_flight_total: usize,
+    in_flight_for_user: usize,
+) -> Result<(), String> {
     // User UID blacklist (always enforced)
     if is_user_blacklisted(blacklist, &user.uid) {
         return Err(format!("用户 {} 在点歌黑名单中", user.name));
@@ -202,7 +304,7 @@ pub fn check_pre_search_limits_with_sc(
         return Ok(());
     }
 
-    if queue.len() >= cfg.queue_max {
+    if queue.len().saturating_add(in_flight_total) >= cfg.queue_max {
         return Err(format!("点歌队列已满（上限 {} 首）", cfg.queue_max));
     }
 
@@ -212,7 +314,8 @@ pub fn check_pre_search_limits_with_sc(
         let count = queue
             .iter()
             .filter(|q| !q.is_idle && user_tracking_key(&q.requester) == user_key)
-            .count();
+            .count()
+            .saturating_add(in_flight_for_user);
         if count >= cfg.user_max {
             return Err(format!("{} 队列中已有 {} 首，达到单人上限", user.name, count));
         }
@@ -752,5 +855,82 @@ mod tests {
                 "无牌1", "灰牌", "别家牌"
             ]
         );
+    }
+
+    #[test]
+    fn cancel_command_withdraws_own_request_and_respects_permissions() {
+        let cfg = DiangeConfig::default();
+        assert_eq!(parse_cancel_command(&cfg, "取消点歌"), Some(None));
+        assert_eq!(parse_cancel_command(&cfg, "撤回点歌"), Some(None));
+        assert_eq!(
+            parse_cancel_command(&cfg, "取消点歌 晴天"),
+            Some(Some("晴天".into()))
+        );
+        assert_eq!(
+            parse_cancel_command(&cfg, "撤回点歌：2"),
+            Some(Some("2".into()))
+        );
+        assert_eq!(parse_cancel_command(&cfg, "点歌 晴天"), None);
+
+        let viewer_a = LiveUser {
+            uid: "101".into(),
+            name: "观众A".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let viewer_b = LiveUser {
+            uid: "102".into(),
+            name: "观众B".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let admin = LiveUser {
+            uid: "201".into(),
+            name: "房管".into(),
+            is_anchor: false,
+            is_admin: true,
+            guard_level: 0,
+            medal: None,
+        };
+
+        let make = |title: &str, u: &LiveUser| {
+            QueueItem::new(
+                MediaInfo {
+                    title: title.into(),
+                    artist: "X".into(),
+                    artists: vec!["X".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(180),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new("netease", title),
+                },
+                u.clone(),
+                PlaybackMode::AudioOnly,
+                RequestPriority::Normal,
+                false,
+            )
+        };
+
+        let mut q = vec![
+            make("夜曲", &viewer_a),
+            make("晴天", &viewer_b),
+            make("稻香", &viewer_a),
+        ];
+
+        // Viewer A cannot cancel Viewer B's song
+        assert!(cancel_queued_request(&mut q, &viewer_a, false, Some("晴天")).is_none());
+        // Viewer A bare cancel withdraws their latest ("稻香"), keeping "夜曲"
+        let removed = cancel_queued_request(&mut q, &viewer_a, false, None).unwrap();
+        assert_eq!(removed.media.title, "稻香");
+        // Admin can cancel by 1-based queue index (#2 = "晴天")
+        let removed_by_admin = cancel_queued_request(&mut q, &admin, false, Some("2")).unwrap();
+        assert_eq!(removed_by_admin.media.title, "晴天");
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].media.title, "夜曲");
     }
 }

@@ -1,7 +1,10 @@
 mod commands;
+mod single_instance;
 mod smtc;
 
 use commands::AppState;
+use firefly_core::event::EngineEvent;
+use firefly_core::logging::DailyLogWriter;
 use firefly_core::FireflyEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,7 +33,17 @@ fn locate_overlay_dist_dir(app: &tauri::App) -> Option<PathBuf> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Enforce single running desktop instance (auto-restores existing tray window on duplicate launch)
+    let _single_instance = match single_instance::acquire_or_focus_existing() {
+        Some(guard) => guard,
+        None => return,
+    };
+
+    let logs_dir = FireflyEngine::default_data_dir().join("logs");
+    let log_writer = DailyLogWriter::new(logs_dir, 7);
     tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || log_writer.make_guard())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "firefly_core=info,firefly_server=info,firefly_liveroom=info,firefly_miaosic=info".into()),
@@ -49,6 +62,7 @@ pub fn run() {
             let server_engine = Arc::clone(&engine);
             let port = snap.config.server_port;
             let allow_lan = snap.config.allow_lan_remote;
+            let _ = std::fs::write(engine.data_dir().join("runtime_port"), port.to_string());
 
             tauri::async_runtime::spawn(async move {
                 firefly_server::spawn_server(server_engine, port, allow_lan, dist_dir);
@@ -60,6 +74,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 loop {
                     match ev_rx.recv().await {
+                        Ok(EngineEvent::FocusMainWindow) => {
+                            if let Some(w) = app_handle.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
                         Ok(ev) => {
                             let _ = app_handle.emit("firefly://event", &ev);
                         }
@@ -210,6 +231,10 @@ pub fn run() {
             commands::probe_obs,
             commands::inject_obs_sources,
             commands::refresh_obs_sources,
+            commands::export_backup,
+            commands::import_backup,
+            commands::open_logs_dir,
+            commands::open_data_dir,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FireflyStage desktop application");

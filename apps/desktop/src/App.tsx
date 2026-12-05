@@ -219,7 +219,7 @@ export const App: React.FC = () => {
                   <span className="rounded bg-amber-400/20 px-1.5 py-0.5 font-mono font-semibold text-amber-200">
                     UID: 8628183
                   </span>{" "}
-                  配置为调试诊断账号，发弹幕时默认具备全流程调试权限（含优先入队、切歌、弹幕调音量及跳过常规门禁限制；仅作用于本机点歌机规则，不修改 B站账号或系统，且不可添加其他账号）。主播可随时前往「规则与歌单」一键关闭并移除。
+                  配置为调试诊断账号，发弹幕时默认具备全流程调试权限（含优先入队、切歌、弹幕调音量及跳过常规门禁限制；仅作用于本机点歌机规则，不修改 B站账号或系统，且不可添加其他账号）。主播可随时前往「规则与引擎」一键关闭并移除。
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-2">

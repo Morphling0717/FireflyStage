@@ -7,6 +7,7 @@ import type {
   BlacklistEntry,
   BlacklistKind,
   EngineEvent,
+  FireflyBackupBundle,
   MediaInfo,
   MpvProbeResult,
   ObsInjectResult,
@@ -586,6 +587,30 @@ export const fireflyApi = {
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (isTauriRuntime()) return invoke<UpdateCheckResult>("check_for_updates");
     return apiJson<UpdateCheckResult>("/api/system/check_update");
+  },
+
+  async exportBackup(): Promise<FireflyBackupBundle> {
+    if (isTauriRuntime()) return invoke<FireflyBackupBundle>("export_backup");
+    return apiJson<FireflyBackupBundle>("/api/system/backup");
+  },
+
+  async importBackup(bundle: FireflyBackupBundle): Promise<string> {
+    if (isTauriRuntime()) return invoke<string>("import_backup", { bundle });
+    const data = await apiJson<{ message: string }>("/api/system/restore", {
+      method: "POST",
+      body: JSON.stringify(bundle),
+    });
+    return data.message;
+  },
+
+  async openLogsDir(): Promise<void> {
+    if (isTauriRuntime()) return invoke("open_logs_dir");
+    await apiJson("/api/system/open_logs_dir", { method: "POST" });
+  },
+
+  async openDataDir(): Promise<void> {
+    if (isTauriRuntime()) return invoke("open_data_dir");
+    await apiJson("/api/system/open_data_dir", { method: "POST" });
   },
 
   subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {

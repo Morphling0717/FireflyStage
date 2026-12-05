@@ -33,6 +33,7 @@ pub enum EngineEvent {
         position_secs: f64,
     },
     VideoPlaybackRateChanged(f32),
+    FocusMainWindow,
     Toast(ToastNotice),
 }
 

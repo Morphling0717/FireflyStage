@@ -94,6 +94,11 @@ export function buildCommandMarqueeItems(diange?: DiangeConfig, qiege?: QiegeCon
     items.push(minPrice > 0 ? `SC ≥¥${minPrice} 点歌插队` : "SC 点歌插队");
   }
 
+  const cancelCmd = firstCmd(diange.cancel_commands || "取消点歌|撤回点歌");
+  if (cancelCmd) {
+    items.push(cancelCmd);
+  }
+
   if (qiege?.enabled) {
     const skipCmd = firstCmd(qiege.commands);
     if (skipCmd) {

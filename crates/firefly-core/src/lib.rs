@@ -2,6 +2,7 @@ pub mod config;
 pub mod decoder;
 pub mod event;
 pub mod fonts;
+pub mod logging;
 pub mod loudness;
 pub mod model;
 pub mod mpv;
@@ -24,8 +25,8 @@ use firefly_miaosic::{
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
 };
 use model::{
-    BlacklistEntry, BlacklistKind, NowPlaying, PlaybackMode, PlayerStatus, QueueItem,
-    RequestPriority, SavedPlaylist, StageSnapshot, ToastNotice,
+    BlacklistEntry, BlacklistKind, FireflyBackupBundle, NowPlaying, PlaybackMode, PlayerStatus,
+    QueueItem, RequestPriority, SavedPlaylist, StageSnapshot, ToastNotice,
 };
 use mpv::MpvProbeResult;
 use parking_lot::{Mutex, RwLock};
@@ -43,9 +44,11 @@ use uuid::Uuid;
 
 /// In-memory registry mapping opaque proxy tokens to ordered upstream `MediaUrl` candidates
 /// (primary + backup CDN mirrors with Referer/Cookie headers).
+/// Uses FIFO ring eviction so long streams never wipe the currently active token.
 #[derive(Default)]
 pub struct MediaProxyStore {
     entries: DashMap<String, Vec<MediaUrl>>,
+    order: Mutex<VecDeque<String>>,
 }
 
 impl MediaProxyStore {
@@ -54,12 +57,15 @@ impl MediaProxyStore {
     }
 
     pub fn register_candidates(&self, candidates: Vec<MediaUrl>) -> String {
-        // Keep map bounded without nuking the current active token prematurely
-        if self.entries.len() > 64 {
-            self.entries.clear();
-        }
         let token = Uuid::new_v4().simple().to_string();
         self.entries.insert(token.clone(), candidates);
+        let mut order = self.order.lock();
+        order.push_back(token.clone());
+        while order.len() > 64 {
+            if let Some(oldest) = order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
         token
     }
 
@@ -93,6 +99,8 @@ fn quality_to_video_label(q: Quality) -> &'static str {
     }
 }
 
+const MAX_CONSECUTIVE_PLAY_ERRORS: u32 = 3;
+
 struct EngineState {
     config: AppConfig,
     status: PlayerStatus,
@@ -102,6 +110,13 @@ struct EngineState {
     idle_cursor: usize,
     last_idle_index: Option<usize>,
     duration_skip_triggered: bool,
+    /// Monotonic counter incremented on every `play_item` / `stop` to prevent stale async fetches from overwriting newer tracks.
+    play_generation: u64,
+    /// Consecutive playback errors counter; trips circuit breaker at `MAX_CONSECUTIVE_PLAY_ERRORS`.
+    consecutive_play_errors: u32,
+    /// Concurrent in-flight danmaku searches reserved before async lookup so spam bursts cannot bypass cooldown/limits.
+    in_flight_total: usize,
+    in_flight_by_user: HashMap<String, usize>,
     history: Vec<QueueItem>,
     blacklist: Vec<BlacklistEntry>,
     cooldowns: HashMap<String, i64>,
@@ -114,10 +129,57 @@ struct EngineState {
     last_update_check: Option<UpdateCheckResult>,
 }
 
+/// RAII guard releasing in-flight danmaku reservation (and rolling back reserved cooldown on search failure / rejection).
+struct DanmakuReservationGuard {
+    engine: Arc<FireflyEngine>,
+    user_key: String,
+    cooldown_reserved: bool,
+    prev_cooldown: Option<i64>,
+    committed: bool,
+}
+
+impl DanmakuReservationGuard {
+    fn commit(mut self) {
+        self.committed = true;
+        self.release_inner();
+    }
+
+    fn release_inner(&self) {
+        let mut st = self.engine.state.write();
+        st.in_flight_total = st.in_flight_total.saturating_sub(1);
+        if let Some(cnt) = st.in_flight_by_user.get_mut(&self.user_key) {
+            if *cnt <= 1 {
+                st.in_flight_by_user.remove(&self.user_key);
+            } else {
+                *cnt -= 1;
+            }
+        }
+        if self.cooldown_reserved && !self.committed {
+            match self.prev_cooldown {
+                Some(prev) => {
+                    st.cooldowns.insert(self.user_key.clone(), prev);
+                }
+                None => {
+                    st.cooldowns.remove(&self.user_key);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DanmakuReservationGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.release_inner();
+        }
+    }
+}
+
 pub struct FireflyEngine {
     pub registry: Arc<MediaRegistry>,
     pub proxy_store: Arc<MediaProxyStore>,
     pub events: EventBus,
+    data_dir: PathBuf,
     storage: Arc<Storage>,
     audio: Arc<AudioController>,
     liveroom: Mutex<LiveRoomManager>,
@@ -206,6 +268,7 @@ impl FireflyEngine {
             registry,
             proxy_store: Arc::new(MediaProxyStore::default()),
             events: EventBus::new(2048),
+            data_dir: base_dir,
             storage,
             audio,
             liveroom: Mutex::new(liveroom),
@@ -219,6 +282,10 @@ impl FireflyEngine {
                 idle_cursor: 0,
                 last_idle_index: None,
                 duration_skip_triggered: false,
+                play_generation: 0,
+                consecutive_play_errors: 0,
+                in_flight_total: 0,
+                in_flight_by_user: HashMap::new(),
                 history,
                 blacklist,
                 cooldowns: HashMap::new(),
@@ -351,8 +418,10 @@ impl FireflyEngine {
                             }
                             if exceeded_reason.is_some() {
                                 st.duration_skip_triggered = true;
+                                st.consecutive_play_errors = 0;
                             } else if changed.is_some() {
                                 st.status = PlayerStatus::Playing;
+                                st.consecutive_play_errors = 0;
                             }
                         }
                         if let Some(reason) = exceeded_reason {
@@ -393,22 +462,42 @@ impl FireflyEngine {
                         }
                     }
                     PlayerBackendEvent::Error { track_id, message } => {
-                        let should_skip = {
+                        let (should_skip, tripped_breaker, err_gen) = {
                             let mut st = engine.state.write();
                             let matches = st
                                 .now_playing
                                 .as_ref()
                                 .map(|np| np.item.id == track_id)
                                 .unwrap_or(false);
-                            if matches {
+                            if !matches {
+                                (false, false, st.play_generation)
+                            } else {
                                 st.status = PlayerStatus::Error;
+                                st.consecutive_play_errors = st.consecutive_play_errors.saturating_add(1);
+                                let tripped = st.consecutive_play_errors >= MAX_CONSECUTIVE_PLAY_ERRORS;
+                                (
+                                    st.config.play_next_on_error && !tripped,
+                                    tripped,
+                                    st.play_generation,
+                                )
                             }
-                            matches && st.config.play_next_on_error
                         };
                         engine.emit_toast("error", "播放出错", message);
-                        if should_skip {
+                        if tripped_breaker {
+                            engine.emit_toast(
+                                "warning",
+                                "连续播放失败已暂停自动切歌",
+                                format!(
+                                    "连续 {} 首曲目播放出错，已熔断自动切歌以避免刷屏，请检查网络或平台登录态后手动继续",
+                                    MAX_CONSECUTIVE_PLAY_ERRORS
+                                ),
+                            );
+                            engine.publish_full_snapshot();
+                        } else if should_skip {
                             tokio::time::sleep(Duration::from_millis(600)).await;
-                            let _ = engine.play_next().await;
+                            if engine.is_current_generation(err_gen) {
+                                let _ = engine.play_next_internal(true).await;
+                            }
                         }
                     }
                 }
@@ -515,6 +604,14 @@ impl FireflyEngine {
                             timestamp_ms: sc.timestamp_ms,
                             sc_price_cny: Some(sc.price_cny),
                         };
+                        {
+                            let mut st = engine.state.write();
+                            if st.recent_danmaku.len() >= 100 {
+                                st.recent_danmaku.pop_front();
+                            }
+                            st.recent_danmaku.push_back(dm.clone());
+                        }
+                        engine.events.publish(EngineEvent::DanmakuReceived(dm.clone()));
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
                             eng.handle_danmaku(dm).await;
@@ -539,6 +636,22 @@ impl FireflyEngine {
                 }
             }
         });
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.clone()
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    pub fn request_focus_main_window(&self) {
+        self.events.publish(EngineEvent::FocusMainWindow);
+    }
+
+    fn is_current_generation(&self, gen: u64) -> bool {
+        self.state.read().play_generation == gen
     }
 
     pub fn emit_toast(&self, level: &str, title: impl Into<String>, detail: impl Into<String>) {
@@ -770,6 +883,39 @@ impl FireflyEngine {
             qiege::SkipDecision::Ignored => {}
         }
 
+        // 1.5 Check viewer cancel / withdraw queued request (`取消点歌` / `撤回点歌`)
+        let cancel_parsed = {
+            let st = self.state.read();
+            diange::parse_cancel_command(&st.config.diange, &dm.text)
+        };
+        if let Some(target_arg) = cancel_parsed {
+            let removed = {
+                let mut st = self.state.write();
+                diange::cancel_queued_request(
+                    &mut st.queue,
+                    &effective_user,
+                    is_privileged,
+                    target_arg.as_deref(),
+                )
+            };
+            if let Some(item) = removed {
+                self.persist_queue();
+                self.publish_full_snapshot();
+                self.emit_toast(
+                    "info",
+                    "已撤回点歌",
+                    format!("{} 撤回了队列中的《{}》", dm.user.name, item.media.title),
+                );
+            } else {
+                self.emit_toast(
+                    "warning",
+                    "未找到可撤回曲目",
+                    format!("{} 在待播队列中没有匹配的待播曲目", dm.user.name),
+                );
+            }
+            return;
+        }
+
         // 2. Check song / video request (`点歌`, `点视频`, `点w歌`, `点q歌`, `点b歌`, `点l歌`)
         let parsed = {
             let st = self.state.read();
@@ -784,44 +930,77 @@ impl FireflyEngine {
         }
 
         let sc_price_cny = dm.sc_price_cny;
-        let (qualifying_sc_price, sc_bypass_limits) = {
-            let st = self.state.read();
-            let qual = if diange::is_qualifying_sc(&st.config.diange, sc_price_cny) {
+        let user_key = diange::user_tracking_key(&effective_user);
+        let now_secs = chrono::Utc::now().timestamp();
+
+        // Atomically validate limits & reserve in-flight slot + cooldown BEFORE async search
+        // so rapid spam bursts from the same viewer cannot concurrently bypass cooldown or `user_max`.
+        let reservation = {
+            let mut st = self.state.write();
+            let qualifying = if diange::is_qualifying_sc(&st.config.diange, sc_price_cny) {
                 sc_price_cny
             } else {
                 None
             };
-            (qual, qual.is_some() && st.config.diange.sc_bypass_limits)
-        };
+            let sc_bypass = qualifying.is_some() && st.config.diange.sc_bypass_limits;
 
-        let now_secs = chrono::Utc::now().timestamp();
-        let pre_check = if is_privileged {
-            Ok(())
-        } else {
-            let st = self.state.read();
-            let perm_ok = if sc_bypass_limits {
+            let pre_check = if is_privileged {
                 Ok(())
             } else {
-                diange::check_permission(&st.config.diange, &effective_user)
+                let perm_ok = if sc_bypass {
+                    Ok(())
+                } else {
+                    diange::check_permission(&st.config.diange, &effective_user)
+                };
+                let in_flight_user = st.in_flight_by_user.get(&user_key).copied().unwrap_or(0);
+                perm_ok.and_then(|_| {
+                    diange::check_pre_search_limits_with_in_flight(
+                        &st.config.diange,
+                        &effective_user,
+                        &cmd.keyword,
+                        &st.queue,
+                        &st.blacklist,
+                        &st.cooldowns,
+                        now_secs,
+                        sc_bypass,
+                        st.in_flight_total,
+                        in_flight_user,
+                    )
+                })
             };
-            perm_ok.and_then(|_| {
-                diange::check_pre_search_limits_with_sc(
-                    &st.config.diange,
-                    &effective_user,
-                    &cmd.keyword,
-                    &st.queue,
-                    &st.blacklist,
-                    &st.cooldowns,
-                    now_secs,
-                    sc_bypass_limits,
-                )
-            })
+
+            match pre_check {
+                Ok(()) => {
+                    st.in_flight_total = st.in_flight_total.saturating_add(1);
+                    *st.in_flight_by_user.entry(user_key.clone()).or_insert(0) += 1;
+                    let reserve_cd = !is_privileged && !sc_bypass;
+                    let prev_cd = if reserve_cd {
+                        st.cooldowns.insert(user_key.clone(), now_secs)
+                    } else {
+                        None
+                    };
+                    Ok((
+                        qualifying,
+                        DanmakuReservationGuard {
+                            engine: Arc::clone(self),
+                            user_key: user_key.clone(),
+                            cooldown_reserved: reserve_cd,
+                            prev_cooldown: prev_cd,
+                            committed: false,
+                        },
+                    ))
+                }
+                Err(reason) => Err(reason),
+            }
         };
 
-        if let Err(reason) = pre_check {
-            self.emit_toast("warning", "点播拦截", reason);
-            return;
-        }
+        let (qualifying_sc_price, reservation_guard) = match reservation {
+            Ok(pair) => pair,
+            Err(reason) => {
+                self.emit_toast("warning", "点播拦截", reason);
+                return;
+            }
+        };
 
         let auto_mode = self.state.read().config.diange.effective_auto_play_mode();
         let manual_only = auto_mode == AutoPlayMode::ManualAll;
@@ -930,106 +1109,156 @@ impl FireflyEngine {
             PlaybackMode::AudioOnly
         };
 
-        // Post-search checks (title/BV blacklist, dedupe with SC promotion, max duration; bypassed for privileged UIDs)
-        let post_check = if is_privileged {
-            Ok(())
-        } else {
-            let st = self.state.read();
-            let now_id = st
-                .now_playing
-                .as_ref()
-                .map(|np| np.item.media.meta.id());
-            diange::check_post_search_rules_with_sc(
-                &st.config.diange,
-                &media,
-                desired_mode,
-                &st.queue,
-                now_id.as_deref(),
-                &st.blacklist,
-                qualifying_sc_price,
-            )
+        // Atomically re-verify post-search rules (closing concurrent duplicate-song races!) and enqueue.
+        let enqueue_result: std::result::Result<(QueueItem, bool, usize, bool), String> = {
+            let mut st = self.state.write();
+            if !is_privileged {
+                let now_id = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| np.item.media.meta.id());
+                if let Err(reason) = diange::check_post_search_rules_with_sc(
+                    &st.config.diange,
+                    &media,
+                    desired_mode,
+                    &st.queue,
+                    now_id.as_deref(),
+                    &st.blacklist,
+                    qualifying_sc_price,
+                ) {
+                    Err(reason)
+                } else {
+                    let prio = diange::compute_priority_full(
+                        &st.config.diange,
+                        &effective_user,
+                        is_privileged,
+                        sc_price_cny,
+                    );
+                    let sc_sort_by_price = st.config.diange.sc_sort_by_price;
+                    let sc_skip_current = qualifying_sc_price.is_some()
+                        && st.config.diange.sc_skip_current_playing;
+
+                    let effective_mode = st.config.diange.effective_auto_play_mode();
+                    let defer_this_item = effective_mode == AutoPlayMode::ManualAll
+                        || (effective_mode == AutoPlayMode::AudioOnlyAuto
+                            && media.media_kind == MediaKind::Video);
+
+                    let target_id = media.meta.id();
+                    let promoted_existing =
+                        if qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
+                            st.queue
+                                .iter()
+                                .position(|q| {
+                                    q.media.meta.id() == target_id
+                                        && (q.priority < prio
+                                            || (q.priority == RequestPriority::Gift
+                                                && prio == RequestPriority::Gift
+                                                && sc_sort_by_price
+                                                && qualifying_sc_price.unwrap_or(0)
+                                                    > q.sc_price_cny.unwrap_or(0)))
+                                })
+                                .map(|idx| {
+                                    let mut existing = st.queue.remove(idx);
+                                    existing.priority = prio;
+                                    existing.sc_price_cny = qualifying_sc_price;
+                                    existing.requester = effective_user.clone();
+                                    existing.playback_mode = desired_mode;
+                                    existing
+                                })
+                        } else {
+                            None
+                        };
+                    let was_promoted = promoted_existing.is_some();
+
+                    let mut item = promoted_existing.unwrap_or_else(|| {
+                        QueueItem::new(
+                            media.clone(),
+                            effective_user.clone(),
+                            desired_mode,
+                            prio,
+                            false,
+                        )
+                    });
+                    if qualifying_sc_price.is_some() {
+                        item.sc_price_cny = qualifying_sc_price;
+                    }
+
+                    let is_idle_now = !defer_this_item
+                        && (sc_skip_current
+                            || st.status == PlayerStatus::Idle
+                            || (st.config.diange.skip_idle_on_request
+                                && st
+                                    .now_playing
+                                    .as_ref()
+                                    .map(|np| np.item.is_idle)
+                                    .unwrap_or(false)));
+
+                    if is_idle_now {
+                        Ok((item, true, 0usize, was_promoted))
+                    } else {
+                        let pos = diange::insert_with_priority_and_sc(
+                            &mut st.queue,
+                            item.clone(),
+                            sc_sort_by_price,
+                        );
+                        Ok((item, false, pos, was_promoted))
+                    }
+                }
+            } else {
+                let prio = diange::compute_priority_full(
+                    &st.config.diange,
+                    &effective_user,
+                    is_privileged,
+                    sc_price_cny,
+                );
+                let sc_sort_by_price = st.config.diange.sc_sort_by_price;
+                let sc_skip_current = qualifying_sc_price.is_some()
+                    && st.config.diange.sc_skip_current_playing;
+                let effective_mode = st.config.diange.effective_auto_play_mode();
+                let defer_this_item = effective_mode == AutoPlayMode::ManualAll
+                    || (effective_mode == AutoPlayMode::AudioOnlyAuto
+                        && media.media_kind == MediaKind::Video);
+                let mut item = QueueItem::new(
+                    media.clone(),
+                    effective_user.clone(),
+                    desired_mode,
+                    prio,
+                    false,
+                );
+                if qualifying_sc_price.is_some() {
+                    item.sc_price_cny = qualifying_sc_price;
+                }
+                let is_idle_now = !defer_this_item
+                    && (sc_skip_current
+                        || st.status == PlayerStatus::Idle
+                        || (st.config.diange.skip_idle_on_request
+                            && st
+                                .now_playing
+                                .as_ref()
+                                .map(|np| np.item.is_idle)
+                                .unwrap_or(false)));
+                if is_idle_now {
+                    Ok((item, true, 0usize, false))
+                } else {
+                    let pos = diange::insert_with_priority_and_sc(
+                        &mut st.queue,
+                        item.clone(),
+                        sc_sort_by_price,
+                    );
+                    Ok((item, false, pos, false))
+                }
+            }
         };
 
-        if let Err(reason) = post_check {
-            self.emit_toast("warning", "点播拦截", reason);
-            return;
-        }
-
-        let (item, should_play_immediately, inserted_pos, was_sc_promoted) = {
-            let mut st = self.state.write();
-            if !is_privileged && !sc_bypass_limits {
-                st.cooldowns
-                    .insert(diange::user_tracking_key(&effective_user), now_secs);
+        let (item, should_play_immediately, inserted_pos, was_sc_promoted) = match enqueue_result {
+            Ok(tuple) => {
+                reservation_guard.commit();
+                tuple
             }
-            let prio = diange::compute_priority_full(
-                &st.config.diange,
-                &effective_user,
-                is_privileged,
-                sc_price_cny,
-            );
-            let sc_sort_by_price = st.config.diange.sc_sort_by_price;
-            let sc_skip_current = qualifying_sc_price.is_some()
-                && st.config.diange.sc_skip_current_playing;
-
-            let effective_mode = st.config.diange.effective_auto_play_mode();
-            let defer_this_item = effective_mode == AutoPlayMode::ManualAll
-                || (effective_mode == AutoPlayMode::AudioOnlyAuto
-                    && media.media_kind == MediaKind::Video);
-
-            // If this qualifying SC requests a track already sitting lower in the queue,
-            // upgrade & promote that existing track cleanly instead of duplicating or rejecting!
-            let target_id = media.meta.id();
-            let promoted_existing = if qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
-                st.queue
-                    .iter()
-                    .position(|q| {
-                        q.media.meta.id() == target_id
-                            && (q.priority < prio
-                                || (q.priority == RequestPriority::Gift
-                                    && prio == RequestPriority::Gift
-                                    && sc_sort_by_price
-                                    && qualifying_sc_price.unwrap_or(0)
-                                        > q.sc_price_cny.unwrap_or(0)))
-                    })
-                    .map(|idx| {
-                        let mut existing = st.queue.remove(idx);
-                        existing.priority = prio;
-                        existing.sc_price_cny = qualifying_sc_price;
-                        existing.requester = effective_user.clone();
-                        existing.playback_mode = desired_mode;
-                        existing
-                    })
-            } else {
-                None
-            };
-            let was_promoted = promoted_existing.is_some();
-
-            let mut item = promoted_existing.unwrap_or_else(|| {
-                QueueItem::new(media.clone(), effective_user.clone(), desired_mode, prio, false)
-            });
-            if qualifying_sc_price.is_some() {
-                item.sc_price_cny = qualifying_sc_price;
-            }
-
-            let is_idle_now = !defer_this_item
-                && (sc_skip_current
-                    || st.status == PlayerStatus::Idle
-                    || (st.config.diange.skip_idle_on_request
-                        && st
-                            .now_playing
-                            .as_ref()
-                            .map(|np| np.item.is_idle)
-                            .unwrap_or(false)));
-
-            if is_idle_now {
-                (item, true, 0usize, was_promoted)
-            } else {
-                let pos = diange::insert_with_priority_and_sc(
-                    &mut st.queue,
-                    item.clone(),
-                    sc_sort_by_price,
-                );
-                (item, false, pos, was_promoted)
+            Err(reason) => {
+                drop(reservation_guard);
+                self.emit_toast("warning", "点播拦截", reason);
+                return;
             }
         };
 
@@ -1618,18 +1847,15 @@ impl FireflyEngine {
     }
 
     /// Play a specific QueueItem right now, automatically coordinating AudioOnly vs VideoStage!
+    /// Uses a monotonic `play_generation` token so rapid manual skips or concurrent track starts
+    /// never let a slow stale network fetch overwrite or abort a newer track.
     pub async fn play_item(self: &Arc<Self>, mut item: QueueItem) -> Result<()> {
         self.audio.stop();
 
-        // Refresh metadata if missing cover/duration (e.g. from search results)
-        if item.media.duration_secs.is_none() || !item.media.cover.exists() {
-            if let Ok(full) = self.registry.get_media_info(&item.media.meta).await {
-                item.media = full;
-            }
-        }
-
-        let (effective_mode, server_port, volume, muted, loudness_cfg, video_quality_pref) = {
+        let (my_gen, effective_mode, server_port, volume, muted, loudness_cfg, video_quality_pref) = {
             let mut st = self.state.write();
+            st.play_generation = st.play_generation.wrapping_add(1);
+            let gen = st.play_generation;
             st.vote_skip_voters.clear();
             st.duration_skip_triggered = false;
             st.status = PlayerStatus::Loading;
@@ -1657,6 +1883,7 @@ impl FireflyEngine {
                 lyric_trans: None,
             });
             (
+                gen,
                 eff,
                 st.config.server_port,
                 st.config.volume,
@@ -1667,6 +1894,29 @@ impl FireflyEngine {
         };
         self.persist_queue();
         self.publish_full_snapshot();
+
+        // Refresh metadata if missing cover/duration (e.g. from search results)
+        if item.media.duration_secs.is_none() || !item.media.cover.exists() {
+            if let Ok(full) = self.registry.get_media_info(&item.media.meta).await {
+                if !self.is_current_generation(my_gen) {
+                    return Ok(());
+                }
+                item.media = full;
+                let mut st = self.state.write();
+                if st.play_generation == my_gen {
+                    if let Some(np) = st.now_playing.as_mut() {
+                        np.item.media = item.media.clone();
+                        if let Some(d) = item.media.duration_secs {
+                            np.duration_secs = d as f64;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !self.is_current_generation(my_gen) {
+            return Ok(());
+        }
 
         let prefer_video = effective_mode == PlaybackMode::VideoStage;
         let quality = if prefer_video {
@@ -1683,13 +1933,19 @@ impl FireflyEngine {
             Ok(u) if !u.is_empty() => u,
             Ok(_) => {
                 return self
-                    .handle_play_failure(&item, "未获取到可播放的媒体链接".into())
+                    .handle_play_failure(&item, my_gen, "未获取到可播放的媒体链接".into())
                     .await;
             }
             Err(e) => {
-                return self.handle_play_failure(&item, e.to_string()).await;
+                return self
+                    .handle_play_failure(&item, my_gen, e.to_string())
+                    .await;
             }
         };
+
+        if !self.is_current_generation(my_gen) {
+            return Ok(());
+        }
 
         let chosen = urls[0].clone();
         let lyrics = self
@@ -1698,9 +1954,16 @@ impl FireflyEngine {
             .await
             .unwrap_or_default();
 
+        if !self.is_current_generation(my_gen) {
+            return Ok(());
+        }
+
         // Record play history
         {
             let mut st = self.state.write();
+            if st.play_generation != my_gen {
+                return Ok(());
+            }
             st.history.insert(0, item.clone());
             if st.history.len() > 50 {
                 st.history.truncate(50);
@@ -1723,7 +1986,11 @@ impl FireflyEngine {
             let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
             {
                 let mut st = self.state.write();
+                if st.play_generation != my_gen {
+                    return Ok(());
+                }
                 st.status = PlayerStatus::Playing;
+                st.consecutive_play_errors = 0;
                 if let Some(np) = st.now_playing.as_mut() {
                     np.stream_token = Some(token);
                     np.proxy_url = Some(proxy_url);
@@ -1742,6 +2009,9 @@ impl FireflyEngine {
             let mut prepared: Option<(PathBuf, MediaUrl)> = None;
             let mut last_err = None;
             for candidate in &urls {
+                if !self.is_current_generation(my_gen) {
+                    return Ok(());
+                }
                 match self.audio.prepare_audio_file(&item.id, candidate).await {
                     Ok(p) => {
                         prepared = Some((p, candidate.clone()));
@@ -1754,13 +2024,17 @@ impl FireflyEngine {
                 }
             }
 
+            if !self.is_current_generation(my_gen) {
+                return Ok(());
+            }
+
             let (path, winning_url) = match prepared {
                 Some(pair) => pair,
                 None => {
                     let msg = last_err
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| "音频下载失败".into());
-                    return self.handle_play_failure(&item, msg).await;
+                    return self.handle_play_failure(&item, my_gen, msg).await;
                 }
             };
 
@@ -1769,6 +2043,9 @@ impl FireflyEngine {
 
             {
                 let mut st = self.state.write();
+                if st.play_generation != my_gen {
+                    return Ok(());
+                }
                 if let Some(np) = st.now_playing.as_mut() {
                     np.effective_mode = PlaybackMode::AudioOnly;
                     np.stream_token = Some(token);
@@ -1788,15 +2065,29 @@ impl FireflyEngine {
         }
     }
 
-    async fn handle_play_failure(self: &Arc<Self>, item: &QueueItem, reason: String) -> Result<()> {
+    async fn handle_play_failure(
+        self: &Arc<Self>,
+        item: &QueueItem,
+        my_gen: u64,
+        reason: String,
+    ) -> Result<()> {
+        if !self.is_current_generation(my_gen) {
+            // A newer track has already replaced this one; suppress stale failure toast & auto-skip!
+            return Ok(());
+        }
         self.emit_toast(
             "error",
             format!("《{}》播放失败", item.media.title),
             reason.clone(),
         );
-        let auto_next = {
+        let (auto_next, tripped_breaker) = {
             let mut st = self.state.write();
+            if st.play_generation != my_gen {
+                return Ok(());
+            }
             st.status = PlayerStatus::Error;
+            st.consecutive_play_errors = st.consecutive_play_errors.saturating_add(1);
+            let tripped = st.consecutive_play_errors >= MAX_CONSECUTIVE_PLAY_ERRORS;
             let has_next = match st.config.diange.effective_auto_play_mode() {
                 AutoPlayMode::AutoAll => !st.queue.is_empty(),
                 AutoPlayMode::AudioOnlyAuto => {
@@ -1804,19 +2095,38 @@ impl FireflyEngine {
                 }
                 AutoPlayMode::ManualAll => false,
             };
-            st.config.play_next_on_error && has_next
+            (st.config.play_next_on_error && has_next && !tripped, tripped)
         };
+        if tripped_breaker {
+            self.emit_toast(
+                "warning",
+                "连续播放失败已暂停自动切歌",
+                format!(
+                    "连续 {} 首曲目解析/下载失败，已暂停自动连跳，请检查网络或音乐平台账号后手动继续",
+                    MAX_CONSECUTIVE_PLAY_ERRORS
+                ),
+            );
+        }
         self.publish_full_snapshot();
         if auto_next {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let _ = Box::pin(self.play_next()).await;
+            if self.is_current_generation(my_gen) {
+                let _ = Box::pin(self.play_next_internal(true)).await;
+            }
         }
         Err(anyhow!(reason))
     }
 
     pub async fn play_next(self: &Arc<Self>) -> Result<()> {
+        self.play_next_internal(false).await
+    }
+
+    async fn play_next_internal(self: &Arc<Self>, auto_recovery: bool) -> Result<()> {
         let next_item = {
             let mut st = self.state.write();
+            if !auto_recovery {
+                st.consecutive_play_errors = 0;
+            }
             let auto_mode = st.config.diange.effective_auto_play_mode();
             let next_queue_idx = match auto_mode {
                 AutoPlayMode::AudioOnlyAuto => st
@@ -1837,6 +2147,7 @@ impl FireflyEngine {
             } else if st.config.play_order_mode == PlayOrderMode::RepeatOne
                 && st.now_playing.is_some()
                 && !st.duration_skip_triggered
+                && !auto_recovery
             {
                 let mut replay = st.now_playing.as_ref().unwrap().item.clone();
                 replay.id = Uuid::new_v4().to_string();
@@ -1881,12 +2192,14 @@ impl FireflyEngine {
                     item.is_idle = true;
                     Some(item)
                 } else {
+                    st.play_generation = st.play_generation.wrapping_add(1);
                     st.status = PlayerStatus::Idle;
                     st.now_playing = None;
                     st.vote_skip_voters.clear();
                     None
                 }
             } else {
+                st.play_generation = st.play_generation.wrapping_add(1);
                 st.status = PlayerStatus::Idle;
                 st.now_playing = None;
                 st.vote_skip_voters.clear();
@@ -1938,6 +2251,8 @@ impl FireflyEngine {
         self.audio.stop();
         {
             let mut st = self.state.write();
+            st.play_generation = st.play_generation.wrapping_add(1);
+            st.consecutive_play_errors = 0;
             st.status = PlayerStatus::Idle;
             st.now_playing = None;
             st.vote_skip_voters.clear();
@@ -2545,6 +2860,61 @@ impl FireflyEngine {
             .map(str::to_string)
             .unwrap_or_else(|| self.state.read().config.mpv_path.clone());
         mpv::probe_mpv(&target)
+    }
+
+    /// Export portable JSON backup containing config, saved playlists, and blacklist (no sensitive cookies).
+    pub fn export_backup(&self) -> FireflyBackupBundle {
+        let st = self.state.read();
+        FireflyBackupBundle {
+            format_version: 1,
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            exported_at_ms: chrono::Utc::now().timestamp_millis(),
+            config: st.config.clone(),
+            saved_playlists: st.saved_playlists.clone(),
+            blacklist: st.blacklist.clone(),
+        }
+    }
+
+    /// Restore config, saved playlists, and blacklist from a previously exported JSON backup.
+    pub fn import_backup(&self, mut bundle: FireflyBackupBundle) -> Result<String> {
+        let defaults = AppConfig::default();
+        for (k, v) in defaults.diange.sources {
+            bundle.config.diange.sources.entry(k).or_insert(v);
+        }
+        bundle.config.sanitize_privileged_uids();
+
+        let playlist_count = bundle.saved_playlists.len();
+        let blacklist_count = bundle.blacklist.len();
+
+        {
+            let mut st = self.state.write();
+            if !bundle.saved_playlists.is_empty() {
+                st.saved_playlists = bundle.saved_playlists;
+                if !st
+                    .saved_playlists
+                    .iter()
+                    .any(|p| p.id == bundle.config.active_playlist_id)
+                {
+                    if let Some(first) = st.saved_playlists.first() {
+                        bundle.config.active_playlist_id = first.id.clone();
+                    }
+                }
+            }
+            st.blacklist = bundle.blacklist;
+        }
+        self.persist_playlists();
+        {
+            let bl = self.state.read().blacklist.clone();
+            self.storage.save_blacklist(&bl)?;
+        }
+        self.update_config(bundle.config)?;
+
+        let summary = format!(
+            "已恢复配置、{} 个歌单与 {} 条黑名单（已保留当前账号登录态）",
+            playlist_count, blacklist_count
+        );
+        self.emit_toast("success", "备份恢复成功", summary.clone());
+        Ok(summary)
     }
 
     pub async fn check_for_updates(&self) -> UpdateCheckResult {
@@ -3739,5 +4109,213 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_spam_danmaku_cannot_bypass_cooldown_or_user_max() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_spam_guard_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+        {
+            let mut cfg = engine.snapshot().config;
+            cfg.diange.cooldown_secs = 60;
+            cfg.diange.user_max = 1;
+            engine.update_config(cfg).expect("update config");
+        }
+
+        let spammer = LiveUser {
+            uid: "777001".into(),
+            name: "刷屏测试员".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+
+        // Fire 5 concurrent requests simultaneously from the same user
+        let mut set = tokio::task::JoinSet::new();
+        for idx in 1..=5 {
+            let eng = Arc::clone(&engine);
+            let u = spammer.clone();
+            set.spawn(async move {
+                eng.handle_danmaku(DanmakuMessage {
+                    room_id: 1,
+                    text: format!("点歌 刷屏曲{idx}"),
+                    user: u,
+                    timestamp_ms: idx,
+                    sc_price_cny: None,
+                })
+                .await;
+            });
+        }
+        while set.join_next().await.is_some() {}
+
+        let snap = engine.snapshot();
+        assert_eq!(
+            snap.queue.len(),
+            1,
+            "spam burst must be blocked at 1 queued song, got {}",
+            snap.queue.len()
+        );
+        assert_eq!(engine.state.read().in_flight_total, 0);
+        assert!(engine.state.read().in_flight_by_user.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn superchat_event_records_in_recent_danmaku_and_cancel_withdraws_own_song() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_sc_cancel_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+        // Inject SC via LiveRoomManager -> verifies spawn_liveroom_event_loop pushes into recent_danmaku!
+        engine.inject_mock_danmaku_full(
+            "SC老板".into(),
+            Some("88801".into()),
+            false,
+            false,
+            0,
+            None,
+            None,
+            None,
+            "点歌 老板的歌".into(),
+            Some(60),
+        );
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let snap = engine.snapshot();
+        assert!(
+            snap.recent_danmaku
+                .iter()
+                .any(|d| d.sc_price_cny == Some(60) && d.user.name == "SC老板"),
+            "live SC must be recorded in recent_danmaku"
+        );
+        assert_eq!(snap.queue.len(), 1);
+        assert_eq!(snap.queue[0].media.title, "老板的歌");
+
+        // Another viewer cannot withdraw SC老板's song
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "取消点歌 老板的歌".into(),
+                user: LiveUser {
+                    uid: "99999".into(),
+                    name: "路人".into(),
+                    is_anchor: false,
+                    is_admin: false,
+                    guard_level: 0,
+                    medal: None,
+                },
+                timestamp_ms: 200,
+                sc_price_cny: None,
+            })
+            .await;
+        assert_eq!(engine.snapshot().queue.len(), 1);
+
+        // SC老板 withdraws their own song via `撤回点歌`
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "撤回点歌".into(),
+                user: LiveUser {
+                    uid: "88801".into(),
+                    name: "SC老板".into(),
+                    is_anchor: false,
+                    is_admin: false,
+                    guard_level: 0,
+                    medal: None,
+                },
+                timestamp_ms: 300,
+                sc_price_cny: None,
+            })
+            .await;
+        assert!(engine.snapshot().queue.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn backup_export_restore_roundtrip_and_circuit_breaker_work() {
+        let dir1 = std::env::temp_dir().join(format!(
+            "firefly_backup_1_{}",
+            Uuid::new_v4().simple()
+        ));
+        let dir2 = std::env::temp_dir().join(format!(
+            "firefly_backup_2_{}",
+            Uuid::new_v4().simple()
+        ));
+
+        let eng1 = FireflyEngine::new(Some(dir1.clone())).expect("init eng1");
+        let mut cfg = eng1.snapshot().config;
+        cfg.overlay.theme = "sakura".into();
+        cfg.diange.sc_min_price_cny = 88;
+        cfg.diange.cancel_commands = "取消点歌|退歌".into();
+        eng1.update_config(cfg).unwrap();
+        eng1.add_blacklist(
+            BlacklistKind::Keyword,
+            "测试禁忌".into(),
+            false,
+            "演练".into(),
+        );
+        let pl = eng1.create_playlist("主播精选".into());
+        let backup = eng1.export_backup();
+        assert_eq!(backup.format_version, 1);
+
+        let eng2 = FireflyEngine::new(Some(dir2.clone())).expect("init eng2");
+        let summary = eng2.import_backup(backup).unwrap();
+        assert!(summary.contains("黑名单"));
+        let snap2 = eng2.snapshot();
+        assert_eq!(snap2.config.overlay.theme, "sakura");
+        assert_eq!(snap2.config.diange.sc_min_price_cny, 88);
+        assert_eq!(snap2.config.diange.cancel_commands, "取消点歌|退歌");
+        assert!(snap2.saved_playlists.iter().any(|p| p.id == pl.id));
+        assert!(snap2.blacklist.iter().any(|b| b.value == "测试禁忌"));
+
+        // Verify consecutive play error circuit breaker trips at 3 and stops auto-skipping
+        let make_bad = |id: &str| {
+            QueueItem::new(
+                MediaInfo {
+                    title: format!("坏曲{id}"),
+                    artist: "X".into(),
+                    artists: vec!["X".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(60),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new("nonexistent_provider", id),
+                },
+                LiveUser::host(),
+                PlaybackMode::AudioOnly,
+                RequestPriority::Normal,
+                false,
+            )
+        };
+        {
+            let mut st = eng2.state.write();
+            st.config.play_next_on_error = true;
+            st.config.use_idle_playlist = false;
+            st.queue = vec![
+                make_bad("1"),
+                make_bad("2"),
+                make_bad("3"),
+                make_bad("4"),
+                make_bad("5"),
+            ];
+        }
+        let _ = eng2.play_next().await;
+        // 3 items attempted (1, 2, 3) -> tripped breaker -> items 4 and 5 MUST remain untouched in queue!
+        assert_eq!(eng2.snapshot().queue.len(), 2);
+        assert_eq!(eng2.snapshot().status, PlayerStatus::Error);
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

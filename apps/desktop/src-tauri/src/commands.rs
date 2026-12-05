@@ -1,6 +1,7 @@
 use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::model::{
-    BlacklistEntry, BlacklistKind, PlaybackMode, QueueItem, SavedPlaylist, StageSnapshot,
+    BlacklistEntry, BlacklistKind, FireflyBackupBundle, PlaybackMode, QueueItem, SavedPlaylist,
+    StageSnapshot,
 };
 use firefly_core::mpv::MpvProbeResult;
 use firefly_core::obs::{ObsInjectResult, ObsProbeStatus};
@@ -501,4 +502,32 @@ pub fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Strin
     app.shell()
         .open(trimmed, None)
         .map_err(|e| format!("打开系统浏览器失败: {e}"))
+}
+
+#[tauri::command]
+pub fn export_backup(state: State<'_, AppState>) -> FireflyBackupBundle {
+    state.engine.export_backup()
+}
+
+#[tauri::command]
+pub fn import_backup(
+    state: State<'_, AppState>,
+    bundle: FireflyBackupBundle,
+) -> Result<String, String> {
+    state
+        .engine
+        .import_backup(bundle)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_logs_dir(state: State<'_, AppState>) -> Result<(), String> {
+    firefly_core::logging::open_directory_in_os(&state.engine.logs_dir())
+        .map_err(|e| format!("打开日志目录失败: {e}"))
+}
+
+#[tauri::command]
+pub fn open_data_dir(state: State<'_, AppState>) -> Result<(), String> {
+    firefly_core::logging::open_directory_in_os(&state.engine.data_dir())
+        .map_err(|e| format!("打开数据目录失败: {e}"))
 }

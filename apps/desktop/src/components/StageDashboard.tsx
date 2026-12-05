@@ -114,6 +114,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const feedbackTimerRef = useRef<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const appliedInitialSeekRef = useRef<string | null>(null);
+  const lastFallbackProgressRef = useRef<number>(0);
 
   const autoPlayMode: AutoPlayMode = getAutoPlayMode(snapshot.config.diange);
   const manualOnly = autoPlayMode === "manual_all";
@@ -1041,6 +1042,13 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     const v = e.currentTarget;
                     if (desktopOutputsVideoAudio) {
                       fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                    } else if (
+                      Math.abs(v.currentTime - (np.position_secs || 0)) > 1.5 &&
+                      Date.now() - lastFallbackProgressRef.current > 450
+                    ) {
+                      // Fallback progress reporter when OBS is not currently open/visible so scrubber & lyrics keep moving
+                      lastFallbackProgressRef.current = Date.now();
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
                     }
                   }}
                   onEnded={() => {
@@ -1427,7 +1435,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
           {/* Mock Danmaku Tester */}
           <div className="shrink-0 space-y-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
             <div className="flex flex-wrap gap-1.5">
-              {["点歌 夜曲", "点W歌 晴天", "点Q歌 稻香", "点伴奏 晴天", "点视频 BV1GJ411x7h7", "切歌", "音量调大"].map((preset) => (
+              {["点歌 夜曲", "点W歌 晴天", "点Q歌 稻香", "点伴奏 晴天", "点视频 BV1GJ411x7h7", "撤回点歌", "切歌", "音量调大"].map((preset) => (
                 <button
                   key={preset}
                   onClick={() => {

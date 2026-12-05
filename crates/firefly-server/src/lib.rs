@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::event::EngineEvent;
-use firefly_core::model::{BlacklistKind, PlaybackMode};
+use firefly_core::model::{BlacklistKind, FireflyBackupBundle, PlaybackMode};
 use firefly_core::FireflyEngine;
 use firefly_liveroom::SavedRoomProfile;
 use firefly_miaosic::{MediaInfo, QrLoginSession};
@@ -162,6 +162,11 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/audio/probe_mpv", post(api_probe_mpv))
         .route("/api/system/check_update", get(api_check_update))
         .route("/api/system/fonts", get(api_system_fonts))
+        .route("/api/system/backup", get(api_export_backup))
+        .route("/api/system/restore", post(api_import_backup))
+        .route("/api/system/focus_window", post(api_focus_window))
+        .route("/api/system/open_logs_dir", post(api_open_logs_dir))
+        .route("/api/system/open_data_dir", post(api_open_data_dir))
         .route("/api/obs/probe", post(api_obs_probe))
         .route("/api/obs/inject", post(api_obs_inject))
         .route("/api/obs/refresh", post(api_obs_refresh))
@@ -231,7 +236,7 @@ pub fn spawn_server(
     tokio::spawn(async move {
         let host = if allow_lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
         let addr = SocketAddr::from((host, port));
-        let app = build_router(engine, static_dist_dir);
+        let app = build_router(Arc::clone(&engine), static_dist_dir);
 
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
@@ -242,6 +247,11 @@ pub fn spawn_server(
             }
             Err(err) => {
                 tracing::error!(%err, %addr, "Failed to bind FireflyStage server port");
+                engine.emit_toast(
+                    "error",
+                    "本地 OBS / API 服务端口被占用",
+                    format!("端口 {port} 启动失败（{err}），请关闭占用该端口的程序后重启萤幕"),
+                );
             }
         }
     })
@@ -980,4 +990,49 @@ async fn api_logout(
 ) -> impl IntoResponse {
     let _ = engine.logout_provider(&body.provider).await;
     StatusCode::NO_CONTENT
+}
+
+async fn api_export_backup(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    Json(engine.export_backup())
+}
+
+async fn api_import_backup(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(bundle): Json<FireflyBackupBundle>,
+) -> impl IntoResponse {
+    match engine.import_backup(bundle) {
+        Ok(msg) => (StatusCode::OK, Json(serde_json::json!({ "message": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_focus_window(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    engine.request_focus_main_window();
+    StatusCode::NO_CONTENT
+}
+
+async fn api_open_logs_dir(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    match firefly_core::logging::open_directory_in_os(&engine.logs_dir()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_open_data_dir(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    match firefly_core::logging::open_directory_in_os(&engine.data_dir()) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }

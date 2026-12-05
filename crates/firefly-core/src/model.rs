@@ -236,3 +236,24 @@ pub struct StageSnapshot {
     pub vote_skip_count: usize,
     pub config: AppConfig,
 }
+
+/// Portable JSON backup bundle for host configuration, playlists, and blacklist.
+/// Deliberately excludes login Cookies / provider sessions so backup files stay safe to store or share.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireflyBackupBundle {
+    #[serde(default = "default_backup_version")]
+    pub format_version: u32,
+    #[serde(default)]
+    pub app_version: String,
+    #[serde(default)]
+    pub exported_at_ms: i64,
+    pub config: AppConfig,
+    #[serde(default)]
+    pub saved_playlists: Vec<SavedPlaylist>,
+    #[serde(default)]
+    pub blacklist: Vec<BlacklistEntry>,
+}
+
+fn default_backup_version() -> u32 {
+    1
+}

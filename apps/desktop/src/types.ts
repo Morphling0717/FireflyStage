@@ -303,6 +303,7 @@ export interface DiangeConfig {
   enabled: boolean;
   song_commands: string;
   video_commands: string;
+  cancel_commands?: string;
   allow_everyone: boolean;
   allow_guard: boolean;
   allow_admin: boolean;
@@ -579,6 +580,15 @@ export interface QrLoginPollResult {
   status: "pending" | "scanned" | "success" | "expired" | "error";
   message: string;
   nickname?: string | null;
+}
+
+export interface FireflyBackupBundle {
+  format_version: number;
+  app_version: string;
+  exported_at_ms: number;
+  config: AppConfig;
+  saved_playlists: SavedPlaylist[];
+  blacklist: BlacklistEntry[];
 }
 
 export type EngineEvent =

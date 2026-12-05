@@ -144,6 +144,9 @@ pub struct DiangeConfig {
     pub song_commands: String,
     /// Video stage request commands separated by '|' (e.g. "点视频|点播视频")
     pub video_commands: String,
+    /// Viewer cancel / withdraw queued request commands separated by '|' (e.g. "取消点歌|撤回点歌")
+    #[serde(default = "default_cancel_commands")]
+    pub cancel_commands: String,
     pub allow_everyone: bool,
     pub allow_guard: bool,
     pub allow_admin: bool,
@@ -219,6 +222,10 @@ fn default_true() -> bool {
 
 fn default_sc_min_price() -> u64 {
     30
+}
+
+fn default_cancel_commands() -> String {
+    "取消点歌|撤回点歌".to_string()
 }
 
 fn default_playlist_id() -> String {
@@ -305,6 +312,7 @@ impl Default for DiangeConfig {
             enabled: true,
             song_commands: "点歌|点播".into(),
             video_commands: "点视频|点播视频".into(),
+            cancel_commands: default_cancel_commands(),
             allow_everyone: true,
             allow_guard: true,
             allow_admin: true,

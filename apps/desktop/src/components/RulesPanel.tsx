@@ -1,9 +1,10 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   Activity,
   ArrowUpCircle,
   Ban,
   Cpu,
+  Download,
   FileText,
   FolderOpen,
   Layers,
@@ -12,6 +13,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   Volume2,
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
@@ -22,6 +24,7 @@ import {
   type AudioBackendKind,
   type AutoPlayMode,
   type BlacklistKind,
+  type FireflyBackupBundle,
   type MpvProbeResult,
   type StageSnapshot,
 } from "../types";
@@ -44,6 +47,57 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   const [newLocalDir, setNewLocalDir] = useState("");
   const [mpvProbe, setMpvProbe] = useState<MpvProbeResult | null>(null);
   const [probingMpv, setProbingMpv] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleExportBackup = async () => {
+    setBackupBusy(true);
+    setBackupNotice(null);
+    try {
+      const bundle = await fireflyApi.exportBackup();
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateTag = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `FireflyStage-backup-${dateTag}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBackupNotice({
+        ok: true,
+        msg: `已导出备份（${bundle.saved_playlists.length} 个歌单，${bundle.blacklist.length} 条黑名单，不含账号 Cookie）`,
+      });
+    } catch (e) {
+      setBackupNotice({ ok: false, msg: `导出失败：${String(e)}` });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleRestoreFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBackupBusy(true);
+    setBackupNotice(null);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as FireflyBackupBundle;
+      if (!parsed || typeof parsed !== "object" || !parsed.config) {
+        throw new Error("无效的萤幕备份 JSON 文件");
+      }
+      const msg = await fireflyApi.importBackup(parsed);
+      setBackupNotice({ ok: true, msg });
+    } catch (err) {
+      setBackupNotice({ ok: false, msg: `恢复失败：${String(err)}` });
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
   const cfg = snapshot.config;
 
@@ -127,6 +181,20 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               />
             </div>
             <div>
+              <label className="mb-1 block text-xs text-slate-400">观众撤回点歌指令（| 分隔）</label>
+              <input
+                value={cfg.diange.cancel_commands ?? "取消点歌|撤回点歌"}
+                onChange={(e) =>
+                  patchConfig({
+                    ...cfg,
+                    diange: { ...cfg.diange, cancel_commands: e.target.value },
+                  })
+                }
+                placeholder="取消点歌|撤回点歌"
+                className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
+              />
+            </div>
+            <div className="sm:col-span-2">
               <label className="mb-1 block text-xs text-slate-400">视频画面音频输出位置（避免双重回声）</label>
               <select
                 value={cfg.video_audio_output}
@@ -1222,6 +1290,60 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 className="accent-amber-400"
               />
             </label>
+          </div>
+
+          <div className="space-y-2 border-t border-white/10 pt-3">
+            <div className="text-[11px] font-medium text-slate-300">备份恢复与本地日志</div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                onClick={handleExportBackup}
+                disabled={backupBusy}
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-2.5 py-1.5 text-[11px] font-medium text-sky-100 hover:bg-sky-500/25 disabled:opacity-50"
+                title="导出全部配置、OBS样式、歌单与黑名单（不含账号 Cookie）"
+              >
+                <Download className="h-3.5 w-3.5" /> 导出备份
+              </button>
+              <button
+                onClick={() => restoreInputRef.current?.click()}
+                disabled={backupBusy}
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-medium text-emerald-100 hover:bg-emerald-500/25 disabled:opacity-50"
+                title="从之前导出的 JSON 备份文件一键还原配置、歌单与黑名单"
+              >
+                <Upload className="h-3.5 w-3.5" /> 导入恢复
+              </button>
+              <input
+                ref={restoreInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={handleRestoreFile}
+                className="hidden"
+              />
+              <button
+                onClick={() => fireflyApi.openLogsDir().catch(() => {})}
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/25 hover:bg-white/10"
+                title="打开按天滚动保存的本地运行日志目录（保留最近 7 天）"
+              >
+                <FileText className="h-3.5 w-3.5" /> 日志目录
+              </button>
+              <button
+                onClick={() => fireflyApi.openDataDir().catch(() => {})}
+                className="inline-flex items-center justify-center gap-1 rounded-xl border border-white/12 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200 hover:border-white/25 hover:bg-white/10"
+                title="打开本地数据库与缓存数据目录"
+              >
+                <FolderOpen className="h-3.5 w-3.5" /> 数据目录
+              </button>
+            </div>
+            {backupNotice && (
+              <div
+                className={`rounded-xl border px-2.5 py-1.5 text-[11px] ${
+                  backupNotice.ok
+                    ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                    : "border-rose-400/35 bg-rose-500/15 text-rose-200"
+                }`}
+              >
+                {backupNotice.msg}
+              </div>
+            )}
           </div>
 
           <button
