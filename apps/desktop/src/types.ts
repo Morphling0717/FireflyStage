@@ -234,6 +234,36 @@ export interface QiegeConfig {
   vote_skip_threshold: number;
 }
 
+export interface VideoWidgetConfig {
+  theme: "minimal" | "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | string;
+  accent_color: string;
+  fill_canvas: boolean;
+  width: number;
+  scale: number;
+  font_scale: number;
+  opacity: number;
+  corner_radius: number;
+  show_hud: boolean;
+  show_requester: boolean;
+  show_progress: boolean;
+  enable_animations: boolean;
+}
+
+export interface LyricsWidgetConfig {
+  theme: "transparent" | "pill" | "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | string;
+  accent_color: string;
+  text_color: string;
+  width: number;
+  scale: number;
+  font_scale: number;
+  opacity: number;
+  corner_radius: number;
+  align: "left" | "center" | "right" | string;
+  show_prev_next: boolean;
+  show_translation: boolean;
+  enable_animations: boolean;
+}
+
 export interface OverlayConfig {
   theme: "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | "bar" | string;
   opacity: number;
@@ -257,6 +287,53 @@ export interface OverlayConfig {
   separate_video_source?: boolean;
   lyrics_mode?: "embedded" | "separate" | string;
   lyrics_width?: number;
+  video?: VideoWidgetConfig;
+  lyrics?: LyricsWidgetConfig;
+}
+
+export const DEFAULT_VIDEO_WIDGET: VideoWidgetConfig = {
+  theme: "firefly",
+  accent_color: "#38bdf8",
+  fill_canvas: true,
+  width: 960,
+  scale: 1.0,
+  font_scale: 1.1,
+  opacity: 1.0,
+  corner_radius: 16,
+  show_hud: true,
+  show_requester: true,
+  show_progress: true,
+  enable_animations: true,
+};
+
+export const DEFAULT_LYRICS_WIDGET: LyricsWidgetConfig = {
+  theme: "transparent",
+  accent_color: "#f5b95f",
+  text_color: "#ffffff",
+  width: 780,
+  scale: 1.0,
+  font_scale: 1.2,
+  opacity: 0.98,
+  corner_radius: 18,
+  align: "center",
+  show_prev_next: true,
+  show_translation: true,
+  enable_animations: true,
+};
+
+export function resolveVideoWidget(overlay: OverlayConfig): VideoWidgetConfig {
+  return {
+    ...DEFAULT_VIDEO_WIDGET,
+    ...(overlay.video ?? {}),
+  };
+}
+
+export function resolveLyricsWidget(overlay: OverlayConfig): LyricsWidgetConfig {
+  return {
+    ...DEFAULT_LYRICS_WIDGET,
+    width: overlay.lyrics?.width ?? overlay.lyrics_width ?? DEFAULT_LYRICS_WIDGET.width,
+    ...(overlay.lyrics ?? {}),
+  };
 }
 
 export interface TextInfoConfig {

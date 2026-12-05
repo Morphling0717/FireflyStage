@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { ObsOverlayView, type ObsWidgetMode } from "./components/ObsOverlayView";
-import type { EngineEvent, StageSnapshot } from "./types";
+import { resolveVideoWidget, type EngineEvent, type StageSnapshot } from "./types";
 import "./index.css";
 
 function parseWidgetParam(): ObsWidgetMode {
@@ -94,10 +94,17 @@ const ObsOverlayApp: React.FC = () => {
 
   const isVideoOnly = widgetMode === "video";
   const isLyricsOnly = widgetMode === "lyrics";
+  const videoFillCanvas = resolveVideoWidget(snapshot.config.overlay).fill_canvas;
 
   return (
     <div
-      className={isVideoOnly ? "h-full w-full" : isLyricsOnly ? "w-full p-2" : "p-2"}
+      className={
+        isVideoOnly && videoFillCanvas
+          ? "h-full w-full"
+          : isLyricsOnly
+          ? "w-full p-2"
+          : "p-2"
+      }
       style={{ background: "transparent", backgroundColor: "rgba(0, 0, 0, 0)" }}
     >
       <ObsOverlayView

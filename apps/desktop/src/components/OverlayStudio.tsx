@@ -1,14 +1,36 @@
 import React, { useState } from "react";
-import { Check, Copy, ExternalLink, Film, Layout, Music2, Sparkles, Type } from "lucide-react";
+import {
+  AlignCenter,
+  AlignLeft,
+  AlignRight,
+  Check,
+  Copy,
+  ExternalLink,
+  Film,
+  Layout,
+  Music2,
+  Palette,
+  Sparkles,
+  Type,
+} from "lucide-react";
 import { fireflyApi } from "../api/bridge";
-import type { NowPlaying, OverlayConfig, QueueItem, StageSnapshot } from "../types";
+import {
+  resolveLyricsWidget,
+  resolveVideoWidget,
+  type LyricsWidgetConfig,
+  type NowPlaying,
+  type OverlayConfig,
+  type QueueItem,
+  type StageSnapshot,
+  type VideoWidgetConfig,
+} from "../types";
 import { ObsOverlayView, type ObsWidgetMode } from "./ObsOverlayView";
 
 interface OverlayStudioProps {
   snapshot: StageSnapshot;
 }
 
-const THEMES = [
+const BOARD_THEMES = [
   { id: "firefly", name: "萤火微光", desc: "暮夜深靛 + 暖琥珀微粒（默认）", accent: "#f5b95f" },
   { id: "glass", name: "极简毛玻璃", desc: "通透雾面玻璃 + 纯净排版", accent: "#e2e8f0" },
   { id: "vinyl", name: "黑胶唱片机", desc: "旋转圆盘 + 唱臂复古", accent: "#fb923c" },
@@ -17,7 +39,26 @@ const THEMES = [
   { id: "bar", name: "游戏极简条", desc: "超薄单行横条 · 零遮挡画面", accent: "#34d399" },
 ];
 
-const ACCENT_PRESETS = ["#f5b95f", "#63c7ff", "#f472b6", "#34d399", "#a78bfa", "#fb7185"];
+const VIDEO_THEMES = [
+  { id: "minimal", name: "纯净无框", desc: "无边框满屏视频，零额外装饰", accent: "#38bdf8" },
+  { id: "firefly", name: "萤火微光", desc: "暖琥珀微光描边框架", accent: "#f5b95f" },
+  { id: "glass", name: "极简毛玻璃", desc: "通透银白细边框", accent: "#e2e8f0" },
+  { id: "vinyl", name: "黑胶暖调", desc: "复古暖棕影院边框", accent: "#fb923c" },
+  { id: "cyber", name: "赛博霓虹", desc: "青蓝霓虹边框 + 轻扫描线", accent: "#22d3ee" },
+  { id: "sakura", name: "樱花和风", desc: "柔粉渐变影院边框", accent: "#f472b6" },
+];
+
+const LYRICS_THEMES = [
+  { id: "transparent", name: "纯透明描边", desc: "无底板纯文字高对比描边（默认）", accent: "#f5b95f" },
+  { id: "pill", name: "柔光字幕条", desc: "轻暗半透明胶囊底衬，复杂背景更清晰", accent: "#63c7ff" },
+  { id: "firefly", name: "萤火微光", desc: "深靛底板 + 萤火微粒", accent: "#f5b95f" },
+  { id: "glass", name: "极简毛玻璃", desc: "银白清透字幕卡", accent: "#e2e8f0" },
+  { id: "vinyl", name: "黑胶暖调", desc: "复古暖暗底字幕卡", accent: "#fb923c" },
+  { id: "cyber", name: "赛博霓虹", desc: "霓虹青框 + 扫描线底纹", accent: "#22d3ee" },
+  { id: "sakura", name: "樱花和风", desc: "柔粉字幕底 + 飘落花瓣", accent: "#f472b6" },
+];
+
+const ACCENT_PRESETS = ["#f5b95f", "#38bdf8", "#f472b6", "#34d399", "#a78bfa", "#fb7185", "#ffffff"];
 
 const DEMO_AUDIO_NOW_PLAYING: NowPlaying = {
   item: {
@@ -119,10 +160,13 @@ const DEMO_QUEUE: QueueItem[] = [
 
 export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [useDemoData, setUseDemoData] = useState(true);
-  const [previewWidget, setPreviewWidget] = useState<"board" | "video" | "lyrics">("board");
+  const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics">("board");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const overlay = snapshot.config.overlay;
+  const videoCfg = resolveVideoWidget(overlay);
+  const lyricsCfg = resolveLyricsWidget(overlay);
+
   const baseUrl = `http://127.0.0.1:${snapshot.config.server_port}/overlay.html`;
   const boardUrl = `${baseUrl}?widget=board`;
   const videoUrl = `${baseUrl}?widget=video`;
@@ -131,10 +175,32 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const separateVideo = overlay.separate_video_source !== false;
   const lyricsSeparate = overlay.lyrics_mode === "separate";
 
-  const updateOverlay = (patch: Partial<OverlayConfig>) => {
+  const updateBoard = (patch: Partial<OverlayConfig>) => {
     fireflyApi.updateConfig({
       ...snapshot.config,
       overlay: { ...overlay, ...patch },
+    });
+  };
+
+  const updateVideo = (patch: Partial<VideoWidgetConfig>) => {
+    fireflyApi.updateConfig({
+      ...snapshot.config,
+      overlay: {
+        ...overlay,
+        video: { ...videoCfg, ...patch },
+      },
+    });
+  };
+
+  const updateLyrics = (patch: Partial<LyricsWidgetConfig>) => {
+    const nextLyrics = { ...lyricsCfg, ...patch };
+    fireflyApi.updateConfig({
+      ...snapshot.config,
+      overlay: {
+        ...overlay,
+        lyrics_width: nextLyrics.width,
+        lyrics: nextLyrics,
+      },
     });
   };
 
@@ -144,12 +210,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     setTimeout(() => setCopiedKey(null), 1800);
   };
 
-  const demoNow = previewWidget === "video" ? DEMO_VIDEO_NOW_PLAYING : DEMO_AUDIO_NOW_PLAYING;
+  const demoNow = activeWidget === "video" ? DEMO_VIDEO_NOW_PLAYING : DEMO_AUDIO_NOW_PLAYING;
   const previewNowPlaying = useDemoData && !snapshot.now_playing ? demoNow : snapshot.now_playing;
   const previewQueue = useDemoData && snapshot.queue.length === 0 ? DEMO_QUEUE : snapshot.queue;
   const previewStatus = useDemoData && !snapshot.now_playing ? "playing" : snapshot.status;
   const effectivePreviewWidget: ObsWidgetMode =
-    previewWidget === "board" && !separateVideo ? "all" : previewWidget;
+    activeWidget === "board" && !separateVideo ? "all" : activeWidget;
 
   return (
     <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
@@ -159,10 +225,10 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           <div>
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-amber-300" />
-              <h2 className="text-base font-bold text-white">OBS 独立多源一键接入（背景 100% 纯透明）</h2>
+              <h2 className="text-base font-bold text-white">OBS 独立多源一键接入（各源外观完全独立调试）</h2>
             </div>
             <p className="mt-1 text-xs text-slate-400">
-              点歌板、BV 视频画面与独立滚动歌词现已支持完全拆分为独立 OBS 浏览器源，彼此实时联动且互不挤压错位
+              点击下方任意源卡片即可切换实时预览与专属外观调试面板——点歌板、独立视频源、独立歌词源的主题、字号、尺寸互不干扰
             </p>
           </div>
 
@@ -171,14 +237,14 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               <input
                 type="checkbox"
                 checked={separateVideo}
-                onChange={(e) => updateOverlay({ separate_video_source: e.target.checked })}
+                onChange={(e) => updateBoard({ separate_video_source: e.target.checked })}
                 className="accent-sky-400"
               />
               视频与点歌板拆分为独立源（推荐）
             </label>
             <div className="inline-flex rounded-xl border border-white/10 bg-black/30 p-0.5 text-[11px]">
               <button
-                onClick={() => updateOverlay({ lyrics_mode: "embedded" })}
+                onClick={() => updateBoard({ lyrics_mode: "embedded" })}
                 className={`rounded-lg px-2.5 py-1 font-medium ${
                   !lyricsSeparate ? "bg-amber-400/20 text-amber-200" : "text-slate-400 hover:text-slate-200"
                 }`}
@@ -186,7 +252,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                 歌词内嵌点歌板
               </button>
               <button
-                onClick={() => updateOverlay({ lyrics_mode: "separate" })}
+                onClick={() => updateBoard({ lyrics_mode: "separate" })}
                 className={`rounded-lg px-2.5 py-1 font-medium ${
                   lyricsSeparate ? "bg-emerald-400/20 text-emerald-200" : "text-slate-400 hover:text-slate-200"
                 }`}
@@ -200,60 +266,82 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
           {[
             {
-              key: "board",
+              key: "board" as const,
               title: "1. 点歌板源（核心）",
-              desc: `推荐画布 ${Math.round((overlay.card_width ?? 540) * (overlay.scale || 1) + 40)} × 700 · 仅展示点歌板与指令走马灯`,
+              desc: `推荐画布 ${Math.round((overlay.card_width ?? 540) * (overlay.scale || 1) + 40)} × 700 · 独立主题/字号/标题/走马灯`,
               url: separateVideo ? boardUrl : baseUrl,
-              tone: "border-amber-300/30 bg-amber-400/[0.06]",
+              activeTone: "border-amber-300/60 bg-amber-400/[0.12] ring-1 ring-amber-300/30",
+              idleTone: "border-amber-300/25 bg-amber-400/[0.04] hover:border-amber-300/45",
               btnCls: "bg-amber-400 text-slate-950 hover:bg-amber-300",
+              tagCls: "bg-amber-400/20 text-amber-200",
             },
             {
-              key: "video",
+              key: "video" as const,
               title: "2. 独立 BV 视频源（联动）",
-              desc: "推荐画布 1280 × 720 · 勾选「通过 OBS 控制音频」· 无视频时 100% 透明隐藏",
+              desc: videoCfg.fill_canvas
+                ? "推荐画布 1280 × 720（铺满适配）· 勾选「通过 OBS 控制音频」· 无视频 100% 透明"
+                : `固定宽度 ${Math.round(videoCfg.width * videoCfg.scale + 40)}px · 独立边框/HUD 字号`,
               url: videoUrl,
-              tone: "border-sky-400/30 bg-sky-400/[0.06]",
+              activeTone: "border-sky-400/60 bg-sky-400/[0.12] ring-1 ring-sky-400/30",
+              idleTone: "border-sky-400/25 bg-sky-400/[0.04] hover:border-sky-400/45",
               btnCls: "bg-sky-400 text-slate-950 hover:bg-sky-300",
+              tagCls: "bg-sky-400/20 text-sky-200",
             },
             {
-              key: "lyrics",
+              key: "lyrics" as const,
               title: "3. 独立滚动歌词源（可选）",
-              desc: `推荐画布 ${Math.round((overlay.lyrics_width ?? 780) * (overlay.scale || 1) + 40)} × 220 · 纯透明描边滚动双语歌词`,
+              desc: `推荐画布 ${Math.round(lyricsCfg.width * lyricsCfg.scale + 40)} × 240 · 独立主题/字号/对齐/配色`,
               url: lyricsUrl,
-              tone: lyricsSeparate
-                ? "border-emerald-400/35 bg-emerald-400/[0.08]"
-                : "border-white/10 bg-white/[0.03]",
+              activeTone: "border-emerald-400/60 bg-emerald-400/[0.12] ring-1 ring-emerald-400/30",
+              idleTone: "border-emerald-400/25 bg-emerald-400/[0.04] hover:border-emerald-400/45",
               btnCls: "bg-emerald-400 text-slate-950 hover:bg-emerald-300",
+              tagCls: "bg-emerald-400/20 text-emerald-200",
             },
-          ].map((src) => (
-            <div key={src.key} className={`flex flex-col justify-between gap-2 rounded-2xl border p-3.5 ${src.tone}`}>
-              <div>
-                <div className="text-xs font-bold text-white">{src.title}</div>
-                <div className="mt-0.5 text-[11px] text-slate-400">{src.desc}</div>
+          ].map((src) => {
+            const selected = activeWidget === src.key;
+            return (
+              <div
+                key={src.key}
+                onClick={() => setActiveWidget(src.key)}
+                className={`flex cursor-pointer flex-col justify-between gap-2 rounded-2xl border p-3.5 transition-all ${
+                  selected ? src.activeTone : src.idleTone
+                }`}
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-white">{src.title}</span>
+                    {selected && (
+                      <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${src.tagCls}`}>
+                        正在调试
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-400">{src.desc}</div>
+                </div>
+                <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  <code className="min-w-0 flex-1 truncate rounded-lg border border-white/10 bg-black/45 px-2.5 py-1.5 font-mono text-[11px] text-amber-200">
+                    {src.url}
+                  </code>
+                  <button
+                    onClick={() => copyUrl(src.key, src.url)}
+                    className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${src.btnCls}`}
+                  >
+                    {copiedKey === src.key ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {copiedKey === src.key ? "已复制" : "复制"}
+                  </button>
+                  <a
+                    href={src.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 hover:text-white"
+                    title="在浏览器打开预览"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                </div>
               </div>
-              <div className="flex items-center gap-1.5">
-                <code className="min-w-0 flex-1 truncate rounded-lg border border-white/10 bg-black/45 px-2.5 py-1.5 font-mono text-[11px] text-amber-200">
-                  {src.url}
-                </code>
-                <button
-                  onClick={() => copyUrl(src.key, src.url)}
-                  className={`inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold ${src.btnCls}`}
-                >
-                  {copiedKey === src.key ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                  {copiedKey === src.key ? "已复制" : "复制"}
-                </button>
-                <a
-                  href={src.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 hover:text-white"
-                  title="在浏览器打开预览"
-                >
-                  <ExternalLink className="h-3.5 w-3.5" />
-                </a>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 
@@ -266,25 +354,25 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             <div className="flex items-center gap-3">
               <div className="inline-flex rounded-lg border border-white/10 bg-black/30 p-0.5 text-[11px]">
                 <button
-                  onClick={() => setPreviewWidget("board")}
+                  onClick={() => setActiveWidget("board")}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
-                    previewWidget === "board" ? "bg-amber-400/20 text-amber-200" : "text-slate-400"
+                    activeWidget === "board" ? "bg-amber-400/20 font-medium text-amber-200" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
                   <Layout className="h-3 w-3" /> 点歌板源
                 </button>
                 <button
-                  onClick={() => setPreviewWidget("video")}
+                  onClick={() => setActiveWidget("video")}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
-                    previewWidget === "video" ? "bg-sky-400/20 text-sky-200" : "text-slate-400"
+                    activeWidget === "video" ? "bg-sky-400/20 font-medium text-sky-200" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
                   <Film className="h-3 w-3" /> 独立视频源
                 </button>
                 <button
-                  onClick={() => setPreviewWidget("lyrics")}
+                  onClick={() => setActiveWidget("lyrics")}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
-                    previewWidget === "lyrics" ? "bg-emerald-400/20 text-emerald-200" : "text-slate-400"
+                    activeWidget === "lyrics" ? "bg-emerald-400/20 font-medium text-emerald-200" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
                   <Music2 className="h-3 w-3" /> 独立歌词源
@@ -302,7 +390,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             </div>
           </div>
 
-          <div className="checkerboard-bg flex min-h-[480px] flex-1 items-start justify-start overflow-auto rounded-2xl border border-white/10 p-6">
+          <div className="checkerboard-bg flex min-h-[500px] flex-1 items-start justify-start overflow-auto rounded-2xl border border-white/10 p-6">
             <ObsOverlayView
               widget={effectivePreviewWidget}
               status={previewStatus}
@@ -319,252 +407,696 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           </div>
         </div>
 
-        {/* Customization Controls */}
-        <div className="glass-panel space-y-5 overflow-y-auto rounded-3xl p-5 xl:col-span-5">
-          {/* Custom Title & Marquee */}
-          <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
-              <Type className="h-3.5 w-3.5" /> 自定义标题与底部指令走马灯
-            </div>
-            <div>
-              <label className="mb-1 block text-xs text-slate-400">
-                自定义点歌板标题（替换原软件名与 Logo，留空则隐藏标题栏）
-              </label>
-              <input
-                value={overlay.board_title ?? "直播间点歌台"}
-                onChange={(e) => updateOverlay({ board_title: e.target.value })}
-                placeholder="例如：阿水直播间点歌台 ♪"
-                className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/45"
-              />
-            </div>
-            <div>
-              <div className="mb-1 flex justify-between text-xs text-slate-300">
-                <span>标题字号倍率（默认高于正文作为大标题）</span>
-                <span className="font-mono text-amber-300">{(overlay.title_font_scale ?? 1.35).toFixed(2)}x</span>
-              </div>
-              <input
-                type="range"
-                min={0.9}
-                max={1.8}
-                step={0.05}
-                value={overlay.title_font_scale ?? 1.35}
-                onChange={(e) => updateOverlay({ title_font_scale: Number(e.target.value) })}
-                className="w-full accent-amber-400"
-              />
-            </div>
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
-                <span>底部指令滚动走马灯</span>
-                <input
-                  type="checkbox"
-                  checked={overlay.show_marquee !== false}
-                  onChange={(e) => updateOverlay({ show_marquee: e.target.checked })}
-                  className="accent-amber-400"
-                />
-              </label>
-              <div className="flex flex-col justify-center rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs">
-                <div className="flex justify-between text-[11px] text-slate-300">
-                  <span>走马灯周期</span>
-                  <span className="font-mono text-amber-300">{overlay.marquee_speed ?? 26}s</span>
-                </div>
-                <input
-                  type="range"
-                  min={10}
-                  max={60}
-                  step={2}
-                  value={overlay.marquee_speed ?? 26}
-                  onChange={(e) => updateOverlay({ marquee_speed: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-            </div>
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-400">
-                自定义走马灯文案（留空则自动实时同步全部已启用点歌/点视频指令）
-              </label>
-              <input
-                value={overlay.marquee_custom_text ?? ""}
-                onChange={(e) => updateOverlay({ marquee_custom_text: e.target.value })}
-                placeholder="留空 = 自动滚动全部平台点歌指令..."
-                className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-1.5 text-xs text-white outline-none focus:border-amber-300/45"
-              />
-            </div>
-          </div>
-
-          {/* Themes */}
-          <div>
-            <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
-              视觉主题皮肤（6 套精选）
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              {THEMES.map((t) => (
-                <button
-                  key={t.id}
-                  onClick={() => updateOverlay({ theme: t.id, accent_color: t.accent })}
-                  className={`rounded-2xl border p-2.5 text-left transition-all ${
-                    overlay.theme === t.id
-                      ? "border-amber-300/45 bg-amber-400/15 text-white"
-                      : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
-                  }`}
-                >
-                  <div className="flex items-center gap-2">
-                    <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.accent }} />
-                    <span className="text-xs font-semibold">{t.name}</span>
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-slate-400">{t.desc}</div>
-                </button>
-              ))}
-            </div>
-          </div>
-
-          {/* Accent Colors */}
-          <div>
-            <div className="mb-2 text-xs font-semibold text-slate-300">主题强调色</div>
-            <div className="flex items-center gap-2.5">
-              {ACCENT_PRESETS.map((c) => (
-                <button
-                  key={c}
-                  onClick={() => updateOverlay({ accent_color: c })}
-                  className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${
-                    overlay.accent_color === c ? "scale-110 border-white" : "border-transparent"
-                  }`}
-                  style={{ backgroundColor: c }}
-                />
-              ))}
-              <input
-                type="color"
-                value={overlay.accent_color}
-                onChange={(e) => updateOverlay({ accent_color: e.target.value })}
-                className="h-7 w-9 cursor-pointer rounded bg-transparent"
-              />
-            </div>
-          </div>
-
-          {/* Dimensions & Typography Sliders */}
-          <div className="space-y-3">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>点歌板宽度</span>
-                  <span className="font-mono text-amber-300">{overlay.card_width ?? 540}px</span>
-                </div>
-                <input
-                  type="range"
-                  min={380}
-                  max={920}
-                  step={10}
-                  value={overlay.card_width ?? 540}
-                  onChange={(e) => updateOverlay({ card_width: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>独立歌词宽度</span>
-                  <span className="font-mono text-emerald-300">{overlay.lyrics_width ?? 780}px</span>
-                </div>
-                <input
-                  type="range"
-                  min={460}
-                  max={1200}
-                  step={20}
-                  value={overlay.lyrics_width ?? 780}
-                  onChange={(e) => updateOverlay({ lyrics_width: Number(e.target.value) })}
-                  className="w-full accent-emerald-400"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>字体缩放（实时生效）</span>
-                  <span className="font-mono text-amber-300">{(overlay.font_scale ?? 1.15).toFixed(2)}x</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.75}
-                  max={2.0}
-                  step={0.05}
-                  value={overlay.font_scale ?? 1.15}
-                  onChange={(e) => updateOverlay({ font_scale: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>整体画面缩放</span>
-                  <span className="font-mono text-amber-300">{overlay.scale.toFixed(2)}x</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.6}
-                  max={2.0}
-                  step={0.05}
-                  value={overlay.scale}
-                  onChange={(e) => updateOverlay({ scale: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>面板不透明度</span>
-                  <span className="font-mono text-amber-300">{Math.round(overlay.opacity * 100)}%</span>
-                </div>
-                <input
-                  type="range"
-                  min={0.25}
-                  max={1}
-                  step={0.01}
-                  value={overlay.opacity}
-                  onChange={(e) => updateOverlay({ opacity: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-              <div>
-                <div className="mb-1 flex justify-between text-xs text-slate-300">
-                  <span>卡片圆角</span>
-                  <span className="font-mono text-amber-300">{overlay.corner_radius}px</span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={32}
-                  step={2}
-                  value={overlay.corner_radius}
-                  onChange={(e) => updateOverlay({ corner_radius: Number(e.target.value) })}
-                  className="w-full accent-amber-400"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* Element Visibility Toggles */}
-          <div className="grid grid-cols-2 gap-2 text-xs">
-            {[
-              { key: "show_lyrics" as const, label: "显示同步歌词" },
-              { key: "show_translation" as const, label: "显示歌词翻译" },
-              { key: "show_queue" as const, label: "显示待播队列" },
-              { key: "show_requester" as const, label: "显示点歌人" },
-              { key: "enable_animations" as const, label: "微粒与动效" },
-            ].map((item) => (
-              <label
-                key={item.key}
-                className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200"
+        {/* Independent Per-Source Customization Inspector */}
+        <div className="glass-panel flex flex-col gap-4 overflow-y-auto rounded-3xl p-5 xl:col-span-5">
+          {/* Inspector Active Widget Header & Isolation Notice */}
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-white/10 bg-black/30 p-1 text-xs">
+              <button
+                onClick={() => setActiveWidget("board")}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                  activeWidget === "board"
+                    ? "bg-amber-400/20 text-amber-200 shadow-inner"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
               >
-                <span>{item.label}</span>
-                <input
-                  type="checkbox"
-                  checked={item.key === "enable_animations" ? overlay.enable_animations !== false : Boolean(overlay[item.key])}
-                  onChange={(e) => updateOverlay({ [item.key]: e.target.checked })}
-                  className="accent-amber-400"
-                />
-              </label>
-            ))}
+                <Layout className="h-3.5 w-3.5" /> 点歌板源
+              </button>
+              <button
+                onClick={() => setActiveWidget("video")}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                  activeWidget === "video"
+                    ? "bg-sky-400/20 text-sky-200 shadow-inner"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Film className="h-3.5 w-3.5" /> 独立视频源
+              </button>
+              <button
+                onClick={() => setActiveWidget("lyrics")}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                  activeWidget === "lyrics"
+                    ? "bg-emerald-400/20 text-emerald-200 shadow-inner"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Music2 className="h-3.5 w-3.5" /> 独立歌词源
+              </button>
+            </div>
+
+            <div
+              className={`flex items-center justify-between gap-2 rounded-2xl border px-3.5 py-2 text-[11px] ${
+                activeWidget === "board"
+                  ? "border-amber-300/30 bg-amber-400/10 text-amber-100"
+                  : activeWidget === "video"
+                  ? "border-sky-400/30 bg-sky-400/10 text-sky-100"
+                  : "border-emerald-400/30 bg-emerald-400/10 text-emerald-100"
+              }`}
+            >
+              <span>
+                {activeWidget === "board"
+                  ? "当前仅修改【点歌板源】，不会影响独立视频源与独立歌词源"
+                  : activeWidget === "video"
+                  ? "当前仅修改【独立视频源】，不会影响点歌板与独立歌词源"
+                  : "当前仅修改【独立歌词源】，不会影响点歌板与独立视频源"}
+              </span>
+              {activeWidget !== "board" && (
+                <button
+                  onClick={() => {
+                    if (activeWidget === "video") {
+                      updateVideo({
+                        theme: overlay.theme === "bar" ? "firefly" : overlay.theme,
+                        accent_color: overlay.accent_color,
+                      });
+                    } else {
+                      updateLyrics({
+                        accent_color: overlay.accent_color,
+                      });
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2 py-0.5 text-[10px] text-white hover:bg-white/20"
+                  title="手动将点歌板当前的主题强调色同步过来（非自动绑定）"
+                >
+                  <Palette className="h-3 w-3" /> 同步点歌板配色
+                </button>
+              )}
+            </div>
           </div>
+
+          {/* ======================== 1. BOARD INSPECTOR ======================== */}
+          {activeWidget === "board" && (
+            <div className="space-y-4">
+              {/* Custom Title & Marquee */}
+              <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-200">
+                  <Type className="h-3.5 w-3.5" /> 自定义点歌板标题与底部指令走马灯
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-400">
+                    自定义点歌板标题（替换软件名与 Logo，留空则隐藏标题栏）
+                  </label>
+                  <input
+                    value={overlay.board_title ?? "直播间点歌台"}
+                    onChange={(e) => updateBoard({ board_title: e.target.value })}
+                    placeholder="例如：阿水直播间点歌台 ♪"
+                    className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/45"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>标题字号倍率（默认高于正文作为大标题）</span>
+                    <span className="font-mono text-amber-300">{(overlay.title_font_scale ?? 1.35).toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.9}
+                    max={1.8}
+                    step={0.05}
+                    value={overlay.title_font_scale ?? 1.35}
+                    onChange={(e) => updateBoard({ title_font_scale: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                    <span>底部指令走马灯</span>
+                    <input
+                      type="checkbox"
+                      checked={overlay.show_marquee !== false}
+                      onChange={(e) => updateBoard({ show_marquee: e.target.checked })}
+                      className="accent-amber-400"
+                    />
+                  </label>
+                  <div className="flex flex-col justify-center rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs">
+                    <div className="flex justify-between text-[11px] text-slate-300">
+                      <span>走马灯周期</span>
+                      <span className="font-mono text-amber-300">{overlay.marquee_speed ?? 26}s</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={60}
+                      step={2}
+                      value={overlay.marquee_speed ?? 26}
+                      onChange={(e) => updateBoard({ marquee_speed: Number(e.target.value) })}
+                      className="w-full accent-amber-400"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] text-slate-400">
+                    自定义走马灯文案（留空自动滚动全部已启用点歌/点视频指令）
+                  </label>
+                  <input
+                    value={overlay.marquee_custom_text ?? ""}
+                    onChange={(e) => updateBoard({ marquee_custom_text: e.target.value })}
+                    placeholder="留空 = 自动滚动全部平台点歌指令..."
+                    className="w-full rounded-xl border border-white/10 bg-black/40 px-3 py-1.5 text-xs text-white outline-none focus:border-amber-300/45"
+                  />
+                </div>
+              </div>
+
+              {/* Board Themes */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
+                  点歌板主题皮肤（6 套精选）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {BOARD_THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => updateBoard({ theme: t.id, accent_color: t.accent })}
+                      className={`rounded-2xl border p-2.5 text-left transition-all ${
+                        overlay.theme === t.id
+                          ? "border-amber-300/45 bg-amber-400/15 text-white"
+                          : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.accent }} />
+                        <span className="text-xs font-semibold">{t.name}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">{t.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Board Accent Color */}
+              <div>
+                <div className="mb-2 text-xs font-semibold text-slate-300">点歌板强调色</div>
+                <div className="flex items-center gap-2.5">
+                  {ACCENT_PRESETS.map((c) => (
+                    <button
+                      key={c}
+                      onClick={() => updateBoard({ accent_color: c })}
+                      className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${
+                        overlay.accent_color === c ? "scale-110 border-white" : "border-transparent"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    value={overlay.accent_color}
+                    onChange={(e) => updateBoard({ accent_color: e.target.value })}
+                    className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                  />
+                </div>
+              </div>
+
+              {/* Board Dimensions & Typography */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>点歌板宽度</span>
+                    <span className="font-mono text-amber-300">{overlay.card_width ?? 540}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={380}
+                    max={920}
+                    step={10}
+                    value={overlay.card_width ?? 540}
+                    onChange={(e) => updateBoard({ card_width: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>点歌板字体缩放</span>
+                    <span className="font-mono text-amber-300">{(overlay.font_scale ?? 1.15).toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.75}
+                    max={2.0}
+                    step={0.05}
+                    value={overlay.font_scale ?? 1.15}
+                    onChange={(e) => updateBoard({ font_scale: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>整体缩放</span>
+                    <span className="font-mono text-amber-300">{overlay.scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.6}
+                    max={2.0}
+                    step={0.05}
+                    value={overlay.scale}
+                    onChange={(e) => updateBoard({ scale: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>不透明度</span>
+                    <span className="font-mono text-amber-300">{Math.round(overlay.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={1}
+                    step={0.01}
+                    value={overlay.opacity}
+                    onChange={(e) => updateBoard({ opacity: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>卡片圆角</span>
+                    <span className="font-mono text-amber-300">{overlay.corner_radius}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={32}
+                    step={2}
+                    value={overlay.corner_radius}
+                    onChange={(e) => updateBoard({ corner_radius: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>最多显示队列数</span>
+                    <span className="font-mono text-amber-300">{overlay.max_visible_queue} 首</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={10}
+                    step={1}
+                    value={overlay.max_visible_queue}
+                    onChange={(e) => updateBoard({ max_visible_queue: Number(e.target.value) })}
+                    className="w-full accent-amber-400"
+                  />
+                </div>
+              </div>
+
+              {/* Board Visibility Toggles */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {[
+                  { key: "show_lyrics" as const, label: "点歌板内嵌歌词" },
+                  { key: "show_translation" as const, label: "内嵌歌词翻译" },
+                  { key: "show_queue" as const, label: "显示待播队列" },
+                  { key: "show_requester" as const, label: "显示点歌人" },
+                  { key: "enable_animations" as const, label: "微粒与切歌动效" },
+                ].map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={item.key === "enable_animations" ? overlay.enable_animations !== false : Boolean(overlay[item.key])}
+                      onChange={(e) => updateBoard({ [item.key]: e.target.checked })}
+                      className="accent-amber-400"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* ======================== 2. VIDEO INSPECTOR ======================== */}
+          {activeWidget === "video" && (
+            <div className="space-y-4">
+              {/* Video Themes */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
+                  独立视频源边框主题（6 套独立皮肤）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {VIDEO_THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => updateVideo({ theme: t.id, accent_color: t.accent })}
+                      className={`rounded-2xl border p-2.5 text-left transition-all ${
+                        videoCfg.theme === t.id
+                          ? "border-sky-400/50 bg-sky-400/15 text-white"
+                          : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.accent }} />
+                        <span className="text-xs font-semibold">{t.name}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">{t.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Video Accent Color */}
+              <div>
+                <div className="mb-2 text-xs font-semibold text-slate-300">视频源 HUD 强调色（进度条与标签）</div>
+                <div className="flex items-center gap-2.5">
+                  {ACCENT_PRESETS.map((c) => (
+                    <button
+                      key={c}
+                      onClick={() => updateVideo({ accent_color: c })}
+                      className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${
+                        videoCfg.accent_color === c ? "scale-110 border-white" : "border-transparent"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    value={videoCfg.accent_color}
+                    onChange={(e) => updateVideo({ accent_color: e.target.value })}
+                    className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                  />
+                </div>
+              </div>
+
+              {/* Fill Canvas vs Custom Width */}
+              <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
+                <label className="flex cursor-pointer items-center justify-between text-xs text-slate-200">
+                  <div>
+                    <div className="font-semibold">铺满 OBS 浏览器源画布（推荐）</div>
+                    <div className="text-[11px] text-slate-400">
+                      开启后直接在 OBS 中拉红框即可自由缩放 16:9 画面；关闭后按下方固定像素宽度渲染
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={videoCfg.fill_canvas}
+                    onChange={(e) => updateVideo({ fill_canvas: e.target.checked })}
+                    className="accent-sky-400"
+                  />
+                </label>
+
+                {!videoCfg.fill_canvas && (
+                  <div className="grid grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <div className="mb-1 flex justify-between text-xs text-slate-300">
+                        <span>固定视频宽度</span>
+                        <span className="font-mono text-sky-300">{videoCfg.width}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={480}
+                        max={1920}
+                        step={20}
+                        value={videoCfg.width}
+                        onChange={(e) => updateVideo({ width: Number(e.target.value) })}
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+                    <div>
+                      <div className="mb-1 flex justify-between text-xs text-slate-300">
+                        <span>视频画面缩放</span>
+                        <span className="font-mono text-sky-300">{videoCfg.scale.toFixed(2)}x</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.0}
+                        step={0.05}
+                        value={videoCfg.scale}
+                        onChange={(e) => updateVideo({ scale: Number(e.target.value) })}
+                        className="w-full accent-sky-400"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Video Typography, Opacity, Radius */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>视频信息栏字号缩放</span>
+                    <span className="font-mono text-sky-300">{videoCfg.font_scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.65}
+                    max={2.2}
+                    step={0.05}
+                    value={videoCfg.font_scale}
+                    onChange={(e) => updateVideo({ font_scale: Number(e.target.value) })}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>视频源不透明度</span>
+                    <span className="font-mono text-sky-300">{Math.round(videoCfg.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.3}
+                    max={1}
+                    step={0.01}
+                    value={videoCfg.opacity}
+                    onChange={(e) => updateVideo({ opacity: Number(e.target.value) })}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>视频边框圆角</span>
+                    <span className="font-mono text-sky-300">{videoCfg.corner_radius}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={32}
+                    step={2}
+                    value={videoCfg.corner_radius}
+                    onChange={(e) => updateVideo({ corner_radius: Number(e.target.value) })}
+                    className="w-full accent-sky-400"
+                  />
+                </div>
+              </div>
+
+              {/* Video Toggles */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {[
+                  { key: "show_hud" as const, label: "显示底部标题 HUD" },
+                  { key: "show_requester" as const, label: "显示点视频观众" },
+                  { key: "show_progress" as const, label: "显示视频进度条" },
+                  { key: "enable_animations" as const, label: "切视频进场动效" },
+                ].map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(videoCfg[item.key])}
+                      onChange={(e) => updateVideo({ [item.key]: e.target.checked })}
+                      className="accent-sky-400"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* ======================== 3. LYRICS INSPECTOR ======================== */}
+          {activeWidget === "lyrics" && (
+            <div className="space-y-4">
+              {/* Lyrics Themes */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
+                  独立歌词源风格皮肤（7 套独立样式）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {LYRICS_THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => updateLyrics({ theme: t.id, accent_color: t.accent })}
+                      className={`rounded-2xl border p-2.5 text-left transition-all ${
+                        lyricsCfg.theme === t.id
+                          ? "border-emerald-400/50 bg-emerald-400/15 text-white"
+                          : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: t.accent }} />
+                        <span className="text-xs font-semibold">{t.name}</span>
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">{t.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Lyrics Colors & Alignment */}
+              <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
+                <div>
+                  <div className="mb-2 text-xs font-semibold text-slate-300">当前高亮歌词颜色</div>
+                  <div className="flex items-center gap-2.5">
+                    {ACCENT_PRESETS.map((c) => (
+                      <button
+                        key={c}
+                        onClick={() => updateLyrics({ accent_color: c })}
+                        className={`h-7 w-7 rounded-full border-2 transition-transform hover:scale-110 ${
+                          lyricsCfg.accent_color === c ? "scale-110 border-white" : "border-transparent"
+                        }`}
+                        style={{ backgroundColor: c }}
+                      />
+                    ))}
+                    <input
+                      type="color"
+                      value={lyricsCfg.accent_color}
+                      onChange={(e) => updateLyrics({ accent_color: e.target.value })}
+                      className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs text-slate-300">翻译与上下句文字色</span>
+                    <input
+                      type="color"
+                      value={lyricsCfg.text_color}
+                      onChange={(e) => updateLyrics({ text_color: e.target.value })}
+                      className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                    />
+                  </div>
+
+                  <div className="inline-flex rounded-xl border border-white/10 bg-black/35 p-0.5 text-xs">
+                    {[
+                      { id: "left", label: "左对齐", icon: AlignLeft },
+                      { id: "center", label: "居中", icon: AlignCenter },
+                      { id: "right", label: "右对齐", icon: AlignRight },
+                    ].map((al) => {
+                      const Icon = al.icon;
+                      return (
+                        <button
+                          key={al.id}
+                          onClick={() => updateLyrics({ align: al.id })}
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 ${
+                            lyricsCfg.align === al.id
+                              ? "bg-emerald-400/20 font-medium text-emerald-200"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          <Icon className="h-3.5 w-3.5" /> {al.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {/* Lyrics Dimensions & Typography */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>独立歌词宽度</span>
+                    <span className="font-mono text-emerald-300">{lyricsCfg.width}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={360}
+                    max={1400}
+                    step={20}
+                    value={lyricsCfg.width}
+                    onChange={(e) => updateLyrics({ width: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>歌词字体缩放</span>
+                    <span className="font-mono text-emerald-300">{lyricsCfg.font_scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.65}
+                    max={2.4}
+                    step={0.05}
+                    value={lyricsCfg.font_scale}
+                    onChange={(e) => updateLyrics({ font_scale: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>歌词整体缩放</span>
+                    <span className="font-mono text-emerald-300">{lyricsCfg.scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={lyricsCfg.scale}
+                    onChange={(e) => updateLyrics({ scale: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>歌词不透明度</span>
+                    <span className="font-mono text-emerald-300">{Math.round(lyricsCfg.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={1}
+                    step={0.01}
+                    value={lyricsCfg.opacity}
+                    onChange={(e) => updateLyrics({ opacity: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                {lyricsCfg.theme !== "transparent" && (
+                  <div className="col-span-2">
+                    <div className="mb-1 flex justify-between text-xs text-slate-300">
+                      <span>字幕底板圆角</span>
+                      <span className="font-mono text-emerald-300">{lyricsCfg.corner_radius}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={36}
+                      step={2}
+                      value={lyricsCfg.corner_radius}
+                      onChange={(e) => updateLyrics({ corner_radius: Number(e.target.value) })}
+                      className="w-full accent-emerald-400"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {/* Lyrics Toggles */}
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                {[
+                  { key: "show_prev_next" as const, label: "显示上下句歌词" },
+                  { key: "show_translation" as const, label: "显示双语翻译" },
+                  { key: "enable_animations" as const, label: "歌词切换动效" },
+                ].map((item) => (
+                  <label
+                    key={item.key}
+                    className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200"
+                  >
+                    <span>{item.label}</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(lyricsCfg[item.key])}
+                      onChange={(e) => updateLyrics({ [item.key]: e.target.checked })}
+                      className="accent-emerald-400"
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>

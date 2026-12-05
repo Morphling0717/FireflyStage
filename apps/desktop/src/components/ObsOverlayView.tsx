@@ -3,6 +3,8 @@ import { Disc3, Film, Music2, User } from "lucide-react";
 import {
   formatTime,
   providerBadge,
+  resolveLyricsWidget,
+  resolveVideoWidget,
   type DiangeConfig,
   type NowPlaying,
   type OverlayConfig,
@@ -88,6 +90,53 @@ export function buildCommandMarqueeItems(diange?: DiangeConfig, qiege?: QiegeCon
   return items.length > 0 ? items : ["点歌 <歌名>", "点视频 <BV号>", "切歌"];
 }
 
+function getThemeSurface(theme: string, isLiveObs: boolean): string {
+  // IMPORTANT for 100% OBS transparency:
+  // In live OBS Browser Source (`isLiveObs = true`), avoid `backdrop-blur-*` and huge outer dark
+  // `shadow-[0_20px_60px_rgba(0,0,0,0.68)]`, which cause CEF/OBS to render a faint smoky dark film
+  // on the surrounding transparent canvas!
+  if (theme === "transparent" || theme === "minimal") {
+    return "bg-transparent border-transparent";
+  }
+  if (theme === "pill") {
+    return isLiveObs
+      ? "bg-[#090d19]/82 border-white/18"
+      : "bg-[#090d19]/76 border-white/18 backdrop-blur-xl";
+  }
+  if (isLiveObs) {
+    switch (theme) {
+      case "glass":
+        return "bg-slate-900/72 border-white/25";
+      case "vinyl":
+        return "bg-[#17110f]/92 border-amber-200/25";
+      case "cyber":
+        return "bg-[#070b18]/92 border-cyan-400/45";
+      case "sakura":
+        return "bg-gradient-to-br from-[#241322]/90 via-[#1a1020]/90 to-[#140e1c]/92 border-pink-300/35";
+      case "bar":
+        return "bg-[#0b0f1c]/88 border-white/18";
+      case "firefly":
+      default:
+        return "bg-[#0c1020]/88 border-amber-300/28";
+    }
+  }
+  switch (theme) {
+    case "glass":
+      return "bg-slate-900/62 border-white/22 backdrop-blur-xl";
+    case "vinyl":
+      return "bg-[#17110f]/90 border-amber-200/22 backdrop-blur-lg";
+    case "cyber":
+      return "bg-[#070b18]/90 border-cyan-400/40 backdrop-blur-lg";
+    case "sakura":
+      return "bg-gradient-to-br from-[#241322]/88 via-[#1a1020]/88 to-[#140e1c]/90 border-pink-300/30 backdrop-blur-xl";
+    case "bar":
+      return "bg-[#0b0f1c]/86 border-white/15 backdrop-blur-xl";
+    case "firefly":
+    default:
+      return "bg-[#0c1020]/86 border-amber-300/25 backdrop-blur-xl";
+  }
+}
+
 export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   widget = "auto",
   status,
@@ -131,21 +180,26 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
     }
   }, [status, volume, muted, audioEnabled, shouldRenderVideoPlayer, isVideoStage, nowPlaying?.proxy_url]);
 
+  // Board-specific visual settings (isolated from Video & Lyrics widgets)
   const theme = overlay.theme || "firefly";
   const accent = overlay.accent_color || "#f5b95f";
   const radius = `${overlay.corner_radius ?? 20}px`;
   const fontScale = Math.max(0.65, Math.min(2.2, overlay.font_scale ?? 1.15));
   const titleFontScale = Math.max(0.8, Math.min(2.0, overlay.title_font_scale ?? 1.35));
   const cardWidth = Math.max(360, Math.min(960, overlay.card_width ?? 540));
-  const lyricsWidth = Math.max(420, Math.min(1280, overlay.lyrics_width ?? 780));
   const animOn = overlay.enable_animations !== false;
   const boardTitle = (overlay.board_title ?? "直播间点歌台").trim();
   const showMarquee = overlay.show_marquee !== false;
   const marqueeSpeed = Math.max(8, Math.min(80, overlay.marquee_speed ?? 26));
   const lyricsSeparate = overlay.lyrics_mode === "separate";
 
-  // Helper that actually applies `fontScale` cleanly in px so font scaling ALWAYS works!
-  const fs = (basePx: number) => `${Math.round(basePx * fontScale * 10) / 10}px`;
+  // Independent Video & Lyrics widget configs
+  const videoCfg = resolveVideoWidget(overlay);
+  const lyricsCfg = resolveLyricsWidget(overlay);
+
+  // Helper that actually applies a widget's own `fontScale` cleanly in px so scaling ALWAYS works!
+  const scalePx = (basePx: number, factor: number) => `${Math.round(basePx * factor * 10) / 10}px`;
+  const fs = (basePx: number) => scalePx(basePx, fontScale);
 
   const marqueeText = useMemo(() => {
     const custom = (overlay.marquee_custom_text || "").trim();
@@ -153,44 +207,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
     return buildCommandMarqueeItems(diange, qiege).join("   ✦   ");
   }, [overlay.marquee_custom_text, diange, qiege]);
 
-  // IMPORTANT for 100% OBS transparency:
-  // In live OBS Browser Source (`isLiveObs = true`), avoid `backdrop-blur-*` and huge outer dark
-  // `shadow-[0_20px_60px_rgba(0,0,0,0.68)]`, which cause CEF/OBS to render a faint smoky dark film
-  // on the surrounding transparent canvas!
-  const themeSurface = (() => {
-    if (isLiveObs) {
-      switch (theme) {
-        case "glass":
-          return "bg-slate-900/72 border-white/25";
-        case "vinyl":
-          return "bg-[#17110f]/92 border-amber-200/25";
-        case "cyber":
-          return "bg-[#070b18]/92 border-cyan-400/45";
-        case "sakura":
-          return "bg-gradient-to-br from-[#241322]/90 via-[#1a1020]/90 to-[#140e1c]/92 border-pink-300/35";
-        case "bar":
-          return "bg-[#0b0f1c]/88 border-white/18";
-        case "firefly":
-        default:
-          return "bg-[#0c1020]/88 border-amber-300/28";
-      }
-    }
-    switch (theme) {
-      case "glass":
-        return "bg-slate-900/62 border-white/22 backdrop-blur-xl";
-      case "vinyl":
-        return "bg-[#17110f]/90 border-amber-200/22 backdrop-blur-lg";
-      case "cyber":
-        return "bg-[#070b18]/90 border-cyan-400/40 backdrop-blur-lg";
-      case "sakura":
-        return "bg-gradient-to-br from-[#241322]/88 via-[#1a1020]/88 to-[#140e1c]/90 border-pink-300/30 backdrop-blur-xl";
-      case "bar":
-        return "bg-[#0b0f1c]/86 border-white/15 backdrop-blur-xl";
-      case "firefly":
-      default:
-        return "bg-[#0c1020]/86 border-amber-300/25 backdrop-blur-xl";
-    }
-  })();
+  const themeSurface = getThemeSurface(theme, isLiveObs);
 
   const pct =
     nowPlaying && nowPlaying.duration_secs > 0
@@ -201,16 +218,34 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
 
   // =========================================================================
   // 1. STANDALONE SCROLLING LYRICS OBS SOURCE (`?widget=lyrics`)
+  //    100% independent theme, colors, font scale, alignment, width & opacity!
   // =========================================================================
   if (effectiveWidget === "lyrics") {
-    if (!overlay.show_lyrics) {
-      return null;
-    }
+    const lTheme = lyricsCfg.theme || "transparent";
+    const lAccent = lyricsCfg.accent_color || "#f5b95f";
+    const lText = lyricsCfg.text_color || "#ffffff";
+    const lWidth = Math.max(360, Math.min(1400, lyricsCfg.width ?? 780));
+    const lScale = Math.max(0.5, Math.min(2.0, lyricsCfg.scale ?? 1.0));
+    const lFontScale = Math.max(0.65, Math.min(2.4, lyricsCfg.font_scale ?? 1.2));
+    const lOpacity = Math.max(0.2, Math.min(1, lyricsCfg.opacity ?? 0.98));
+    const lRadius = `${lyricsCfg.corner_radius ?? 18}px`;
+    const lAnim = lyricsCfg.enable_animations !== false;
+    const lAlignCls =
+      lyricsCfg.align === "left"
+        ? "text-left"
+        : lyricsCfg.align === "right"
+        ? "text-right"
+        : "text-center";
+    const lFs = (basePx: number) => scalePx(basePx, lFontScale);
+    const lIsTransparent = lTheme === "transparent";
+    const lSurface = getThemeSurface(lTheme, isLiveObs);
+    const lShadowCls = lIsTransparent ? "obs-lyric-shadow" : "";
+
     const lyricNow = nowPlaying?.lyric_now;
-    const prevLine = lyricNow?.prev?.[lyricNow.prev.length - 1]?.text || "";
+    const prevLine = lyricsCfg.show_prev_next ? lyricNow?.prev?.[lyricNow.prev.length - 1]?.text || "" : "";
     const curLine = lyricNow?.now?.text || "";
-    const transLine = overlay.show_translation ? nowPlaying?.lyric_trans?.text || "" : "";
-    const nextLine = lyricNow?.next?.[0]?.text || "";
+    const transLine = lyricsCfg.show_translation ? nowPlaying?.lyric_trans?.text || "" : "";
+    const nextLine = lyricsCfg.show_prev_next ? lyricNow?.next?.[0]?.text || "" : "";
 
     if (!nowPlaying || (!curLine && !nextLine && !prevLine)) {
       if (isLiveObs) {
@@ -219,16 +254,20 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
       }
       return (
         <div
-          className="select-none text-center"
+          className={`select-none ${lAlignCls} ${
+            lIsTransparent ? "px-4 py-2" : `relative overflow-hidden border px-6 py-4 ${lSurface}`
+          }`}
           style={{
-            width: `${lyricsWidth}px`,
+            width: `${lWidth}px`,
             maxWidth: "100%",
-            transform: `scale(${overlay.scale || 1})`,
+            transform: `scale(${lScale})`,
             transformOrigin: "top left",
-            opacity: overlay.opacity ?? 0.96,
+            opacity: lOpacity,
+            borderRadius: lIsTransparent ? undefined : lRadius,
+            background: lIsTransparent ? "transparent" : undefined,
           }}
         >
-          <div className="obs-lyric-shadow font-semibold text-slate-300/80" style={{ fontSize: fs(24) }}>
+          <div className={`${lShadowCls} font-semibold text-slate-300/80`} style={{ fontSize: lFs(24) }}>
             等待歌曲歌词滚动中 ♪
           </div>
         </div>
@@ -237,32 +276,48 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
 
     return (
       <div
-        className="select-none px-4 py-2 text-center"
+        className={`relative select-none ${lAlignCls} ${
+          lIsTransparent ? "px-4 py-2" : `overflow-hidden border px-6 py-4 ${lSurface}`
+        }`}
         style={{
-          width: `${lyricsWidth}px`,
+          width: `${lWidth}px`,
           maxWidth: "100%",
-          transform: `scale(${overlay.scale || 1})`,
+          transform: `scale(${lScale})`,
           transformOrigin: "top left",
-          opacity: overlay.opacity ?? 0.96,
-          background: "transparent",
+          opacity: lOpacity,
+          borderRadius: lIsTransparent ? undefined : lRadius,
+          background: lIsTransparent ? "transparent" : undefined,
         }}
       >
+        {lTheme === "cyber" && (
+          <div className="cyber-scanlines pointer-events-none absolute inset-0 opacity-70" />
+        )}
+        {lTheme === "sakura" && lAnim && (
+          <span className="animate-petal pointer-events-none absolute right-8 top-2 h-2 w-3 rounded-full bg-pink-300/75" />
+        )}
+        {lTheme === "firefly" && lAnim && (
+          <span
+            className="animate-firefly pointer-events-none absolute right-6 top-3 h-1.5 w-1.5 rounded-full"
+            style={{ backgroundColor: lAccent }}
+          />
+        )}
+
         {prevLine && (
           <div
-            className="obs-lyric-shadow truncate font-medium text-slate-300/65 transition-all duration-300"
-            style={{ fontSize: fs(16), lineHeight: 1.45 }}
+            className={`relative ${lShadowCls} truncate font-medium opacity-60 transition-all duration-300`}
+            style={{ color: lText, fontSize: lFs(16), lineHeight: 1.45 }}
           >
             {prevLine}
           </div>
         )}
         <div
           key={`${nowPlaying.item.id}-${lyricNow?.index ?? 0}`}
-          className={`obs-lyric-shadow mt-1 font-extrabold tracking-wide transition-all duration-300 ${
-            animOn ? "animate-track-enter" : ""
+          className={`relative ${lShadowCls} mt-1 font-extrabold tracking-wide transition-all duration-300 ${
+            lAnim ? "animate-track-enter" : ""
           }`}
           style={{
-            color: accent,
-            fontSize: fs(30),
+            color: lAccent,
+            fontSize: lFs(30),
             lineHeight: 1.35,
           }}
         >
@@ -270,16 +325,16 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         </div>
         {transLine && (
           <div
-            className="obs-lyric-shadow mt-1 font-semibold text-white/95"
-            style={{ fontSize: fs(19), lineHeight: 1.4 }}
+            className={`relative ${lShadowCls} mt-1 font-semibold opacity-95`}
+            style={{ color: lText, fontSize: lFs(19), lineHeight: 1.4 }}
           >
             {transLine}
           </div>
         )}
         {nextLine && (
           <div
-            className="obs-lyric-shadow mt-1.5 truncate font-medium text-slate-300/75"
-            style={{ fontSize: fs(16), lineHeight: 1.45 }}
+            className={`relative ${lShadowCls} mt-1.5 truncate font-medium opacity-70`}
+            style={{ color: lText, fontSize: lFs(16), lineHeight: 1.45 }}
           >
             {nextLine}
           </div>
@@ -290,8 +345,28 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
 
   // =========================================================================
   // 2. STANDALONE VIDEO STAGE OBS SOURCE (`?widget=video`) OR LEGACY COMBINED
+  //    When `?widget=video`, 100% controlled by `overlay.video`!
   // =========================================================================
   if (effectiveWidget === "video" || (effectiveWidget === "all" && isVideoStage)) {
+    const isDedicatedVideo = effectiveWidget === "video";
+    const vTheme = isDedicatedVideo ? videoCfg.theme || "firefly" : theme;
+    const vAccent = isDedicatedVideo ? videoCfg.accent_color || "#38bdf8" : accent;
+    const vFontScale = isDedicatedVideo
+      ? Math.max(0.65, Math.min(2.2, videoCfg.font_scale ?? 1.1))
+      : fontScale;
+    const vFs = (basePx: number) => scalePx(basePx, vFontScale);
+    const vScale = isDedicatedVideo ? Math.max(0.5, Math.min(2.0, videoCfg.scale ?? 1.0)) : overlay.scale || 1;
+    const vOpacity = isDedicatedVideo ? Math.max(0.25, Math.min(1, videoCfg.opacity ?? 1.0)) : overlay.opacity ?? 0.95;
+    const vRadius = isDedicatedVideo ? `${videoCfg.corner_radius ?? 16}px` : radius;
+    const vAnim = isDedicatedVideo ? videoCfg.enable_animations !== false : animOn;
+    const vShowHud = isDedicatedVideo ? videoCfg.show_hud !== false : true;
+    const vShowRequester = isDedicatedVideo ? videoCfg.show_requester !== false : overlay.show_requester;
+    const vShowProgress = isDedicatedVideo ? videoCfg.show_progress !== false : true;
+    const vFillCanvas = isDedicatedVideo ? videoCfg.fill_canvas !== false : overlay.video_layout === "fullscreen";
+    const vWidth = Math.max(420, Math.min(1920, videoCfg.width ?? 960));
+    const vIsMinimal = vTheme === "minimal";
+    const vSurface = getThemeSurface(vTheme, isLiveObs);
+
     if (!isVideoStage || !nowPlaying) {
       if (isLiveObs) {
         // 100% pure transparent when no BV video is active!
@@ -299,43 +374,68 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
       }
       return (
         <div
-          className={`flex aspect-video w-[720px] max-w-full flex-col items-center justify-center border ${themeSurface}`}
-          style={{ borderRadius: radius }}
+          className={`flex aspect-video max-w-full flex-col items-center justify-center ${
+            vIsMinimal ? "border border-dashed border-white/25 bg-black/75" : `border ${vSurface}`
+          }`}
+          style={{
+            width: `${Math.min(vWidth, 720)}px`,
+            borderRadius: vRadius,
+            opacity: vOpacity,
+            transform: `scale(${vScale})`,
+            transformOrigin: "top left",
+          }}
         >
-          <Film className="h-12 w-12 text-sky-400/70" />
-          <div className="mt-2 font-semibold text-slate-200" style={{ fontSize: fs(16) }}>
+          <Film className="h-12 w-12" style={{ color: vAccent }} />
+          <div className="mt-2 font-semibold text-slate-200" style={{ fontSize: vFs(16) }}>
             独立 BV 视频舞台源（无视频播放时在 OBS 中 100% 透明隐藏）
           </div>
-          <div className="mt-1 text-slate-400" style={{ fontSize: fs(12) }}>
-            点播视频后将按 16:9 比例独立展示，完全不挤压或错位点歌板
+          <div className="mt-1 text-slate-400" style={{ fontSize: vFs(12) }}>
+            主题、字号、圆角与大小均与点歌板/歌词源完全独立调试
           </div>
         </div>
       );
     }
 
-    const isDedicatedVideo = effectiveWidget === "video";
-    const isFullscreen = isDedicatedVideo || overlay.video_layout === "fullscreen";
+    const isFullscreen = (isDedicatedVideo && vFillCanvas && isLiveObs) || (!isDedicatedVideo && overlay.video_layout === "fullscreen");
     const isPip = !isDedicatedVideo && overlay.video_layout === "pip";
 
     return (
       <div
-        className={`relative select-none ${animOn ? "animate-track-enter" : ""} ${
-          isFullscreen ? "h-full w-full" : isPip ? "w-[480px]" : "w-[760px] max-w-full"
+        className={`relative select-none ${vAnim ? "animate-track-enter" : ""} ${
+          isFullscreen ? "h-full w-full" : isPip ? "w-[480px]" : "max-w-full"
         }`}
         style={
-          isDedicatedVideo
-            ? { opacity: overlay.opacity ?? 1 }
+          isFullscreen
+            ? { opacity: vOpacity }
+            : isDedicatedVideo && vFillCanvas
+            ? {
+                width: "100%",
+                opacity: vOpacity,
+              }
             : {
-                transform: `scale(${overlay.scale || 1})`,
+                width: isDedicatedVideo ? `${vWidth}px` : "760px",
+                transform: `scale(${vScale})`,
                 transformOrigin: "top left",
-                opacity: overlay.opacity ?? 0.95,
+                opacity: vOpacity,
               }
         }
       >
         <div
-          className={`relative overflow-hidden ${isDedicatedVideo ? "h-full w-full bg-black" : `border ${themeSurface}`}`}
-          style={{ borderRadius: isFullscreen ? "0px" : radius }}
+          className={`relative overflow-hidden ${
+            isFullscreen
+              ? vIsMinimal
+                ? "h-full w-full bg-black"
+                : `h-full w-full border ${vSurface}`
+              : vIsMinimal
+              ? "bg-black"
+              : `border ${vSurface}`
+          }`}
+          style={{ borderRadius: isFullscreen && vIsMinimal ? "0px" : vRadius }}
         >
+          {vTheme === "cyber" && (
+            <div className="cyber-scanlines pointer-events-none absolute inset-0 z-10 opacity-45" />
+          )}
+
           {nowPlaying.proxy_url ? (
             <video
               ref={videoRef}
@@ -345,7 +445,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               playsInline
               muted={muted || !audioEnabled}
               className={`w-full bg-black object-contain ${
-                isFullscreen ? "h-full" : isPip ? "aspect-video" : "aspect-video max-h-[440px]"
+                isFullscreen ? "h-full" : isPip ? "aspect-video" : "aspect-video"
               }`}
               onTimeUpdate={(e) => {
                 if (!isLiveObs || !onVideoProgress) return;
@@ -367,61 +467,66 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               }}
             />
           ) : (
-            <div
-              className={`relative flex w-full flex-col items-center justify-center bg-gradient-to-br from-slate-900 via-[#121933] to-slate-950 ${
-                isFullscreen ? "aspect-video" : isPip ? "aspect-video" : "aspect-video max-h-[380px]"
-              }`}
-            >
-              <Film className="h-14 w-14 text-sky-400/80" />
-              <div className="mt-2 font-medium text-slate-200" style={{ fontSize: fs(15) }}>
+            <div className="relative flex aspect-video w-full flex-col items-center justify-center bg-gradient-to-br from-slate-900 via-[#121933] to-slate-950">
+              <Film className="h-14 w-14 opacity-85" style={{ color: vAccent }} />
+              <div className="mt-2 font-medium text-slate-200" style={{ fontSize: vFs(15) }}>
                 独立 BV 视频舞台源（16:9 联动画面）
               </div>
+              {!vFillCanvas && (
+                <div className="mt-1 font-mono text-slate-400" style={{ fontSize: vFs(11) }}>
+                  固定宽度：{vWidth}px · 缩放 {vScale.toFixed(2)}x
+                </div>
+              )}
             </div>
           )}
 
-          {/* Video Corner HUD */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/88 via-black/48 to-transparent px-5 pb-3.5 pt-10">
-            <div className="flex items-end justify-between gap-3">
-              <div className="min-w-0">
-                <div className="mb-1 flex items-center gap-2">
-                  <span
-                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-slate-950"
-                    style={{ backgroundColor: accent, fontSize: fs(11) }}
-                  >
-                    <Film className="h-3.5 w-3.5" />
-                    BV 视频点播
-                  </span>
-                  {overlay.show_requester && (
+          {/* Video Corner HUD (independently styled & toggleable) */}
+          {vShowHud && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/88 via-black/48 to-transparent px-5 pb-3.5 pt-10">
+              <div className="flex items-end justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="mb-1 flex items-center gap-2">
                     <span
-                      className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-slate-100"
-                      style={{ fontSize: fs(11) }}
+                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-slate-950"
+                      style={{ backgroundColor: vAccent, fontSize: vFs(11) }}
                     >
-                      <User className="h-3.5 w-3.5 opacity-85" />
-                      {nowPlaying.item.requester.name}
+                      <Film className="h-3.5 w-3.5" />
+                      BV 视频点播
                     </span>
-                  )}
+                    {vShowRequester && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-slate-100"
+                        style={{ fontSize: vFs(11) }}
+                      >
+                        <User className="h-3.5 w-3.5 opacity-85" />
+                        {nowPlaying.item.requester.name}
+                      </span>
+                    )}
+                  </div>
+                  <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: vFs(18) }}>
+                    {nowPlaying.item.media.title}
+                  </div>
+                  <div className="truncate text-slate-300" style={{ fontSize: vFs(13) }}>
+                    UP主：{nowPlaying.item.media.artist || "Bilibili"} · {nowPlaying.item.media.meta.identifier}
+                  </div>
                 </div>
-                <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: fs(18) }}>
-                  {nowPlaying.item.media.title}
-                </div>
-                <div className="truncate text-slate-300" style={{ fontSize: fs(13) }}>
-                  UP主：{nowPlaying.item.media.artist || "Bilibili"} · {nowPlaying.item.media.meta.identifier}
+                <div
+                  className="shrink-0 font-mono tabular-nums text-slate-200"
+                  style={{ fontSize: vFs(13) }}
+                >
+                  {formatTime(nowPlaying.position_secs)} / {formatTime(nowPlaying.duration_secs)}
                 </div>
               </div>
-              <div
-                className="shrink-0 font-mono tabular-nums text-slate-200"
-                style={{ fontSize: fs(13) }}
-              >
-                {formatTime(nowPlaying.position_secs)} / {formatTime(nowPlaying.duration_secs)}
-              </div>
+              {vShowProgress && (
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/20">
+                  <div
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{ width: `${pct}%`, backgroundColor: vAccent }}
+                  />
+                </div>
+              )}
             </div>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/20">
-              <div
-                className="h-full rounded-full transition-all duration-300"
-                style={{ width: `${pct}%`, backgroundColor: accent }}
-              />
-            </div>
-          </div>
+          )}
         </div>
 
         {/* Compact next-up pill under legacy non-fullscreen video */}

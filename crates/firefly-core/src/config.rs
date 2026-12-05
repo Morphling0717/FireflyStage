@@ -333,6 +333,151 @@ impl Default for QiegeConfig {
     }
 }
 
+/// Independent style & layout config for the standalone BV Video OBS source (`?widget=video`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VideoWidgetConfig {
+    /// Theme skin: "minimal" | "firefly" | "glass" | "vinyl" | "cyber" | "sakura"
+    #[serde(default = "default_video_theme")]
+    pub theme: String,
+    #[serde(default = "default_video_accent")]
+    pub accent_color: String,
+    /// Stretch to fill the OBS browser source canvas (recommended 1280x720) vs use explicit `width`
+    #[serde(default = "default_true")]
+    pub fill_canvas: bool,
+    /// Fixed width in px when `fill_canvas` is false (480..1920)
+    #[serde(default = "default_video_width")]
+    pub width: u16,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default = "default_video_font_scale")]
+    pub font_scale: f32,
+    #[serde(default = "default_video_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_video_radius")]
+    pub corner_radius: u16,
+    #[serde(default = "default_true")]
+    pub show_hud: bool,
+    #[serde(default = "default_true")]
+    pub show_requester: bool,
+    #[serde(default = "default_true")]
+    pub show_progress: bool,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
+}
+
+fn default_video_theme() -> String {
+    "firefly".into()
+}
+fn default_video_accent() -> String {
+    "#38bdf8".into()
+}
+fn default_video_width() -> u16 {
+    960
+}
+fn default_scale() -> f32 {
+    1.0
+}
+fn default_video_font_scale() -> f32 {
+    1.1
+}
+fn default_video_opacity() -> f32 {
+    1.0
+}
+fn default_video_radius() -> u16 {
+    16
+}
+
+impl Default for VideoWidgetConfig {
+    fn default() -> Self {
+        Self {
+            theme: default_video_theme(),
+            accent_color: default_video_accent(),
+            fill_canvas: true,
+            width: default_video_width(),
+            scale: default_scale(),
+            font_scale: default_video_font_scale(),
+            opacity: default_video_opacity(),
+            corner_radius: default_video_radius(),
+            show_hud: true,
+            show_requester: true,
+            show_progress: true,
+            enable_animations: true,
+        }
+    }
+}
+
+/// Independent style & layout config for the standalone Scrolling Lyrics OBS source (`?widget=lyrics`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LyricsWidgetConfig {
+    /// Theme skin: "transparent" | "pill" | "firefly" | "glass" | "vinyl" | "cyber" | "sakura"
+    #[serde(default = "default_lyrics_theme")]
+    pub theme: String,
+    #[serde(default = "default_lyrics_accent")]
+    pub accent_color: String,
+    #[serde(default = "default_lyrics_text_color")]
+    pub text_color: String,
+    #[serde(default = "default_lyrics_width")]
+    pub width: u16,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default = "default_lyrics_font_scale")]
+    pub font_scale: f32,
+    #[serde(default = "default_lyrics_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_lyrics_radius")]
+    pub corner_radius: u16,
+    /// Horizontal alignment: "left" | "center" | "right"
+    #[serde(default = "default_lyrics_align")]
+    pub align: String,
+    #[serde(default = "default_true")]
+    pub show_prev_next: bool,
+    #[serde(default = "default_true")]
+    pub show_translation: bool,
+    #[serde(default = "default_true")]
+    pub enable_animations: bool,
+}
+
+fn default_lyrics_theme() -> String {
+    "transparent".into()
+}
+fn default_lyrics_accent() -> String {
+    "#f5b95f".into()
+}
+fn default_lyrics_text_color() -> String {
+    "#ffffff".into()
+}
+fn default_lyrics_font_scale() -> f32 {
+    1.2
+}
+fn default_lyrics_opacity() -> f32 {
+    0.98
+}
+fn default_lyrics_radius() -> u16 {
+    18
+}
+fn default_lyrics_align() -> String {
+    "center".into()
+}
+
+impl Default for LyricsWidgetConfig {
+    fn default() -> Self {
+        Self {
+            theme: default_lyrics_theme(),
+            accent_color: default_lyrics_accent(),
+            text_color: default_lyrics_text_color(),
+            width: default_lyrics_width(),
+            scale: default_scale(),
+            font_scale: default_lyrics_font_scale(),
+            opacity: default_lyrics_opacity(),
+            corner_radius: default_lyrics_radius(),
+            align: default_lyrics_align(),
+            show_prev_next: true,
+            show_translation: true,
+            enable_animations: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OverlayConfig {
     /// Visual preset: "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | "bar"
@@ -376,9 +521,15 @@ pub struct OverlayConfig {
     /// Lyrics presentation mode: `"embedded"` (inside board) or `"separate"` (`/overlay.html?widget=lyrics`)
     #[serde(default = "default_lyrics_mode")]
     pub lyrics_mode: String,
-    /// Base width in px for the standalone scrolling lyrics OBS source
+    /// Base width in px for the standalone scrolling lyrics OBS source (legacy fallback)
     #[serde(default = "default_lyrics_width")]
     pub lyrics_width: u16,
+    /// Fully independent visual/sizing configuration for `?widget=video`
+    #[serde(default)]
+    pub video: VideoWidgetConfig,
+    /// Fully independent visual/sizing configuration for `?widget=lyrics`
+    #[serde(default)]
+    pub lyrics: LyricsWidgetConfig,
 }
 
 impl Default for OverlayConfig {
@@ -406,6 +557,8 @@ impl Default for OverlayConfig {
             separate_video_source: true,
             lyrics_mode: default_lyrics_mode(),
             lyrics_width: default_lyrics_width(),
+            video: VideoWidgetConfig::default(),
+            lyrics: LyricsWidgetConfig::default(),
         }
     }
 }

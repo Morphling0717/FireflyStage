@@ -2846,4 +2846,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn overlay_board_video_lyrics_configs_are_independent() {
+        let mut cfg = AppConfig::default();
+        cfg.overlay.theme = "sakura".into();
+        cfg.overlay.font_scale = 1.4;
+        cfg.overlay.video.theme = "cyber".into();
+        cfg.overlay.video.font_scale = 0.9;
+        cfg.overlay.video.fill_canvas = false;
+        cfg.overlay.video.width = 800;
+        cfg.overlay.lyrics.theme = "pill".into();
+        cfg.overlay.lyrics.font_scale = 1.8;
+        cfg.overlay.lyrics.align = "left".into();
+
+        let json = serde_json::to_string(&cfg).expect("serialize config");
+        let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        assert_eq!(parsed.overlay.theme, "sakura");
+        assert!((parsed.overlay.font_scale - 1.4).abs() < 1e-4);
+        assert_eq!(parsed.overlay.video.theme, "cyber");
+        assert!((parsed.overlay.video.font_scale - 0.9).abs() < 1e-4);
+        assert!(!parsed.overlay.video.fill_canvas);
+        assert_eq!(parsed.overlay.video.width, 800);
+        assert_eq!(parsed.overlay.lyrics.theme, "pill");
+        assert!((parsed.overlay.lyrics.font_scale - 1.8).abs() < 1e-4);
+        assert_eq!(parsed.overlay.lyrics.align, "left");
+    }
 }
