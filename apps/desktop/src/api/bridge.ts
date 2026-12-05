@@ -417,6 +417,39 @@ export const fireflyApi = {
     });
   },
 
+  async refreshPlaylist(playlistId: string): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("refresh_playlist", { playlistId });
+    const data = await apiJson<{ count: number }>("/api/playlists/refresh", {
+      method: "POST",
+      body: JSON.stringify({ id: playlistId }),
+    });
+    return data.count;
+  },
+
+  async playPlaylistItem(playlistId: string, itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("play_playlist_item", { playlistId, itemId });
+    await apiJson("/api/playlists/play_item", {
+      method: "POST",
+      body: JSON.stringify({ playlist_id: playlistId, item_id: itemId }),
+    });
+  },
+
+  async removePlaylistItem(playlistId: string, itemId: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("remove_playlist_item", { playlistId, itemId });
+    await apiJson("/api/playlists/remove_item", {
+      method: "POST",
+      body: JSON.stringify({ playlist_id: playlistId, item_id: itemId }),
+    });
+  },
+
+  async syncNetEaseDaily(): Promise<number> {
+    if (isTauriRuntime()) return invoke<number>("sync_netease_daily");
+    const data = await apiJson<{ count: number }>("/api/playlists/sync_netease_daily", {
+      method: "POST",
+    });
+    return data.count;
+  },
+
   async probeMpv(path?: string): Promise<MpvProbeResult> {
     if (isTauriRuntime()) return invoke<MpvProbeResult>("probe_mpv", { path: path ?? null });
     return apiJson<MpvProbeResult>("/api/audio/probe_mpv", {

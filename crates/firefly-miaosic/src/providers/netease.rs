@@ -49,7 +49,15 @@ fn song_url_regex() -> &'static Regex {
 fn playlist_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"music\.163\.com/.*playlist\?id=(\d+)").expect("valid playlist url regex")
+        Regex::new(r"music\.163\.com/.*playlist(?:\?id=|/)(\d+)").expect("valid playlist url regex")
+    })
+}
+
+fn daily_recommend_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:music\.163\.com/.*discover/recommend/taste|^netease://daily-recommend$)")
+            .expect("valid daily recommend regex")
     })
 }
 
@@ -457,6 +465,9 @@ impl MediaProvider for NeteaseProvider {
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
         let trimmed = input.trim();
+        if daily_recommend_regex().is_match(trimmed) {
+            return Some(MediaMeta::new(self.name(), "daily_recommend"));
+        }
         if let Some(cap) = playlist_url_regex().captures(trimmed) {
             return Some(MediaMeta::new(self.name(), cap.get(1)?.as_str()));
         }
@@ -464,6 +475,66 @@ impl MediaProvider for NeteaseProvider {
     }
 
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
+        if meta.identifier == "daily_recommend" {
+            let (json, _) = self
+                .weapi_post("/weapi/v3/discovery/recommend/songs", serde_json::json!({}))
+                .await?;
+            let code = json["code"].as_i64().unwrap_or(-1);
+            if code == 301 || code == 20001 {
+                return Err(MiaosicError::AuthRequired(
+                    "请先登录网易云音乐账号以获取每日推荐歌单".into(),
+                ));
+            }
+            if code != 200 {
+                return Err(MiaosicError::ExternalApi {
+                    provider: self.name().into(),
+                    message: format!(
+                        "获取网易云每日推荐失败 (code={code}): {}",
+                        json["message"].as_str().unwrap_or("请确认已登录网易云账号")
+                    ),
+                });
+            }
+            let arr = json["data"]["dailySongs"]
+                .as_array()
+                .or_else(|| json["recommend"].as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mut medias = Vec::with_capacity(arr.len());
+            for song in &arr {
+                let sid = song["id"].as_i64().unwrap_or(0);
+                if sid == 0 {
+                    continue;
+                }
+                let ar_val = if song["ar"].is_array() {
+                    &song["ar"]
+                } else {
+                    &song["artists"]
+                };
+                let al_val = if song["al"].is_object() {
+                    &song["al"]
+                } else {
+                    &song["album"]
+                };
+                let (artist, artists) = Self::parse_artists(ar_val);
+                let dur_ms = song["dt"].as_u64().or_else(|| song["duration"].as_u64());
+                medias.push(MediaInfo {
+                    title: song["name"].as_str().unwrap_or_default().to_string(),
+                    artist,
+                    artists,
+                    album: al_val["name"].as_str().unwrap_or_default().to_string(),
+                    cover: Picture::from_url(al_val["picUrl"].as_str().unwrap_or_default()),
+                    duration_secs: dur_ms.map(|ms| ms / 1000),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new(self.name(), sid.to_string()),
+                });
+            }
+            return Ok(Playlist {
+                title: "网易云每日推荐".into(),
+                medias,
+                meta: meta.clone(),
+            });
+        }
+
         let id: i64 = meta
             .identifier
             .parse()

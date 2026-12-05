@@ -1,12 +1,22 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
-import { ObsOverlayView } from "./components/ObsOverlayView";
+import { ObsOverlayView, type ObsWidgetMode } from "./components/ObsOverlayView";
 import type { EngineEvent, StageSnapshot } from "./types";
 import "./index.css";
+
+function parseWidgetParam(): ObsWidgetMode {
+  const params = new URLSearchParams(window.location.search);
+  const w = (params.get("widget") || "").trim().toLowerCase();
+  if (w === "board" || w === "video" || w === "lyrics" || w === "all") {
+    return w;
+  }
+  return "auto";
+}
 
 const ObsOverlayApp: React.FC = () => {
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const widgetMode = useMemo(() => parseWidgetParam(), []);
 
   useEffect(() => {
     let closed = false;
@@ -82,13 +92,22 @@ const ObsOverlayApp: React.FC = () => {
     }
   };
 
+  const isVideoOnly = widgetMode === "video";
+  const isLyricsOnly = widgetMode === "lyrics";
+
   return (
-    <div className="p-3">
+    <div
+      className={isVideoOnly ? "h-full w-full" : isLyricsOnly ? "w-full p-2" : "p-2"}
+      style={{ background: "transparent", backgroundColor: "rgba(0, 0, 0, 0)" }}
+    >
       <ObsOverlayView
+        widget={widgetMode}
         status={snapshot.status}
         nowPlaying={snapshot.now_playing}
         queue={snapshot.queue}
         overlay={snapshot.config.overlay}
+        diange={snapshot.config.diange}
+        qiege={snapshot.config.qiege}
         volume={snapshot.config.volume}
         muted={snapshot.config.muted}
         isLiveObs={true}

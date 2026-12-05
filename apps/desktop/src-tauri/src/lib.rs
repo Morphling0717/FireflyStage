@@ -6,7 +6,7 @@ use firefly_core::FireflyEngine;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Emitter, Manager};
 
 fn locate_overlay_dist_dir(app: &tauri::App) -> Option<PathBuf> {
@@ -79,10 +79,26 @@ pub fn run() {
             let tray_engine = Arc::clone(&engine);
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
-                .tooltip("萤幕 FireflyStage — B站直播点歌 & BV点视频工作台")
+                .tooltip("萤幕 FireflyStage — 左键还原窗口 / 右键快捷控制")
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
+                            let _ = w.show();
+                            let _ = w.set_focus();
+                        }
+                    }
+                })
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.unminimize();
                             let _ = w.show();
                             let _ = w.set_focus();
                         }
@@ -94,7 +110,10 @@ pub fn run() {
                             let _ = eng.play_next().await;
                         });
                     }
-                    "quit" => app.exit(0),
+                    "quit" => {
+                        tray_engine.prepare_shutdown();
+                        app.exit(0);
+                    }
                     _ => {}
                 });
 
@@ -118,6 +137,17 @@ pub fn run() {
 
             app.manage(AppState { engine });
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.engine.snapshot().config.close_to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    state.engine.prepare_shutdown();
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_snapshot,
@@ -164,6 +194,10 @@ pub fn run() {
             commands::set_active_playlist,
             commands::import_playlist_to,
             commands::add_media_to_playlist,
+            commands::refresh_playlist,
+            commands::play_playlist_item,
+            commands::remove_playlist_item,
+            commands::sync_netease_daily,
             commands::probe_mpv,
             commands::check_for_updates,
             commands::set_manual_only_mode,

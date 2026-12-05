@@ -18,9 +18,13 @@ const SOURCES = [
 
 interface SearchRequestPanelProps {
   snapshot: StageSnapshot;
+  onOpenPlaylists?: () => void;
 }
 
-export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({ snapshot }) => {
+export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
+  snapshot,
+  onOpenPlaylists,
+}) => {
   const [provider, setProvider] = useState("all");
   const [keyword, setKeyword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -131,7 +135,17 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({ snapshot
               支持网易云 / QQ音乐 / 酷狗 / 酷我 / 咪咕歌单链接、B站合集/收藏夹链接或本地音频文件夹路径
             </p>
           </div>
-          {importMsg && <span className="text-xs text-amber-300">{importMsg}</span>}
+          <div className="flex items-center gap-2">
+            {importMsg && <span className="text-xs text-amber-300">{importMsg}</span>}
+            {onOpenPlaylists && (
+              <button
+                onClick={onOpenPlaylists}
+                className="rounded-xl border border-amber-300/30 bg-amber-400/12 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+              >
+                前往歌单中心（管理已保存歌单 / 日推）
+              </button>
+            )}
+          </div>
         </div>
         <div className="mt-3 flex flex-wrap gap-2.5">
           <select

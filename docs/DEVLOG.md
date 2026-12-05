@@ -215,3 +215,51 @@
 - 收口后端校验（`config.rs` / `storage.rs` / `lib.rs`）：仅支持移除或重新启用内置开发者调试账号 `UID: 8628183`，前后端均禁止为其他任意账号添加调试权限。
 - 统一将安装器许可告知页（`INSTALL_NOTICE.txt`）、首启横幅（`App.tsx`）、规则页说明（`RulesPanel.tsx`）与切歌/调音量 Toast 文案优化为专业规范的「开发者实机调试与诊断账号」表述。
 - 升级版本号至 `0.1.2`，打 Tag `v0.1.2` 发布 GitHub Release 并同步产出本地 Windows x64 双安装包（`FireflyStage_0.1.2_x64-setup.exe` / `FireflyStage_0.1.2_x64_zh-CN.msi`）。
+
+---
+
+## 2026-12-05 — 14 项实播用户反馈全量落地与 OBS / 歌单 / 酷我扫码专项升级
+
+面向早期真实主播反馈，在不破坏现有数据兼容性的前提下，一次性攻克并落地全部 **14 项高频直播体验问题**：
+
+### 一、OBS 浏览器源全面重做（对应反馈 #1 ~ #6）
+1. **100% 纯透明背景修复（消除外围淡淡黑影）**：`overlay.html` 与 `index.css` 新增 `html[data-obs-overlay="true"]` 纯 `rgba(0,0,0,0)` 强制透明样式；`ObsOverlayView.tsx` 在 OBS 实机模式（`isLiveObs=true`）移除会导致 CEF 透明画布泛黑晕的 `backdrop-blur-*` 与大半径外阴影。
+2. **修复字体缩放失效并增大默认尺寸**：重构 `ObsOverlayView.tsx` 全部文本字号，由 Tailwind 固定 `rem`/`px` 改为按 `font_scale` 动态计算的像素值 `fs(basePx)`，同时增大默认画布宽度（`card_width: 540px`，支持 `360~960px` 自定义）与默认字体缩放（`font_scale: 1.15`，支持 `0.65~2.2x` 自定义）。
+3. **自定义点歌板标题替换左上角软件名与 Logo**：移除左上角硬编码的「萤幕 FireflyStage」与图标，新增可自定义 `board_title`（默认「直播间点歌台」）与独立标题缩放 `title_font_scale`（默认 `1.35x`，高于卡片内全部文字）。
+4. **底部指令横向滚动走马灯**：在点歌板底部新增无缝循环滚动走马灯，默认自动汇总当前已启用的全部点歌/点视频/分平台/切歌指令（如 `点歌 <歌名/歌手> ✦ 点视频 <BV号/关键词> ✦ 点w歌 <网易云> ...`），支持自定义文案、滚动速度与开关。
+5. **点歌板与视频播放拆分为两个独立联动的 OBS 浏览器源**：
+   - `?widget=board`：纯点歌板源（始终固定比例，不再因切换 BV 视频导致版式膨胀或跑出画布）；
+   - `?widget=video`：独立 16:9 视频播放源（播普通歌时 100% 纯透明隐藏，切到 BV 视频时自动满框联动出画面并带迷你标题 HUD）；
+   - 保留 `separate_video_source` 开关兼容旧版单源自动切换模式。
+6. **滚动歌词双模式切换**：新增 `lyrics_mode`（`embedded` 嵌在点歌板内 / `separate` 独立歌词源 `?widget=lyrics`，100% 纯透明带高对比描边阴影，可自由摆放在画面任意位置与自定义宽度 `lyrics_width`）。`OverlayStudio.tsx` 同步提供 3 个 OBS 源 URL 一键复制与实时预览切换。
+
+### 二、指令与主控台体验优化（对应反馈 #7、#10、#11）
+7. **点歌/点视频/切歌/调音量指令全面不区分大小写**：`diange.rs` / `qiege.rs` / `yinliang.rs` 统一改为 `eq_ignore_ascii_case`，`点w歌`、`点W歌`、`点Q歌`、`点KG歌`、`点AU歌` 等均能正常命中。
+8. **实时弹幕与指令测试台固定高度与独立滚动条**：修复 `StageDashboard.tsx` 底部队列卡片与实时弹幕卡片因 Flex 无限撑高导致直播越变越长的问题，统一约束卡片高度并启用内部流畅滚动。
+9. **BV 跳转浏览器自动移出待播队列**：在待播队列中点击 BV 视频外跳浏览器打开后，自动调用 `removeQueueItem` 将该条目从待播队列移出（与主播主动点播行为保持一致），历史与空闲歌单的外跳仍保持无损。
+
+### 三、歌单系统重构 & 网易云每日推荐自动同步（对应反馈 #8、#9）
+10. **完整歌单中心（`PlaylistsPanel.tsx` + 侧边栏「歌单中心」页签）**：
+    - `SavedPlaylist` 模型与 SQLite 持久化新增 `source_uri`、`auto_daily_sync`、`last_synced_date`、`updated_at_ms`。
+    - 所有导入的歌单与来源链接自动永久保存，支持多歌单列表自由切换、新建/重命名/删除、从原链接一键刷新同步（无需重新粘贴网址）、单曲直接点击播放（`/api/playlists/play_item`）与按歌名/歌手筛选。
+11. **网易云每日推荐自动加入并每日更新**：
+    - `netease.rs` 新增 `discover/recommend/taste` 与 `netease://daily-recommend` 识别，通过 WEAPI `/weapi/v3/discovery/recommend/songs` 拉取 `data.dailySongs`。
+    - `FireflyEngine` 在启动、登录后（扫码/Cookie）及后台每小时跨日定时任务中自动同步并维护「网易云每日推荐」歌单（ID `netease_daily_recommend`），并在歌单中心提供一键手动拉取今日日推按钮。
+
+### 四、攻克酷我音乐双渠道扫码登录（对应反馈 #12）
+12. **酷我音乐官方 QQ / 微信双渠道扫码 + Cookie 鉴权（`crates/firefly-miaosic/src/providers/kuwo.rs`）**：
+    - 逆向提取酷我官网前端 `dcc6cd7.js` 真实 OAuth 入口：微信开放平台 `appid=wx41c1275bb3e28427`（`WeixinCallback.jsp`）与 QQ 互联 `client_id=100243533`（`qq.jsp`）。
+    - 实现 `KuwoCredential`（跨重定向链路与内联回调脚本捕获 `userid`/`websid`/`sid`/`t3`/`t3kwid`/`uname3`/`username`/`logintype` 全量会话 Cookie）、完整 `qr_login_start` / `qr_login_poll` / `set_cookie` / `save_session` / `restore_session` 生命周期，并在 `playUrl` 与 `convert_url2` 播放取流链路自动注入用户登录态与 `user={userid}`。
+
+### 五、桌面窗口与队列持久化（对应反馈 #13、#14）
+13. **点右上角 X 最小化到托盘后台（`close_to_tray`）**：`AppConfig` 新增 `close_to_tray`（默认开启，可在「规则与引擎 → 桌面生态与更新」开关）；`src-tauri/src/lib.rs` 监听 `WindowEvent::CloseRequested` 隐藏至右下角托盘，并支持左键单击托盘图标直接唤醒主窗口。
+14. **关闭重启保留未播放的点歌/视频队列（`preserve_queue_on_exit`）**：`AppConfig` 新增 `preserve_queue_on_exit`（默认开启，可开关）；`Storage` 新增 `last_now_playing` 落盘，退出/切歌/更新配置时同时持久化待播队列与正在播放的非空闲观众点播项，下次启动自动将未播完的点播恢复到待播队列首位。
+
+### 六、自动化与真机联调验证结果
+- `apps/desktop` `pnpm build`（`tsc && vite build`）：**0 错误**。
+- Rust 离线单元测试：`cargo test -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server`：**37 / 37 通过，0 警告**（新增 `queue_and_now_playing_persist_across_restart_when_enabled` 与大写指令单元测试）。
+- 隔离实机端到端验证（`cargo test -p firefly-server --test live_verify -- --ignored --nocapture`）：
+  - OBS 独立源 `/overlay.html?widget=board|video|lyrics` 全部 HTTP 200，校验 `data-obs-overlay="true"` 与纯透明底；
+  - 酷我音乐 **QQ 扫码** 与 **微信扫码** 均实机成功生成真实二维码图像并轮询返回 `Pending`；
+  - 网易云每日推荐基于本地已登录会话实机拉取 **32 首今日推荐曲目**并自动入库，一键刷新返回 HTTP 200；
+  - `点W歌 夜曲`、`点Q歌 晴天` 大写指令实测准确路由至 `netease` 与 `qq`。

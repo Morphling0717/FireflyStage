@@ -1004,6 +1004,32 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
 
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
               <div>
+                <div className="font-medium">点右上角 X 最小化到托盘</div>
+                <div className="text-[11px] text-slate-400">关闭窗口时缩小到右下角托盘继续运行</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={cfg.close_to_tray ?? true}
+                onChange={(e) => patchConfig({ ...cfg, close_to_tray: e.target.checked })}
+                className="accent-amber-400"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
+              <div>
+                <div className="font-medium">退出后保留未播放队列</div>
+                <div className="text-[11px] text-slate-400">下次启动自动恢复未播的点歌与视频队列</div>
+              </div>
+              <input
+                type="checkbox"
+                checked={cfg.preserve_queue_on_exit ?? true}
+                onChange={(e) => patchConfig({ ...cfg, preserve_queue_on_exit: e.target.checked })}
+                className="accent-amber-400"
+              />
+            </label>
+
+            <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
+              <div>
                 <div className="font-medium">Windows SMTC 媒体控制</div>
                 <div className="text-[11px] text-slate-400">支持键盘多媒体键与系统音控弹窗</div>
               </div>

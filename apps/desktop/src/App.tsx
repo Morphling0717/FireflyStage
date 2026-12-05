@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { Download, ExternalLink, ShieldAlert, Sparkles, X } from "lucide-react";
 import { fireflyApi } from "./api/bridge";
 import { OverlayStudio } from "./components/OverlayStudio";
+import { PlaylistsPanel } from "./components/PlaylistsPanel";
 import { RoomAccountPanel } from "./components/RoomAccountPanel";
 import { RulesPanel } from "./components/RulesPanel";
 import { SearchRequestPanel } from "./components/SearchRequestPanel";
@@ -164,6 +165,7 @@ export const App: React.FC = () => {
         roomId={snapshot.room_id}
         rooms={snapshot.rooms ?? []}
         queueCount={snapshot.queue.length}
+        playlistCount={(snapshot.saved_playlists ?? []).length}
         serverPort={snapshot.config.server_port}
         audioBackend={snapshot.active_audio_backend}
         lastUpdate={snapshot.last_update_check}
@@ -210,8 +212,15 @@ export const App: React.FC = () => {
           )}
 
         <div className="relative min-h-0 flex-1 overflow-hidden">
-          {tab === "stage" && <StageDashboard snapshot={snapshot} />}
-          {tab === "search" && <SearchRequestPanel snapshot={snapshot} />}
+          {tab === "stage" && (
+            <StageDashboard snapshot={snapshot} onOpenPlaylists={() => setTab("playlists")} />
+          )}
+          {tab === "search" && (
+            <SearchRequestPanel snapshot={snapshot} onOpenPlaylists={() => setTab("playlists")} />
+          )}
+          {tab === "playlists" && (
+            <PlaylistsPanel snapshot={snapshot} onOpenRoomAuth={() => setTab("room")} />
+          )}
           {tab === "overlay" && <OverlayStudio snapshot={snapshot} />}
           {tab === "room" && <RoomAccountPanel snapshot={snapshot} />}
           {tab === "rules" && (

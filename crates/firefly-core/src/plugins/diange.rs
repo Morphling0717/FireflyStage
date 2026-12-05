@@ -57,8 +57,12 @@ pub fn parse_request_command_with_privilege(
 
     let (head, keyword) = split_command_head(trimmed)?;
 
-    // 1. Explicit video stage command (e.g. `点视频 BV...` or `点视频 鬼畜关键词`)
-    if cfg.video_commands.split('|').any(|c| c.trim() == head) {
+    // 1. Explicit video stage command (e.g. `点视频 BV...` or `点视频 鬼畜关键词`, case-insensitive)
+    if cfg
+        .video_commands
+        .split('|')
+        .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         return Some(ParsedRequestCommand {
             sources: vec!["bilibili-video".to_string()],
             keyword: keyword.to_string(),
@@ -67,8 +71,12 @@ pub fn parse_request_command_with_privilege(
         });
     }
 
-    // 2. General song command (e.g. `点歌 夜曲` or `点歌 BV1xxx`)
-    if cfg.song_commands.split('|').any(|c| c.trim() == head) {
+    // 2. General song command (e.g. `点歌 夜曲` or `点歌 BV1xxx`, case-insensitive)
+    if cfg
+        .song_commands
+        .split('|')
+        .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         let mut enabled: Vec<(String, u32)> = cfg
             .sources
             .iter()
@@ -88,10 +96,15 @@ pub fn parse_request_command_with_privilege(
         });
     }
 
-    // 3. Per-source shortcut command (e.g. `点w歌`, `点q歌`, `点k歌`, `点kg歌`, `点伴奏`, `点m歌`, `点b歌`, `点au歌`, `点l歌`)
+    // 3. Per-source shortcut command (case-insensitive: `点w歌`/`点W歌`, `点q歌`/`点Q歌`, `点kg歌`/`点KG歌`, etc.)
     // Explicit per-source commands work even if the source is excluded from general `点歌` fallback (like `kugou-instr`).
     for (source_name, rule) in &cfg.sources {
-        if !rule.command.is_empty() && rule.command.split('|').any(|c| c.trim() == head) {
+        if !rule.command.is_empty()
+            && rule
+                .command
+                .split('|')
+                .any(|c| c.trim().eq_ignore_ascii_case(head))
+        {
             return Some(ParsedRequestCommand {
                 sources: vec![source_name.clone()],
                 keyword: keyword.to_string(),
@@ -331,6 +344,16 @@ mod tests {
         let r5 = parse_request_command(&cfg, "点视频:BV1GJ411x7h7").unwrap();
         assert_eq!(r5.keyword, "BV1GJ411x7h7");
         assert!(r5.explicit_video_command);
+
+        // Case-insensitive shortcut commands (`点W歌` == `点w歌`, `点KG歌` == `点kg歌`, `点AU歌` == `点au歌`)
+        let r6 = parse_request_command(&cfg, "点W歌 夜曲").unwrap();
+        assert_eq!(r6.sources, vec!["netease"]);
+        let r7 = parse_request_command(&cfg, "点Q歌 晴天").unwrap();
+        assert_eq!(r7.sources, vec!["qq"]);
+        let r8 = parse_request_command(&cfg, "点KG歌 孤勇者").unwrap();
+        assert_eq!(r8.sources, vec!["kugou"]);
+        let r9 = parse_request_command(&cfg, "点AU歌 威风堂堂").unwrap();
+        assert_eq!(r9.sources, vec!["bilibili"]);
     }
 
     #[test]

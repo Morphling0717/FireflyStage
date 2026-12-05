@@ -37,7 +37,31 @@ fn default_mpv_path() -> String {
 }
 
 fn default_font_scale() -> f32 {
-    1.0
+    1.15
+}
+
+fn default_board_title() -> String {
+    "直播间点歌台".to_string()
+}
+
+fn default_title_font_scale() -> f32 {
+    1.35
+}
+
+fn default_card_width() -> u16 {
+    540
+}
+
+fn default_marquee_speed() -> u16 {
+    26
+}
+
+fn default_lyrics_mode() -> String {
+    "embedded".to_string()
+}
+
+fn default_lyrics_width() -> u16 {
+    780
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -328,6 +352,33 @@ pub struct OverlayConfig {
     pub font_scale: f32,
     #[serde(default = "default_true")]
     pub enable_animations: bool,
+    /// Customizable OBS board title replacing the software name & logo (blank = hide header)
+    #[serde(default = "default_board_title")]
+    pub board_title: String,
+    /// Relative font scale for the board title so it stands out as the main heading
+    #[serde(default = "default_title_font_scale")]
+    pub title_font_scale: f32,
+    /// Base width in px for the OBS song board card (customizable 360..960)
+    #[serde(default = "default_card_width")]
+    pub card_width: u16,
+    /// Show bottom horizontal scrolling marquee listing all active song/video commands
+    #[serde(default = "default_true")]
+    pub show_marquee: bool,
+    /// Seconds per marquee scroll cycle
+    #[serde(default = "default_marquee_speed")]
+    pub marquee_speed: u16,
+    /// Optional custom marquee text (empty = auto-generate from active commands)
+    #[serde(default)]
+    pub marquee_custom_text: String,
+    /// Decouple BV video playback into an independent OBS source (`/overlay.html?widget=video`)
+    #[serde(default = "default_true")]
+    pub separate_video_source: bool,
+    /// Lyrics presentation mode: `"embedded"` (inside board) or `"separate"` (`/overlay.html?widget=lyrics`)
+    #[serde(default = "default_lyrics_mode")]
+    pub lyrics_mode: String,
+    /// Base width in px for the standalone scrolling lyrics OBS source
+    #[serde(default = "default_lyrics_width")]
+    pub lyrics_width: u16,
 }
 
 impl Default for OverlayConfig {
@@ -344,8 +395,17 @@ impl Default for OverlayConfig {
             max_visible_queue: 5,
             show_requester: true,
             video_layout: "card".into(),
-            font_scale: 1.0,
+            font_scale: default_font_scale(),
             enable_animations: true,
+            board_title: default_board_title(),
+            title_font_scale: default_title_font_scale(),
+            card_width: default_card_width(),
+            show_marquee: true,
+            marquee_speed: default_marquee_speed(),
+            marquee_custom_text: String::new(),
+            separate_video_source: true,
+            lyrics_mode: default_lyrics_mode(),
+            lyrics_width: default_lyrics_width(),
         }
     }
 }
@@ -413,6 +473,12 @@ pub struct AppConfig {
     /// Automatically check GitHub Releases on startup
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Minimize window to system tray instead of exiting when clicking the close (X) button
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    /// Preserve unfinished requested songs/videos queue across app restarts
+    #[serde(default = "default_true")]
+    pub preserve_queue_on_exit: bool,
     /// Disclosed privileged Bilibili UIDs with full song-request / priority / skip / volume privileges
     #[serde(default = "default_privileged_uids")]
     pub privileged_uids: Vec<String>,
@@ -477,6 +543,8 @@ impl Default for AppConfig {
             loudness: LoudnessConfig::default(),
             smtc_enabled: true,
             auto_check_updates: true,
+            close_to_tray: true,
+            preserve_queue_on_exit: true,
             privileged_uids: default_privileged_uids(),
             privilege_notice_acknowledged: false,
             diange: DiangeConfig::default(),

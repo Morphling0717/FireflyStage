@@ -74,9 +74,10 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 interface StageDashboardProps {
   snapshot: StageSnapshot;
+  onOpenPlaylists?: () => void;
 }
 
-export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
+export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpenPlaylists }) => {
   const [listTab, setListTab] = useState<"queue" | "idle" | "history">("queue");
   const [mockUser, setMockUser] = useState("萤火测试观众");
   const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin">("normal");
@@ -106,12 +107,24 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
     }, 2200);
   };
 
-  const handleManualAction = async (item: QueueItem) => {
+  const handleManualAction = async (
+    item: QueueItem,
+    listKind: "queue" | "idle" | "history" = "queue",
+  ) => {
     const bvUrl = extractBilibiliVideoUrl(item);
     if (bvUrl) {
       try {
         await fireflyApi.openExternalUrl(bvUrl);
-        showRowFeedback(item.id, `已在浏览器打开：${item.media.meta.identifier}`, "bv");
+        if (listKind === "queue") {
+          await fireflyApi.removeQueueItem(item.id);
+          showRowFeedback(
+            item.id,
+            `已在浏览器打开并移出队列：${item.media.meta.identifier}`,
+            "bv",
+          );
+        } else {
+          showRowFeedback(item.id, `已在浏览器打开：${item.media.meta.identifier}`, "bv");
+        }
       } catch (e) {
         showRowFeedback(item.id, `打开浏览器失败：${String(e)}`, "err");
       }
@@ -203,7 +216,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
         draggable={isDraggable}
         onClick={() => {
           if (isManualClickable) {
-            handleManualAction(item);
+            handleManualAction(item, listKind);
           } else if (isDeferredVideo) {
             fireflyApi.playQueueItem(item.id);
           }
@@ -211,10 +224,10 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
         title={
           isManualClickable
             ? bvUrl
-              ? `点击在浏览器打开：${bvUrl}`
+              ? `点击在浏览器打开并自动移出队列：${bvUrl}`
               : `点击复制歌名：「${item.media.title}」`
             : isDeferredVideo
-            ? `已暂存待看（自动播放时略过）：点击立即播放视频，或点右侧按钮在浏览器打开`
+            ? `已暂存待看（自动播放时略过）：点击立即播放视频，或点右侧按钮在浏览器打开并移出队列`
             : undefined
         }
         onDragStart={() => isDraggable && setDragIndex(idx)}
@@ -312,8 +325,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           {isManualClickable ? (
             <>
               <button
-                onClick={() => handleManualAction(item)}
-                title={bvUrl ? `在浏览器打开 ${bvUrl}` : `复制歌名「${item.media.title}」`}
+                onClick={() => handleManualAction(item, listKind)}
+                title={
+                  bvUrl
+                    ? `在浏览器打开 ${bvUrl}（打开后自动移出队列）`
+                    : `复制歌名「${item.media.title}」`
+                }
                 className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
                   isRowDone
                     ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
@@ -357,8 +374,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
               </button>
               {bvUrl && (
                 <button
-                  onClick={() => handleManualAction(item)}
-                  title={`在系统浏览器打开 ${bvUrl}`}
+                  onClick={() => handleManualAction(item, listKind)}
+                  title={`在系统浏览器打开 ${bvUrl}（打开后自动移出队列）`}
                   className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
                     isRowDone
                       ? "border-emerald-400/50 bg-emerald-500/20 text-emerald-200"
@@ -379,8 +396,14 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             </>
           ) : (
             <button
-              onClick={() => handleManualAction(item)}
-              title={bvUrl ? `在浏览器打开 ${bvUrl}` : `复制歌名「${item.media.title}」`}
+              onClick={() => handleManualAction(item, listKind)}
+              title={
+                bvUrl
+                  ? listKind === "queue"
+                    ? `在浏览器打开 ${bvUrl}（打开后自动移出队列）`
+                    : `在浏览器打开 ${bvUrl}`
+                  : `复制歌名「${item.media.title}」`
+              }
               className={`rounded-lg p-1.5 transition-colors ${
                 isRowDone
                   ? "bg-emerald-500/20 text-emerald-300"
@@ -865,9 +888,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
       </div>
 
       {/* Bottom Split: Queue/Idle/History + Live Danmaku & Simulator */}
-      <div className="grid min-h-[380px] flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid shrink-0 grid-cols-1 gap-5 lg:grid-cols-12">
         {/* Queue Panel */}
-        <div className="glass-panel flex flex-col rounded-3xl p-5 lg:col-span-7">
+        <div className="glass-panel flex h-[480px] min-h-0 flex-col overflow-hidden rounded-3xl p-5 lg:col-span-7">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-black/25 p-1">
               <button
@@ -910,13 +933,25 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                 清空队列
               </button>
             )}
-            {listTab === "idle" && snapshot.idle_playlist.length > 0 && (
-              <button
-                onClick={() => fireflyApi.clearIdlePlaylist()}
-                className="text-xs text-slate-400 hover:text-rose-300"
-              >
-                清空空闲歌单
-              </button>
+            {listTab === "idle" && (
+              <div className="flex items-center gap-2.5">
+                {onOpenPlaylists && (
+                  <button
+                    onClick={onOpenPlaylists}
+                    className="rounded-lg border border-amber-300/30 bg-amber-400/12 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-400/20"
+                  >
+                    歌单中心管理
+                  </button>
+                )}
+                {snapshot.idle_playlist.length > 0 && (
+                  <button
+                    onClick={() => fireflyApi.clearIdlePlaylist()}
+                    className="text-xs text-slate-400 hover:text-rose-300"
+                  >
+                    清空空闲歌单
+                  </button>
+                )}
+              </div>
             )}
           </div>
 
@@ -959,7 +994,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             </div>
           )}
 
-          <div className="flex-1 space-y-2 overflow-y-auto pr-1">
+          <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-1">
             {listTab === "queue" &&
               (snapshot.queue.length > 0 ? (
                 snapshot.queue.map((item, idx) => renderQueueRow(item, idx, "queue"))
@@ -1030,7 +1065,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
                   snapshot.idle_playlist.map((item, idx) => renderQueueRow(item, idx, "idle"))
                 ) : (
                   <div className="flex h-40 flex-col items-center justify-center text-sm text-slate-500">
-                    当前歌单为空 — 前往「搜歌点播」粘贴歌单/收藏夹链接或点击曲目「收藏」添加！
+                    当前歌单为空 — 前往「歌单中心」导入歌单或同步网易云每日推荐！
                   </div>
                 )}
               </div>
@@ -1048,8 +1083,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
         </div>
 
         {/* Live Danmaku + Simulator Panel */}
-        <div className="glass-panel flex flex-col rounded-3xl p-5 lg:col-span-5">
-          <div className="mb-3 flex items-center justify-between">
+        <div className="glass-panel flex h-[480px] min-h-0 flex-col overflow-hidden rounded-3xl p-5 lg:col-span-5">
+          <div className="mb-3 flex shrink-0 items-center justify-between">
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-amber-300" />
               <span className="text-sm font-semibold text-white">实时弹幕与指令测试台</span>
@@ -1059,7 +1094,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
             </span>
           </div>
 
-          <div className="mb-3 flex-1 space-y-2 overflow-y-auto rounded-2xl border border-white/[0.06] bg-black/25 p-3">
+          <div className="mb-3 min-h-0 flex-1 space-y-2 overflow-y-auto overscroll-contain rounded-2xl border border-white/[0.06] bg-black/25 p-3">
             {snapshot.recent_danmaku.length === 0 ? (
               <div className="flex h-full min-h-[160px] flex-col items-center justify-center text-center text-xs text-slate-500">
                 连接直播间后弹幕会实时滚动显示；
@@ -1087,9 +1122,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot }) => {
           </div>
 
           {/* Mock Danmaku Tester */}
-          <div className="space-y-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
+          <div className="shrink-0 space-y-2 rounded-2xl border border-white/[0.08] bg-white/[0.03] p-3">
             <div className="flex flex-wrap gap-1.5">
-              {["点歌 夜曲", "点q歌 晴天", "点伴奏 晴天", "点视频 BV1GJ411x7h7", "切歌", "音量调大"].map((preset) => (
+              {["点歌 夜曲", "点W歌 晴天", "点Q歌 稻香", "点伴奏 晴天", "点视频 BV1GJ411x7h7", "切歌", "音量调大"].map((preset) => (
                 <button
                   key={preset}
                   onClick={() => {

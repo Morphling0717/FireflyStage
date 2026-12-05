@@ -33,7 +33,12 @@ pub fn evaluate_skip_command_with_privilege(
         return SkipDecision::Ignored;
     }
     let head = raw_text.trim().split_whitespace().next().unwrap_or_default();
-    if head.is_empty() || !cfg.commands.split('|').any(|c| c.trim() == head) {
+    if head.is_empty()
+        || !cfg
+            .commands
+            .split('|')
+            .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         return SkipDecision::Ignored;
     }
 

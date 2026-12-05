@@ -1,0 +1,235 @@
+//! Live verification test for user-feedback features:
+//! - Kuwo QQ & WeChat QR login start + poll
+//! - NetEase Daily Recommend auto-sync (using an isolated temp copy of local DB if logged in)
+//! - Case-insensitive commands (`点W歌`, `点Q歌`)
+//! - OBS overlay HTML endpoints (`?widget=board`, `?widget=video`, `?widget=lyrics`) & API routes
+//!
+//! Run manually with:
+//! `cargo test -p firefly-server --test live_verify -- --ignored --nocapture`
+
+use firefly_core::config::AutoPlayMode;
+use firefly_core::FireflyEngine;
+use firefly_liveroom::{DanmakuMessage, LiveUser};
+use firefly_miaosic::QrLoginStatus;
+use std::path::PathBuf;
+use std::time::Duration;
+use uuid::Uuid;
+
+#[tokio::test]
+#[ignore]
+async fn live_verify_user_feedback_batch() {
+    let tmp_dir = std::env::temp_dir().join(format!("firefly_live_verify_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+
+    // Copy user's existing local firefly.db (+ WAL/SHM if present) into isolated temp dir (read-only on user's real DB!)
+    let user_data_dir = FireflyEngine::default_data_dir();
+    for fname in ["firefly.db", "firefly.db-wal", "firefly.db-shm"] {
+        let src = user_data_dir.join(fname);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, tmp_dir.join(fname));
+        }
+    }
+    if tmp_dir.join("firefly.db").is_file() {
+        println!("[INFO] Copied user DB (+WAL) from {:?} into {:?}", user_data_dir, tmp_dir);
+    }
+
+    let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init isolated FireflyEngine");
+    engine.set_muted(true);
+    // Lock auto_play_mode to ManualAll while inspecting HTTP/auth so nothing plays audio out loud
+    engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+    // Boot real Axum server on a high test port pointing to apps/desktop/dist
+    let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("apps")
+        .join("desktop")
+        .join("dist");
+    let test_port: u16 = 39581;
+    let server_engine = engine.clone();
+    let server_dist = if dist_dir.is_dir() {
+        Some(dist_dir)
+    } else {
+        None
+    };
+    let server_handle = firefly_server::spawn_server(server_engine, test_port, false, server_dist);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{test_port}");
+
+    println!("\n========== 1. OBS Overlay 独立源路由 & 透明底检查 ==========");
+    for widget in ["board", "video", "lyrics"] {
+        let url = format!("{base}/overlay.html?widget={widget}");
+        let resp = http.get(&url).send().await.expect("GET overlay.html");
+        assert_eq!(resp.status().as_u16(), 200, "overlay widget={widget} must return 200");
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("data-obs-overlay=\"true\""), "overlay.html must set data-obs-overlay");
+        assert!(body.contains("rgba(0, 0, 0, 0)"), "overlay.html must force pure transparent bg");
+        println!("[OK] GET {url} -> 200 ({} bytes)", body.len());
+    }
+
+    let snap: serde_json::Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .expect("GET /api/snapshot")
+        .json()
+        .await
+        .expect("parse snapshot JSON");
+    assert_eq!(snap["config"]["close_to_tray"], serde_json::json!(true));
+    assert_eq!(snap["config"]["preserve_queue_on_exit"], serde_json::json!(true));
+    assert!(snap["config"]["overlay"]["board_title"].is_string());
+    assert!(snap["config"]["overlay"]["separate_video_source"].is_boolean());
+    assert!(snap["config"]["overlay"]["lyrics_mode"].is_string());
+    println!(
+        "[OK] /api/snapshot: board_title={:?}, font_scale={:?}, separate_video={:?}, lyrics_mode={:?}, close_to_tray={}, preserve_queue={}",
+        snap["config"]["overlay"]["board_title"],
+        snap["config"]["overlay"]["font_scale"],
+        snap["config"]["overlay"]["separate_video_source"],
+        snap["config"]["overlay"]["lyrics_mode"],
+        snap["config"]["close_to_tray"],
+        snap["config"]["preserve_queue_on_exit"],
+    );
+
+    println!("\n========== 2. 酷我音乐双渠道扫码登录 (QQ + 微信) 实测 ==========");
+    for ch in ["qq", "wechat"] {
+        let qr_resp = http
+            .post(format!("{base}/api/auth/qr_start"))
+            .json(&serde_json::json!({ "provider": "kuwo", "channel": ch }))
+            .send()
+            .await
+            .expect("POST /api/auth/qr_start kuwo");
+        assert_eq!(qr_resp.status().as_u16(), 200, "kuwo qr_start({ch}) failed");
+        let sess: firefly_miaosic::QrLoginSession = qr_resp.json().await.expect("parse QrLoginSession");
+        let img = sess.image_data_url.as_deref().unwrap_or("");
+        assert!(
+            img.starts_with("data:image/"),
+            "kuwo({ch}) must return embedded QR image_data_url"
+        );
+        println!(
+            "[OK] 酷我({ch}) 二维码生成成功: img_len={} key_prefix={}",
+            img.len(),
+            &sess.key[..sess.key.len().min(32)]
+        );
+
+        let poll_resp = http
+            .post(format!("{base}/api/auth/qr_poll"))
+            .json(&sess)
+            .send()
+            .await
+            .expect("POST /api/auth/qr_poll kuwo");
+        assert_eq!(poll_resp.status().as_u16(), 200, "kuwo qr_poll({ch}) failed");
+        let poll: firefly_miaosic::QrLoginPollResult = poll_resp.json().await.expect("parse poll");
+        assert_eq!(
+            poll.status,
+            QrLoginStatus::Pending,
+            "fresh Kuwo({ch}) QR should poll Pending, got {:?}",
+            poll
+        );
+        println!("[OK] 酷我({ch}) 轮询状态正常: {:?} ({})", poll.status, poll.message);
+    }
+
+    println!("\n========== 3. 网易云每日推荐自动同步实测 ==========");
+    let statuses = engine.auth_statuses().await;
+    let netease_logged_in = statuses
+        .iter()
+        .find(|s| s.provider == "netease")
+        .map(|s| s.logged_in)
+        .unwrap_or(false);
+    println!("[INFO] 网易云登录状态: logged_in={netease_logged_in}");
+    if netease_logged_in {
+        let sync_resp = http
+            .post(format!("{base}/api/playlists/sync_netease_daily"))
+            .send()
+            .await
+            .expect("POST /api/playlists/sync_netease_daily");
+        let status_code = sync_resp.status();
+        let body_text = sync_resp.text().await.unwrap();
+        println!("[RESULT] /api/playlists/sync_netease_daily -> HTTP {status_code}: {body_text}");
+        assert_eq!(status_code.as_u16(), 200, "NetEase daily sync failed: {body_text}");
+        let parsed: serde_json::Value = serde_json::from_str(&body_text).unwrap();
+        let count = parsed["count"].as_u64().unwrap_or(0);
+        assert!(count > 0, "Expected at least 1 daily recommend song");
+
+        let updated_snap = engine.snapshot();
+        let daily_pl = updated_snap
+            .saved_playlists
+            .iter()
+            .find(|p| p.id == "netease_daily_recommend")
+            .expect("netease_daily_recommend playlist must exist");
+        println!(
+            "[OK] 网易云每日推荐已自动加入歌单列表: name={} count={} date={:?} auto_daily_sync={}",
+            daily_pl.name,
+            daily_pl.items.len(),
+            daily_pl.last_synced_date,
+            daily_pl.auto_daily_sync
+        );
+        for (i, item) in daily_pl.items.iter().take(5).enumerate() {
+            println!("  {}. 《{}》 - {}", i + 1, item.media.title, item.media.artist);
+        }
+
+        // Also test refresh_playlist on netease_daily_recommend
+        let ref_resp = http
+            .post(format!("{base}/api/playlists/refresh"))
+            .json(&serde_json::json!({ "id": "netease_daily_recommend" }))
+            .send()
+            .await
+            .expect("POST /api/playlists/refresh");
+        assert_eq!(ref_resp.status().as_u16(), 200);
+        println!("[OK] /api/playlists/refresh (netease_daily_recommend) -> 200");
+    } else {
+        println!("[SKIP] 本地未检测到网易云登录会话，跳过实机日推拉取");
+    }
+
+    println!("\n========== 4. 大小写不敏感指令实测 (点W歌 / 点Q歌 真实路由到网易云 & QQ) ==========");
+    engine.clear_queue();
+    let cfg = engine.snapshot().config;
+    let parsed_w = firefly_core::plugins::diange::parse_request_command(&cfg.diange, "点W歌 夜曲");
+    let parsed_q = firefly_core::plugins::diange::parse_request_command(&cfg.diange, "点Q歌 晴天");
+    println!("[OK] 点W歌 解析结果: {:?}", parsed_w);
+    println!("[OK] 点Q歌 解析结果: {:?}", parsed_q);
+    assert_eq!(parsed_w.as_ref().map(|c| c.sources.as_slice()), Some(&["netease".to_string()][..]));
+    assert_eq!(parsed_q.as_ref().map(|c| c.sources.as_slice()), Some(&["qq".to_string()][..]));
+
+    // Also run end-to-end handle_danmaku with real search (in ManualAll mode it queues both cleanly)
+    let user = LiveUser {
+        uid: "test_ci_1".into(),
+        name: "测试大小写".into(),
+        is_admin: true,
+        guard_level: 3,
+        medal: None,
+    };
+    engine
+        .handle_danmaku(DanmakuMessage {
+            room_id: 1,
+            text: "点W歌 夜曲".into(),
+            user: user.clone(),
+            timestamp_ms: 1001,
+        })
+        .await;
+    engine
+        .handle_danmaku(DanmakuMessage {
+            room_id: 1,
+            text: "点Q歌 晴天".into(),
+            user,
+            timestamp_ms: 1002,
+        })
+        .await;
+    let q = engine.snapshot().queue;
+    println!("[OK] 大写点歌入队结果 ({} 首):", q.len());
+    for item in &q {
+        println!(
+            "  - [{}] 《{}》 - {}",
+            item.media.meta.provider, item.media.title, item.media.artist
+        );
+    }
+    assert_eq!(q.len(), 2, "Both 点W歌 and 点Q歌 must enqueue!");
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("\n========== 全部用户反馈项真机验证通过 ==========");
+}

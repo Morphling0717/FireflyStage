@@ -132,6 +132,36 @@ impl Storage {
         self.save_items_table("queue_items", items)
     }
 
+    /// Persist the currently playing viewer/host item so unfinished playback isn't lost on app restart.
+    pub fn save_last_now_playing(&self, item: Option<&QueueItem>) -> Result<()> {
+        let conn = self.conn.lock();
+        match item {
+            Some(it) => {
+                let raw = serde_json::to_string(it)?;
+                conn.execute(
+                    "INSERT INTO kv_store (k, v) VALUES ('last_now_playing', ?1)
+                     ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                    params![raw],
+                )?;
+            }
+            None => {
+                conn.execute("DELETE FROM kv_store WHERE k = 'last_now_playing'", [])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_last_now_playing(&self) -> Option<QueueItem> {
+        let conn = self.conn.lock();
+        let res: rusqlite::Result<String> = conn.query_row(
+            "SELECT v FROM kv_store WHERE k = 'last_now_playing'",
+            [],
+            |row| row.get(0),
+        );
+        res.ok()
+            .and_then(|raw| serde_json::from_str::<QueueItem>(&raw).ok())
+    }
+
     pub fn load_idle_playlist(&self) -> Vec<QueueItem> {
         self.load_items_table("idle_items")
     }

@@ -107,7 +107,22 @@ impl FireflyEngine {
 
         let storage = Arc::new(Storage::open(&base_dir.join("firefly.db"))?);
         let mut config = storage.load_config();
-        let queue = storage.load_queue();
+        let mut queue = if config.preserve_queue_on_exit {
+            let mut q = storage.load_queue();
+            if let Some(last_np) = storage.load_last_now_playing() {
+                if !last_np.is_idle && !q.iter().any(|x| x.id == last_np.id) {
+                    q.insert(0, last_np);
+                }
+                let _ = storage.save_last_now_playing(None);
+                let _ = storage.save_queue(&q);
+            }
+            q
+        } else {
+            let _ = storage.save_queue(&[]);
+            let _ = storage.save_last_now_playing(None);
+            Vec::new()
+        };
+        queue.retain(|q| !q.is_idle);
         let saved_playlists = storage.load_saved_playlists();
         if !saved_playlists.iter().any(|p| p.id == config.active_playlist_id) {
             if let Some(first) = saved_playlists.first() {
@@ -222,6 +237,23 @@ impl FireflyEngine {
                         "发现 FireflyStage 新版本",
                         res.status_message.clone(),
                     );
+                }
+            });
+        }
+
+        // Background auto-sync for NetEase Daily Recommend playlist (startup + hourly daily check)
+        {
+            let eng = Arc::clone(&engine);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = eng.sync_netease_daily_recommend(false).await;
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(3600),
+                    Duration::from_secs(3600),
+                );
+                loop {
+                    ticker.tick().await;
+                    let _ = eng.sync_netease_daily_recommend(false).await;
                 }
             });
         }
@@ -523,8 +555,30 @@ impl FireflyEngine {
     }
 
     fn persist_queue(&self) {
-        let queue = self.state.read().queue.clone();
-        let _ = self.storage.save_queue(&queue);
+        let (preserve, queue, active_non_idle) = {
+            let st = self.state.read();
+            let np_item = st
+                .now_playing
+                .as_ref()
+                .filter(|np| !np.item.is_idle)
+                .map(|np| np.item.clone());
+            (st.config.preserve_queue_on_exit, st.queue.clone(), np_item)
+        };
+        if preserve {
+            let _ = self.storage.save_queue(&queue);
+            let _ = self.storage.save_last_now_playing(active_non_idle.as_ref());
+        } else {
+            let _ = self.storage.save_queue(&[]);
+            let _ = self.storage.save_last_now_playing(None);
+        }
+    }
+
+    /// Flush queue/playback state cleanly right before exiting the desktop app.
+    pub fn prepare_shutdown(&self) {
+        self.persist_queue();
+        self.persist_playlists();
+        self.audio.stop();
+        self.liveroom.lock().disconnect_all();
     }
 
     fn persist_playlists(&self) {
@@ -1017,9 +1071,20 @@ impl FireflyEngine {
         playlist_id: Option<&str>,
         uri: &str,
     ) -> Result<usize> {
+        let trimmed_uri = uri.trim();
+        let is_netease_daily = trimmed_uri.eq_ignore_ascii_case("netease://daily-recommend")
+            || trimmed_uri
+                .to_ascii_lowercase()
+                .contains("discover/recommend/taste");
+        if is_netease_daily && matches!(playlist_id, None | Some("") | Some("__new__")) {
+            let cnt = self.sync_netease_daily_recommend(true).await?;
+            self.set_active_playlist("netease_daily_recommend");
+            return Ok(cnt);
+        }
+
         let playlist = self
             .registry
-            .match_and_fetch_playlist(uri)
+            .match_and_fetch_playlist(trimmed_uri)
             .await
             .map_err(|e| anyhow!(e))?;
         let count = playlist.medias.len();
@@ -1037,16 +1102,20 @@ impl FireflyEngine {
             })
             .collect();
 
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
         {
             let mut st = self.state.write();
             let create_new = matches!(playlist_id, None | Some("") | Some("__new__"));
             if create_new {
                 let new_id = Uuid::new_v4().simple().to_string();
-                st.saved_playlists.push(SavedPlaylist::new(
-                    new_id.clone(),
-                    playlist.title.clone(),
-                    new_items,
-                ));
+                let mut sp = SavedPlaylist::new(new_id.clone(), playlist.title.clone(), new_items);
+                sp.source_uri = Some(trimmed_uri.to_string());
+                sp.auto_daily_sync = is_netease_daily;
+                sp.last_synced_date = Some(today);
+                sp.updated_at_ms = now_ms;
+                st.saved_playlists.push(sp);
                 st.config.active_playlist_id = new_id;
                 st.idle_cursor = 0;
                 st.last_idle_index = None;
@@ -1057,8 +1126,14 @@ impl FireflyEngine {
                     .to_string();
                 if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == target_id) {
                     pl.items.extend(new_items);
+                    if pl.source_uri.is_none() {
+                        pl.source_uri = Some(trimmed_uri.to_string());
+                    }
+                    pl.last_synced_date = Some(today);
+                    pl.updated_at_ms = now_ms;
                 } else if let Some(first) = st.saved_playlists.first_mut() {
                     first.items.extend(new_items);
+                    first.updated_at_ms = now_ms;
                 }
             }
         }
@@ -1066,10 +1141,188 @@ impl FireflyEngine {
         self.emit_toast(
             "success",
             "导入歌单成功",
-            format!("《{}》共导入 {count} 首曲目", playlist.title),
+            format!("《{}》共导入 {count} 首曲目（已永久保存）", playlist.title),
         );
         self.publish_full_snapshot();
         Ok(count)
+    }
+
+    /// Auto-fetch or refresh NetEase Cloud Music's Daily Recommend playlist (`每日推荐`) when logged in.
+    pub async fn sync_netease_daily_recommend(self: &Arc<Self>, force: bool) -> Result<usize> {
+        const DAILY_ID: &str = "netease_daily_recommend";
+        const DAILY_URI: &str = "netease://daily-recommend";
+
+        let Some(netease) = self.registry.get("netease") else {
+            return Ok(0);
+        };
+        let auth = netease.auth_status().await;
+        if !auth.logged_in {
+            return Ok(0);
+        }
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if !force {
+            let already_synced = {
+                let st = self.state.read();
+                st.saved_playlists.iter().any(|p| {
+                    p.id == DAILY_ID
+                        && p.last_synced_date.as_deref() == Some(today.as_str())
+                        && !p.items.is_empty()
+                })
+            };
+            if already_synced {
+                return Ok(0);
+            }
+        }
+
+        let playlist = self
+            .registry
+            .match_and_fetch_playlist(DAILY_URI)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        let count = playlist.medias.len();
+        if count == 0 {
+            return Ok(0);
+        }
+
+        let new_items: Vec<QueueItem> = playlist
+            .medias
+            .into_iter()
+            .map(|media| {
+                QueueItem::new(
+                    media,
+                    LiveUser::system(),
+                    PlaybackMode::AudioOnly,
+                    RequestPriority::Normal,
+                    true,
+                )
+            })
+            .collect();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let display_name = format!("网易云每日推荐 ({today})");
+
+        {
+            let mut st = self.state.write();
+            if let Some(existing) = st.saved_playlists.iter_mut().find(|p| p.id == DAILY_ID) {
+                existing.name = display_name.clone();
+                existing.items = new_items;
+                existing.source_uri = Some(DAILY_URI.to_string());
+                existing.auto_daily_sync = true;
+                existing.last_synced_date = Some(today.clone());
+                existing.updated_at_ms = now_ms;
+            } else {
+                let mut sp = SavedPlaylist::new(DAILY_ID, display_name.clone(), new_items);
+                sp.source_uri = Some(DAILY_URI.to_string());
+                sp.auto_daily_sync = true;
+                sp.last_synced_date = Some(today.clone());
+                sp.updated_at_ms = now_ms;
+                // Place right after default playlist (or at index 0 if only default exists and is empty)
+                if st.saved_playlists.len() >= 1 && st.saved_playlists[0].items.is_empty() {
+                    st.saved_playlists.insert(0, sp);
+                } else {
+                    st.saved_playlists.insert(0, sp);
+                }
+            }
+        }
+        self.persist_playlists();
+        tracing::info!(count, %today, "Synced NetEase Daily Recommend playlist");
+        if force {
+            self.emit_toast(
+                "success",
+                "网易云每日推荐已更新",
+                format!("{display_name} 共 {count} 首曲目"),
+            );
+        }
+        self.publish_full_snapshot();
+        Ok(count)
+    }
+
+    /// Re-fetch tracks for any saved playlist that has a saved `source_uri` (no need to re-paste URL).
+    pub async fn refresh_playlist(self: &Arc<Self>, playlist_id: &str) -> Result<usize> {
+        if playlist_id == "netease_daily_recommend" {
+            return self.sync_netease_daily_recommend(true).await;
+        }
+        let (uri, name) = {
+            let st = self.state.read();
+            let pl = st
+                .saved_playlists
+                .iter()
+                .find(|p| p.id == playlist_id)
+                .ok_or_else(|| anyhow!("歌单不存在"))?;
+            let uri = pl
+                .source_uri
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("该歌单为手动创建的本地歌单，无外部同步链接"))?;
+            (uri, pl.name.clone())
+        };
+
+        let playlist = self
+            .registry
+            .match_and_fetch_playlist(&uri)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        let count = playlist.medias.len();
+        let new_items: Vec<QueueItem> = playlist
+            .medias
+            .into_iter()
+            .map(|media| {
+                QueueItem::new(
+                    media,
+                    LiveUser::system(),
+                    PlaybackMode::AudioOnly,
+                    RequestPriority::Normal,
+                    true,
+                )
+            })
+            .collect();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        {
+            let mut st = self.state.write();
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == playlist_id) {
+                pl.items = new_items;
+                pl.last_synced_date = Some(today);
+                pl.updated_at_ms = now_ms;
+            }
+        }
+        self.persist_playlists();
+        self.emit_toast("success", "歌单已刷新同步", format!("《{name}》共 {count} 首曲目"));
+        self.publish_full_snapshot();
+        Ok(count)
+    }
+
+    /// Play a specific track from a saved playlist immediately and set that playlist as active.
+    pub async fn play_playlist_item(
+        self: &Arc<Self>,
+        playlist_id: &str,
+        item_id: &str,
+    ) -> Result<()> {
+        let picked = {
+            let mut st = self.state.write();
+            let Some(pl_idx) = st.saved_playlists.iter().position(|p| p.id == playlist_id) else {
+                return Err(anyhow!("歌单不存在"));
+            };
+            let Some(item_idx) = st.saved_playlists[pl_idx]
+                .items
+                .iter()
+                .position(|i| i.id == item_id)
+            else {
+                return Err(anyhow!("歌单中未找到该曲目"));
+            };
+            st.config.active_playlist_id = playlist_id.to_string();
+            let len = st.saved_playlists[pl_idx].items.len();
+            st.idle_cursor = (item_idx + 1) % len.max(1);
+            st.last_idle_index = Some(item_idx);
+            let _ = self.storage.save_config(&st.config);
+
+            let mut item = st.saved_playlists[pl_idx].items[item_idx].clone();
+            item.id = Uuid::new_v4().to_string();
+            item.is_idle = true;
+            item
+        };
+        self.play_item(picked).await
     }
 
     pub fn create_playlist(&self, name: String) -> SavedPlaylist {
@@ -1229,6 +1482,7 @@ impl FireflyEngine {
                 st.config.loudness,
             )
         };
+        self.persist_queue();
         self.publish_full_snapshot();
 
         let prefer_video = effective_mode == PlaybackMode::VideoStage;
@@ -1488,6 +1742,7 @@ impl FireflyEngine {
             st.now_playing = None;
             st.vote_skip_voters.clear();
         }
+        self.persist_queue();
         self.publish_full_snapshot();
     }
 
@@ -1743,10 +1998,14 @@ impl FireflyEngine {
     }
 
     pub fn remove_idle_item(&self, item_id: &str) {
+        let active_id = self.state.read().config.active_playlist_id.clone();
+        self.remove_playlist_item(&active_id, item_id);
+    }
+
+    pub fn remove_playlist_item(&self, playlist_id: &str, item_id: &str) {
         {
             let mut st = self.state.write();
-            let active_id = st.config.active_playlist_id.clone();
-            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == active_id) {
+            if let Some(pl) = st.saved_playlists.iter_mut().find(|p| p.id == playlist_id) {
                 pl.items.retain(|q| q.id != item_id);
             }
         }
@@ -1861,6 +2120,7 @@ impl FireflyEngine {
             st.config = new_cfg.clone();
             self.storage.save_config(&st.config)?;
         }
+        self.persist_queue();
         self.events.publish(EngineEvent::ConfigUpdated(new_cfg));
         self.publish_full_snapshot();
         Ok(())
@@ -2068,7 +2328,7 @@ impl FireflyEngine {
             .map_err(|e| anyhow!(e))
     }
 
-    pub async fn qr_login_poll(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+    pub async fn qr_login_poll(self: &Arc<Self>, session: &QrLoginSession) -> Result<QrLoginPollResult> {
         let p = self
             .registry
             .get(&session.provider)
@@ -2078,6 +2338,11 @@ impl FireflyEngine {
             self.persist_sessions();
             if session.provider == "bilibili-video" {
                 self.refresh_bilibili_direct_rooms();
+            } else if session.provider == "netease" {
+                let eng = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _ = eng.sync_netease_daily_recommend(true).await;
+                });
             }
             self.emit_toast(
                 "success",
@@ -2088,7 +2353,7 @@ impl FireflyEngine {
         Ok(res)
     }
 
-    pub async fn set_provider_cookie(&self, provider: &str, cookie: &str) -> Result<ProviderAuthStatus> {
+    pub async fn set_provider_cookie(self: &Arc<Self>, provider: &str, cookie: &str) -> Result<ProviderAuthStatus> {
         let p = self
             .registry
             .get(provider)
@@ -2097,6 +2362,11 @@ impl FireflyEngine {
         self.persist_sessions();
         if provider == "bilibili-video" {
             self.refresh_bilibili_direct_rooms();
+        } else if provider == "netease" {
+            let eng = Arc::clone(self);
+            tokio::spawn(async move {
+                let _ = eng.sync_netease_daily_recommend(true).await;
+            });
         }
         Ok(p.auth_status().await)
     }
@@ -2471,6 +2741,108 @@ mod tests {
             .await;
         // Volume must stay 0.55 after revocation!
         assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queue_and_now_playing_persist_across_restart_when_enabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_persist_queue_test_{}",
+            Uuid::new_v4().simple()
+        ));
+
+        let make_item = |id: &str, title: &str, is_idle: bool| {
+            QueueItem::new(
+                MediaInfo {
+                    title: title.into(),
+                    artist: "测试歌手".into(),
+                    artists: vec!["测试歌手".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(180),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new("manual", id),
+                },
+                LiveUser::host(),
+                PlaybackMode::AudioOnly,
+                RequestPriority::Normal,
+                is_idle,
+            )
+        };
+
+        // Session 1: default preserve_queue_on_exit = true, has active viewer now_playing + 1 queued item + playlist with source_uri
+        {
+            let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine 1");
+            assert!(engine.snapshot().config.preserve_queue_on_exit);
+            assert!(engine.snapshot().config.close_to_tray);
+
+            let np_item = make_item("np1", "重启前正在播的歌", false);
+            let q_item = make_item("q1", "重启前排队中的歌", false);
+            {
+                let mut st = engine.state.write();
+                st.now_playing = Some(NowPlaying {
+                    item: np_item,
+                    effective_mode: PlaybackMode::AudioOnly,
+                    stream_token: None,
+                    proxy_url: None,
+                    duration_secs: 180.0,
+                    position_secs: 42.0,
+                    measured_lufs: None,
+                    loudness_gain_db: None,
+                    lyrics: vec![],
+                    lyric_now: None,
+                    lyric_trans: None,
+                });
+                st.queue.push(q_item);
+                st.saved_playlists.push(SavedPlaylist {
+                    id: "custom_pl".into(),
+                    name: "我的收藏歌单".into(),
+                    items: vec![make_item("pl1", "歌单里的歌", true)],
+                    source_uri: Some("https://music.163.com/#/playlist?id=123456".into()),
+                    auto_daily_sync: false,
+                    last_synced_date: Some("2026-12-05".into()),
+                    updated_at_ms: 1700000000000,
+                });
+            }
+            engine.persist_playlists();
+            engine.prepare_shutdown();
+        }
+
+        // Session 2: reopen -> restores [np1, q1] AND saved playlist metadata!
+        {
+            let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine 2");
+            let snap = engine.snapshot();
+            assert_eq!(snap.queue.len(), 2);
+            assert_eq!(snap.queue[0].media.title, "重启前正在播的歌");
+            assert_eq!(snap.queue[1].media.title, "重启前排队中的歌");
+
+            let saved = snap
+                .saved_playlists
+                .iter()
+                .find(|p| p.id == "custom_pl")
+                .expect("custom playlist restored");
+            assert_eq!(
+                saved.source_uri.as_deref(),
+                Some("https://music.163.com/#/playlist?id=123456")
+            );
+            assert_eq!(saved.last_synced_date.as_deref(), Some("2026-12-05"));
+            assert_eq!(saved.items.len(), 1);
+
+            // Now disable preserve_queue_on_exit and shut down
+            let mut cfg = snap.config;
+            cfg.preserve_queue_on_exit = false;
+            engine.update_config(cfg).expect("disable preserve_queue_on_exit");
+            engine.prepare_shutdown();
+        }
+
+        // Session 3: reopen with preserve_queue_on_exit = false -> queue must be empty!
+        {
+            let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine 3");
+            let snap = engine.snapshot();
+            assert!(!snap.config.preserve_queue_on_exit);
+            assert!(snap.queue.is_empty());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

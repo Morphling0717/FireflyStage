@@ -145,6 +145,11 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
         ? "请打开手机微信「扫一扫」授权 QQ 音乐"
         : "请打开手机 QQ「扫一扫」授权 QQ 音乐";
     }
+    if (sess.provider === "kuwo") {
+      return sess.channel === "wechat"
+        ? "请打开手机微信「扫一扫」授权酷我音乐"
+        : "请打开手机 QQ「扫一扫」授权酷我音乐";
+    }
     if (sess.provider === "netease") return "请打开网易云音乐 App 扫一扫";
     if (sess.provider === "kugou") return "请打开酷狗音乐 App 扫一扫";
     return "请打开哔哩哔哩 App 扫一扫";
@@ -472,6 +477,8 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                         placeholder={
                           st.provider === "qq"
                             ? "或粘贴 QQ 音乐 Cookie（含 uin=...; qm_keyst=...）"
+                            : st.provider === "kuwo"
+                            ? "或粘贴酷我音乐 Cookie（含 userid=...; websid=...）"
                             : st.provider === "netease"
                             ? "或直接粘贴网易云 Cookie（含 MUSIC_U=...）"
                             : st.provider === "kugou"

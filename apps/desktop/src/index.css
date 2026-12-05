@@ -175,3 +175,40 @@
     transparent 4px
   );
 }
+
+/* Guarantee 100% pure alpha=0 transparent canvas in OBS Browser Source */
+html[data-obs-overlay="true"],
+html[data-obs-overlay="true"] body,
+html[data-obs-overlay="true"] #overlay-root {
+  background: transparent !important;
+  background-color: rgba(0, 0, 0, 0) !important;
+  background-image: none !important;
+}
+
+/* Smooth seamless horizontal marquee for song request commands */
+@keyframes firefly-marquee {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.firefly-marquee-track {
+  display: inline-flex;
+  align-items: center;
+  white-space: nowrap;
+  will-change: transform;
+  animation-name: firefly-marquee;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.obs-lyric-shadow {
+  text-shadow:
+    0 2px 10px rgba(0, 0, 0, 0.92),
+    0 0 2px rgba(0, 0, 0, 0.98),
+    1px 1px 0 rgba(0, 0, 0, 0.85),
+    -1px -1px 0 rgba(0, 0, 0, 0.85);
+}

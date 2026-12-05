@@ -342,6 +342,47 @@ pub fn add_media_to_playlist(
 }
 
 #[tauri::command]
+pub async fn refresh_playlist(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<usize, String> {
+    state
+        .engine
+        .refresh_playlist(&playlist_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn play_playlist_item(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    item_id: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .play_playlist_item(&playlist_id, &item_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_playlist_item(state: State<'_, AppState>, playlist_id: String, item_id: String) {
+    state
+        .engine
+        .remove_playlist_item(&playlist_id, &item_id);
+}
+
+#[tauri::command]
+pub async fn sync_netease_daily(state: State<'_, AppState>) -> Result<usize, String> {
+    state
+        .engine
+        .sync_netease_daily_recommend(true)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn probe_mpv(state: State<'_, AppState>, path: Option<String>) -> MpvProbeResult {
     state.engine.probe_mpv(path.as_deref())
 }

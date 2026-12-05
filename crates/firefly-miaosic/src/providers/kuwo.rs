@@ -1,13 +1,15 @@
 use crate::error::{MiaosicError, Result};
 use crate::lyric::{parse_lrc_auto_lang, Lyrics};
 use crate::{
-    MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist, Quality,
+    MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
+    ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use parking_lot::RwLock;
 use rand::Rng;
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -19,6 +21,170 @@ const KUWO_CONVERT_SOURCE: &str = "kwplayer_ar_5.1.0.0_B_jiakong_vh.apk";
 const KUWO_COOKIE_KEY: &str = "Hm_Iuvt_cdb524f42f23cer9b268564v7y735ewrq2324";
 const KUWO_COOKIE_VAL: &str = "T3WtFh7AT3ZMkFrrhEGe8iRhA85SdM8b";
 const KUWO_DES_KEY: &[u8; 8] = b"ylzsxkwm";
+const KUWO_QQ_CLIENT_ID: &str = "100243533";
+const KUWO_QQ_REDIRECT_URI: &str =
+    "http://i.kuwo.cn/US/platform/qq.jsp?f=web&callbackUrl=https%3A%2F%2Fwww.kuwo.cn%2Fcallback";
+const KUWO_WX_APPID: &str = "wx41c1275bb3e28427";
+const KUWO_WX_REDIRECT_URI: &str =
+    "http://i.kuwo.cn/US/platform/WeixinCallback.jsp?f=web&callbackUrl=https%3A%2F%2Fwww.kuwo.cn%2Fcallback";
+const KUWO_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct KuwoCredential {
+    #[serde(default)]
+    userid: String,
+    #[serde(default)]
+    websid: String,
+    #[serde(default)]
+    sid: String,
+    #[serde(default)]
+    t3: String,
+    #[serde(default)]
+    t3kwid: String,
+    #[serde(default)]
+    uname3: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    logintype: String,
+    #[serde(default)]
+    raw_cookies: HashMap<String, String>,
+}
+
+impl KuwoCredential {
+    fn is_valid(&self) -> bool {
+        !self.userid.is_empty() && (!self.websid.is_empty() || !self.sid.is_empty())
+    }
+
+    fn display_nickname(&self) -> String {
+        let raw = if !self.uname3.is_empty() {
+            &self.uname3
+        } else if !self.username.is_empty() {
+            &self.username
+        } else {
+            ""
+        };
+        let decoded = urlencoding::decode(raw)
+            .map(|c| c.into_owned())
+            .unwrap_or_else(|_| raw.to_string());
+        if !decoded.trim().is_empty() {
+            decoded.trim().to_string()
+        } else if !self.userid.is_empty() {
+            format!("酷我 UID {}", self.userid)
+        } else {
+            "酷我用户".to_string()
+        }
+    }
+
+    fn apply_kv(&mut self, key: &str, val: &str) {
+        let k = key.trim();
+        let v = val.trim();
+        if k.is_empty() || v.is_empty() {
+            return;
+        }
+        self.raw_cookies.insert(k.to_string(), v.to_string());
+        match k {
+            "userid" => self.userid = v.to_string(),
+            "websid" => self.websid = v.to_string(),
+            "sid" => self.sid = v.to_string(),
+            "t3" => self.t3 = v.to_string(),
+            "t3kwid" => self.t3kwid = v.to_string(),
+            "uname3" => self.uname3 = v.to_string(),
+            "username" => self.username = v.to_string(),
+            "logintype" => self.logintype = v.to_string(),
+            _ => {}
+        }
+    }
+
+    fn to_cookie_header(&self) -> String {
+        let mut pairs: Vec<String> = self
+            .raw_cookies
+            .iter()
+            .filter(|(k, v)| !k.starts_with("Hm_Iuvt_") && !v.is_empty())
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        if !self.userid.is_empty() && !self.raw_cookies.contains_key("userid") {
+            pairs.push(format!("userid={}", self.userid));
+        }
+        if !self.websid.is_empty() && !self.raw_cookies.contains_key("websid") {
+            pairs.push(format!("websid={}", self.websid));
+        }
+        if !self.sid.is_empty() && !self.raw_cookies.contains_key("sid") {
+            pairs.push(format!("sid={}", self.sid));
+        }
+        pairs.join("; ")
+    }
+}
+
+fn kw_hash33(s: &str, mut hash: u32) -> u32 {
+    for &b in s.as_bytes() {
+        hash = hash.wrapping_add(hash << 5).wrapping_add(b as u32);
+    }
+    hash & 0x7fff_ffff
+}
+
+fn kw_ptui_cb_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"ptuiCB\('([^']*)','[^']*','([^']*)','[^']*','([^']*)'")
+            .expect("valid ptuiCB regex")
+    })
+}
+
+fn kw_wx_uuid_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"/connect/qrcode/([A-Za-z0-9_-]+)").expect("valid wx uuid regex"))
+}
+
+fn kw_wx_errcode_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"wx_errcode\s*=\s*(\d+)").expect("valid wx errcode regex"))
+}
+
+fn kw_wx_code_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"wx_code\s*=\s*['"]([^'"]*)['"]"#).expect("valid wx code regex"))
+}
+
+fn kw_js_cookie_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"document\.cookie\s*=\s*["']([^"'=;]+)=([^"';]+)"#).expect("valid js cookie regex")
+    })
+}
+
+fn kw_extract_set_cookie(resp: &reqwest::Response, name: &str) -> Option<String> {
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                if let Some((k, v)) = first.trim().split_once('=') {
+                    if k.trim() == name {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn kw_collect_set_cookies(resp: &reqwest::Response) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+        if let Ok(s) = val.to_str() {
+            if let Some(first) = s.split(';').next() {
+                if let Some((k, v)) = first.trim().split_once('=') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    if !k.is_empty() && !v.is_empty() {
+                        out.push((k.to_string(), v.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
 const G_IP: [i8; 64] = [
     57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3, 61, 53, 45, 37, 29, 21, 13, 5,
@@ -248,8 +414,11 @@ fn decode_basic_html_entities(s: &str) -> String {
 
 pub struct KuwoProvider {
     client: reqwest::Client,
+    no_redirect_client: reqwest::Client,
+    wx_poll_client: reqwest::Client,
     web_auth: RwLock<(String, String)>,
     web_auth_ready: RwLock<bool>,
+    cred: RwLock<KuwoCredential>,
 }
 
 impl Default for KuwoProvider {
@@ -262,20 +431,400 @@ impl KuwoProvider {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+            .user_agent(KUWO_UA)
             .build()
             .expect("build kuwo reqwest client");
+        let no_redirect_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(KUWO_UA)
+            .build()
+            .expect("build kuwo no-redirect client");
+        let wx_poll_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .user_agent(KUWO_UA)
+            .build()
+            .expect("build kuwo wx poll client");
         let default_secret = generate_kuwo_secret(KUWO_COOKIE_VAL, KUWO_COOKIE_KEY);
         let default_cookie = format!("{KUWO_COOKIE_KEY}={KUWO_COOKIE_VAL}");
         Self {
             client,
+            no_redirect_client,
+            wx_poll_client,
             web_auth: RwLock::new((default_cookie, default_secret)),
             web_auth_ready: RwLock::new(false),
+            cred: RwLock::new(KuwoCredential::default()),
         }
     }
 
     fn current_web_auth(&self) -> (String, String) {
-        self.web_auth.read().clone()
+        let (base_cookie, secret) = self.web_auth.read().clone();
+        let user_cookie = self.cred.read().to_cookie_header();
+        if user_cookie.is_empty() {
+            (base_cookie, secret)
+        } else {
+            (format!("{base_cookie}; {user_cookie}"), secret)
+        }
+    }
+
+    /// Follow OAuth callback URL (`i.kuwo.cn/US/platform/qq.jsp` or `WeixinCallback.jsp`) across
+    /// all 302 redirect hops without losing any intermediate `Set-Cookie` headers.
+    async fn complete_kuwo_callback(&self, start_url: &str, login_kind: &str) -> Result<QrLoginPollResult> {
+        let mut current_url = start_url.to_string();
+        let mut jar: HashMap<String, String> = HashMap::new();
+        let mut next_cred = KuwoCredential::default();
+        next_cred.logintype = login_kind.to_string();
+
+        for _ in 0..8 {
+            let cookie_hdr: String = jar
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let mut req = self
+                .no_redirect_client
+                .get(&current_url)
+                .header("Referer", "https://www.kuwo.cn/");
+            if !cookie_hdr.is_empty() {
+                req = req.header("Cookie", cookie_hdr);
+            }
+            let resp = req.send().await?;
+            for (k, v) in kw_collect_set_cookies(&resp) {
+                jar.insert(k.clone(), v.clone());
+                next_cred.apply_kv(&k, &v);
+            }
+            let status = resp.status();
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            let body = resp.text().await.unwrap_or_default();
+
+            // Also scan HTML/JS for inline `document.cookie = "key=val"` set by legacy JSP callbacks
+            for cap in kw_js_cookie_regex().captures_iter(&body) {
+                if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
+                    jar.insert(k.as_str().trim().to_string(), v.as_str().trim().to_string());
+                    next_cred.apply_kv(k.as_str(), v.as_str());
+                }
+            }
+
+            if status.is_redirection() {
+                if let Some(next_loc) = loc {
+                    if let Ok(base) = url::Url::parse(&current_url) {
+                        if let Ok(resolved) = base.join(&next_loc) {
+                            current_url = resolved.to_string();
+                            continue;
+                        }
+                    }
+                    current_url = next_loc;
+                    continue;
+                }
+            }
+            break;
+        }
+
+        if !next_cred.is_valid() {
+            return Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: "酷我回调未返回有效的 userid / websid，请重试扫码或手动粘贴 Cookie".into(),
+                nickname: None,
+            });
+        }
+
+        let nick = next_cred.display_nickname();
+        *self.cred.write() = next_cred;
+        Ok(QrLoginPollResult {
+            status: QrLoginStatus::Success,
+            message: format!("酷我音乐（{login_kind}）扫码登录成功"),
+            nickname: Some(nick),
+        })
+    }
+
+    async fn start_qq_qr(&self) -> Result<QrLoginSession> {
+        let t: f64 = rand::thread_rng().gen();
+        let resp = self
+            .client
+            .get("https://ssl.ptlogin2.qq.com/ptqrshow")
+            .query(&[
+                ("appid", "716027609"),
+                ("e", "2"),
+                ("l", "M"),
+                ("s", "3"),
+                ("d", "72"),
+                ("v", "4"),
+                ("t", &t.to_string()),
+                ("daid", "383"),
+                ("pt_3rd_aid", KUWO_QQ_CLIENT_ID),
+            ])
+            .header("Referer", "https://ssl.ptlogin2.qq.com/")
+            .send()
+            .await?;
+
+        let qrsig = kw_extract_set_cookie(&resp, "qrsig").ok_or_else(|| {
+            MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "获取酷我 QQ 登录二维码失败：未返回 qrsig".into(),
+            }
+        })?;
+        let png_bytes = resp.bytes().await?;
+        if png_bytes.is_empty() {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "酷我 QQ 登录二维码图像为空".into(),
+            });
+        }
+        Ok(QrLoginSession {
+            provider: self.name().into(),
+            url: String::new(),
+            key: qrsig,
+            channel: Some("qq".into()),
+            image_data_url: Some(format!("data:image/png;base64,{}", BASE64.encode(&png_bytes))),
+        })
+    }
+
+    async fn poll_qq_qr(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        let ptqrtoken = kw_hash33(&session.key, 0).to_string();
+        let action = format!("0-0-{}", chrono::Utc::now().timestamp_millis());
+        let body = self
+            .client
+            .get("https://ssl.ptlogin2.qq.com/ptqrlogin")
+            .query(&[
+                ("u1", "https://graph.qq.com/oauth2.0/login_jump"),
+                ("ptqrtoken", ptqrtoken.as_str()),
+                ("ptredirect", "0"),
+                ("h", "1"),
+                ("t", "1"),
+                ("g", "1"),
+                ("from_ui", "1"),
+                ("ptlang", "2052"),
+                ("action", action.as_str()),
+                ("js_ver", "20102616"),
+                ("js_type", "1"),
+                ("pt_uistyle", "40"),
+                ("aid", "716027609"),
+                ("daid", "383"),
+                ("pt_3rd_aid", KUWO_QQ_CLIENT_ID),
+                ("has_onekey", "1"),
+            ])
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .header("Cookie", format!("qrsig={}", session.key))
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        let Some(caps) = kw_ptui_cb_regex().captures(&body) else {
+            return Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: "无法解析酷我 QQ 扫码状态".into(),
+                nickname: None,
+            });
+        };
+        let code: i32 = caps.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(-1);
+        let jump_url = caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+        let msg = caps.get(3).map(|m| m.as_str()).unwrap_or_default();
+
+        match code {
+            0 => self.authorize_kuwo_qq_jump(jump_url).await,
+            66 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: "请使用手机 QQ 扫描二维码授权酷我音乐".into(),
+                nickname: None,
+            }),
+            67 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Scanned,
+                message: "已扫码，请在手机 QQ 上确认登录酷我".into(),
+                nickname: None,
+            }),
+            65 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Expired,
+                message: "QQ 二维码已过期，请重新获取".into(),
+                nickname: None,
+            }),
+            68 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Error,
+                message: "已取消 / 拒绝授权".into(),
+                nickname: None,
+            }),
+            _ => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: if msg.is_empty() {
+                    format!("等待确认 ({code})")
+                } else {
+                    msg.to_string()
+                },
+                nickname: None,
+            }),
+        }
+    }
+
+    async fn authorize_kuwo_qq_jump(&self, jump_url: &str) -> Result<QrLoginPollResult> {
+        let jump_resp = self
+            .no_redirect_client
+            .get(jump_url)
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .send()
+            .await?;
+        let p_skey = kw_extract_set_cookie(&jump_resp, "p_skey").ok_or_else(|| {
+            MiaosicError::AuthRequired("酷我 QQ OAuth 授权失败：未返回 p_skey".into())
+        })?;
+        let cookies_hdr: String = kw_collect_set_cookies(&jump_resp)
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let g_tk = kw_hash33(&p_skey, 5381).to_string();
+        let auth_time = chrono::Utc::now().timestamp_millis().to_string();
+        let ui = Uuid::new_v4().to_string();
+
+        let auth_resp = self
+            .no_redirect_client
+            .post("https://graph.qq.com/oauth2.0/authorize")
+            .header("Referer", "https://xui.ptlogin2.qq.com/")
+            .header("Cookie", cookies_hdr)
+            .form(&[
+                ("response_type", "code"),
+                ("client_id", KUWO_QQ_CLIENT_ID),
+                ("redirect_uri", KUWO_QQ_REDIRECT_URI),
+                ("scope", "get_user_info,add_share"),
+                ("state", "state"),
+                ("switch", ""),
+                ("from_ptlogin", "1"),
+                ("src", "1"),
+                ("update_auth", "1"),
+                ("openapi", "1010_1030"),
+                ("g_tk", g_tk.as_str()),
+                ("auth_time", auth_time.as_str()),
+                ("ui", ui.as_str()),
+            ])
+            .send()
+            .await?;
+
+        let location = auth_resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        if location.is_empty() {
+            return Err(MiaosicError::AuthRequired(
+                "酷我 QQ OAuth 授权失败：未返回回调地址".into(),
+            ));
+        }
+        self.complete_kuwo_callback(&location, "qq").await
+    }
+
+    async fn start_wechat_qr(&self) -> Result<QrLoginSession> {
+        let html = self
+            .client
+            .get("https://open.weixin.qq.com/connect/qrconnect")
+            .query(&[
+                ("appid", KUWO_WX_APPID),
+                ("redirect_uri", KUWO_WX_REDIRECT_URI),
+                ("response_type", "code"),
+                ("scope", "snsapi_login"),
+                ("state", "STATE"),
+            ])
+            .header("Referer", "https://www.kuwo.cn/")
+            .send()
+            .await?
+            .text()
+            .await?;
+
+        let uuid = kw_wx_uuid_regex()
+            .captures(&html)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().to_string())
+            .ok_or_else(|| MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: "获取酷我微信登录二维码 uuid 失败".into(),
+            })?;
+
+        let img_data_url = match self
+            .client
+            .get(format!("https://open.weixin.qq.com/connect/qrcode/{uuid}"))
+            .header("Referer", "https://open.weixin.qq.com/connect/qrconnect")
+            .send()
+            .await
+        {
+            Ok(resp) => match resp.bytes().await {
+                Ok(b) if !b.is_empty() => Some(format!("data:image/jpeg;base64,{}", BASE64.encode(&b))),
+                _ => None,
+            },
+            Err(_) => None,
+        };
+
+        Ok(QrLoginSession {
+            provider: self.name().into(),
+            url: format!("https://open.weixin.qq.com/connect/confirm?uuid={uuid}"),
+            key: uuid,
+            channel: Some("wechat".into()),
+            image_data_url: img_data_url,
+        })
+    }
+
+    async fn poll_wechat_qr(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        let ts = chrono::Utc::now().timestamp_millis().to_string();
+        let resp = match self
+            .wx_poll_client
+            .get("https://lp.open.weixin.qq.com/connect/l/qrconnect")
+            .query(&[("uuid", session.key.as_str()), ("_", ts.as_str())])
+            .header("Referer", "https://open.weixin.qq.com/")
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) if e.is_timeout() => {
+                return Ok(QrLoginPollResult {
+                    status: QrLoginStatus::Pending,
+                    message: "请使用手机微信扫描二维码授权酷我音乐".into(),
+                    nickname: None,
+                });
+            }
+            Err(e) => return Err(MiaosicError::Http(e)),
+        };
+
+        let body = resp.text().await?;
+        let errcode = kw_wx_errcode_regex()
+            .captures(&body)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().parse::<i32>().ok())
+            .unwrap_or(408);
+
+        match errcode {
+            405 => {
+                let code = kw_wx_code_regex()
+                    .captures(&body)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_default();
+                if code.is_empty() {
+                    return Ok(QrLoginPollResult {
+                        status: QrLoginStatus::Error,
+                        message: "微信授权未返回 code".into(),
+                        nickname: None,
+                    });
+                }
+                let cb_url = format!("{KUWO_WX_REDIRECT_URI}&code={}", urlencoding::encode(&code));
+                self.complete_kuwo_callback(&cb_url, "wechat").await
+            }
+            404 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Scanned,
+                message: "微信已扫码，请在手机端确认登录酷我".into(),
+                nickname: None,
+            }),
+            402 | 403 => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Expired,
+                message: "微信二维码已过期或被取消，请重新获取".into(),
+                nickname: None,
+            }),
+            _ => Ok(QrLoginPollResult {
+                status: QrLoginStatus::Pending,
+                message: "请使用手机微信扫描二维码授权酷我音乐".into(),
+                nickname: None,
+            }),
+        }
     }
 
     async fn ensure_web_auth(&self, force_refresh: bool) -> (String, String) {
@@ -394,8 +943,16 @@ impl KuwoProvider {
     }
 
     async fn convert_url2(&self, rid: &str, format: &str) -> Result<String> {
+        let uid_str = {
+            let c = self.cred.read();
+            if c.userid.is_empty() {
+                "0".to_string()
+            } else {
+                c.userid.clone()
+            }
+        };
         let query = format!(
-            "user=0&corp=kuwo&source={KUWO_CONVERT_SOURCE}&p2p=1&type=convert_url2&sig=0&format={format}&rid={rid}"
+            "user={uid_str}&corp=kuwo&source={KUWO_CONVERT_SOURCE}&p2p=1&type=convert_url2&sig=0&format={format}&rid={rid}"
         );
         let q_b64 = BASE64.encode(kuwo_des_encrypt(query.as_bytes()));
         let path = format!("/mobi.s?f=kuwo&q={}", urlencoding::encode(&q_b64));
@@ -763,6 +1320,91 @@ impl MediaProvider for KuwoProvider {
             medias,
             meta: meta.clone(),
         })
+    }
+
+    fn supports_qr_login(&self) -> bool {
+        true
+    }
+
+    fn qr_login_channels(&self) -> Vec<String> {
+        vec!["qq".into(), "wechat".into()]
+    }
+
+    fn supports_cookie(&self) -> bool {
+        true
+    }
+
+    async fn auth_status(&self) -> ProviderAuthStatus {
+        let cred = self.cred.read().clone();
+        ProviderAuthStatus {
+            provider: self.name().into(),
+            display_name: self.display_name().into(),
+            supports_qr_login: true,
+            qr_channels: self.qr_login_channels(),
+            supports_cookie: true,
+            supports_video: false,
+            logged_in: cred.is_valid(),
+            nickname: if cred.is_valid() {
+                Some(cred.display_nickname())
+            } else {
+                None
+            },
+        }
+    }
+
+    async fn qr_login_start(&self) -> Result<QrLoginSession> {
+        self.start_qq_qr().await
+    }
+
+    async fn qr_login_start_channel(&self, channel: Option<&str>) -> Result<QrLoginSession> {
+        match channel.unwrap_or("qq") {
+            "wechat" | "wx" => self.start_wechat_qr().await,
+            _ => self.start_qq_qr().await,
+        }
+    }
+
+    async fn qr_login_poll(&self, session: &QrLoginSession) -> Result<QrLoginPollResult> {
+        match session.channel.as_deref().unwrap_or("qq") {
+            "wechat" | "wx" => self.poll_wechat_qr(session).await,
+            _ => self.poll_qq_qr(session).await,
+        }
+    }
+
+    async fn set_cookie(&self, cookie: &str) -> Result<()> {
+        let mut cred = self.cred.write();
+        for part in cookie.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                cred.apply_kv(k, v);
+            }
+        }
+        Ok(())
+    }
+
+    async fn logout(&self) -> Result<()> {
+        *self.cred.write() = KuwoCredential::default();
+        Ok(())
+    }
+
+    fn save_session(&self) -> Option<String> {
+        let cred = self.cred.read().clone();
+        if !cred.is_valid() {
+            return None;
+        }
+        serde_json::to_string(&cred).ok()
+    }
+
+    fn restore_session(&self, session: &str) -> Result<()> {
+        if let Ok(parsed) = serde_json::from_str::<KuwoCredential>(session) {
+            *self.cred.write() = parsed;
+            return Ok(());
+        }
+        let mut cred = self.cred.write();
+        for part in session.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                cred.apply_kv(k, v);
+            }
+        }
+        Ok(())
     }
 }
 

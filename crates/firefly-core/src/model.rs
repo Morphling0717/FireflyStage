@@ -142,6 +142,18 @@ pub struct SavedPlaylist {
     pub id: String,
     pub name: String,
     pub items: Vec<QueueItem>,
+    /// Original playlist URL / source identifier for one-click sync/refresh
+    #[serde(default)]
+    pub source_uri: Option<String>,
+    /// Whether this playlist refreshes automatically every calendar day (e.g. NetEase Daily Recommend)
+    #[serde(default)]
+    pub auto_daily_sync: bool,
+    /// Last synced local date (`YYYY-MM-DD`)
+    #[serde(default)]
+    pub last_synced_date: Option<String>,
+    /// Last updated timestamp (epoch ms)
+    #[serde(default)]
+    pub updated_at_ms: i64,
 }
 
 impl SavedPlaylist {
@@ -150,6 +162,10 @@ impl SavedPlaylist {
             id: id.into(),
             name: name.into(),
             items,
+            source_uri: None,
+            auto_daily_sync: false,
+            last_synced_date: None,
+            updated_at_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
 }

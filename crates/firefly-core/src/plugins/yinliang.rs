@@ -56,7 +56,11 @@ pub fn evaluate_volume_command_with_privilege(
         user.name.clone()
     };
 
-    if cfg.volume_up_cmd.split('|').any(|c| c.trim() == head) {
+    if cfg
+        .volume_up_cmd
+        .split('|')
+        .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         let next = (current_volume + step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
@@ -64,7 +68,11 @@ pub fn evaluate_volume_command_with_privilege(
         };
     }
 
-    if cfg.volume_down_cmd.split('|').any(|c| c.trim() == head) {
+    if cfg
+        .volume_down_cmd
+        .split('|')
+        .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         let next = (current_volume - step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
@@ -72,7 +80,12 @@ pub fn evaluate_volume_command_with_privilege(
         };
     }
 
-    if !arg.is_empty() && cfg.volume_set_cmd.split('|').any(|c| c.trim() == head) {
+    if !arg.is_empty()
+        && cfg
+            .volume_set_cmd
+            .split('|')
+            .any(|c| c.trim().eq_ignore_ascii_case(head))
+    {
         let cleaned = arg.trim_end_matches('%');
         if let Ok(val) = cleaned.parse::<f32>() {
             let normalized = if val > 1.0 { val / 100.0 } else { val };

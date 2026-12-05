@@ -76,6 +76,10 @@ export interface SavedPlaylist {
   id: string;
   name: string;
   items: QueueItem[];
+  source_uri?: string | null;
+  auto_daily_sync?: boolean;
+  last_synced_date?: string | null;
+  updated_at_ms?: number;
 }
 
 export interface YinliangConfig {
@@ -244,6 +248,15 @@ export interface OverlayConfig {
   video_layout: "fullscreen" | "card" | "pip" | string;
   font_scale?: number;
   enable_animations?: boolean;
+  board_title?: string;
+  title_font_scale?: number;
+  card_width?: number;
+  show_marquee?: boolean;
+  marquee_speed?: number;
+  marquee_custom_text?: string;
+  separate_video_source?: boolean;
+  lyrics_mode?: "embedded" | "separate" | string;
+  lyrics_width?: number;
 }
 
 export interface TextInfoConfig {
@@ -275,6 +288,8 @@ export interface AppConfig {
   loudness: LoudnessConfig;
   smtc_enabled: boolean;
   auto_check_updates: boolean;
+  close_to_tray?: boolean;
+  preserve_queue_on_exit?: boolean;
   privileged_uids?: string[];
   privilege_notice_acknowledged?: boolean;
   diange: DiangeConfig;

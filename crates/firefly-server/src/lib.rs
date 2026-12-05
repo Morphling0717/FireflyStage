@@ -139,6 +139,10 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/playlists/activate", post(api_activate_playlist))
         .route("/api/playlists/import", post(api_import_playlist_to))
         .route("/api/playlists/add_media", post(api_add_media_to_playlist))
+        .route("/api/playlists/refresh", post(api_refresh_playlist))
+        .route("/api/playlists/play_item", post(api_play_playlist_item))
+        .route("/api/playlists/remove_item", post(api_remove_playlist_item))
+        .route("/api/playlists/sync_netease_daily", post(api_sync_netease_daily))
         .route("/api/audio/devices", get(api_audio_devices))
         .route("/api/audio/device", post(api_set_audio_device))
         .route("/api/audio/probe_mpv", post(api_probe_mpv))
@@ -506,12 +510,68 @@ async fn api_import_playlist_to(
     }
 }
 
+#[derive(Deserialize)]
+struct PlaylistItemBody {
+    playlist_id: String,
+    item_id: String,
+}
+
 async fn api_add_media_to_playlist(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<AddMediaToPlaylistBody>,
 ) -> impl IntoResponse {
     engine.add_media_to_playlist(body.playlist_id.as_deref(), body.media);
     StatusCode::NO_CONTENT
+}
+
+async fn api_refresh_playlist(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    match engine.refresh_playlist(&body.id).await {
+        Ok(count) => (StatusCode::OK, Json(serde_json::json!({ "count": count }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_play_playlist_item(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<PlaylistItemBody>,
+) -> impl IntoResponse {
+    match engine
+        .play_playlist_item(&body.playlist_id, &body.item_id)
+        .await
+    {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_remove_playlist_item(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<PlaylistItemBody>,
+) -> impl IntoResponse {
+    engine.remove_playlist_item(&body.playlist_id, &body.item_id);
+    StatusCode::NO_CONTENT
+}
+
+async fn api_sync_netease_daily(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    match engine.sync_netease_daily_recommend(true).await {
+        Ok(count) => (StatusCode::OK, Json(serde_json::json!({ "count": count }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_audio_devices(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {

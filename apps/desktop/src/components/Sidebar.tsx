@@ -3,12 +3,14 @@ import {
   ArrowUpCircle,
   Cpu,
   LayoutDashboard,
+  ListMusic,
   Palette,
   Radio,
   Search,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import pkg from "../../package.json";
 import type {
   AudioBackendKind,
   ConnectionState,
@@ -16,7 +18,7 @@ import type {
   UpdateCheckResult,
 } from "../types";
 
-export type NavTab = "stage" | "search" | "overlay" | "room" | "rules";
+export type NavTab = "stage" | "search" | "playlists" | "overlay" | "room" | "rules";
 
 interface SidebarProps {
   active: NavTab;
@@ -25,6 +27,7 @@ interface SidebarProps {
   roomId?: number | null;
   rooms: RoomStatusInfo[];
   queueCount: number;
+  playlistCount: number;
   serverPort: number;
   audioBackend: AudioBackendKind;
   lastUpdate?: UpdateCheckResult | null;
@@ -34,10 +37,11 @@ interface SidebarProps {
 
 const NAV_ITEMS: { id: NavTab; label: string; desc: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "stage", label: "舞台总控", desc: "播放 · 审片 · 队列", icon: LayoutDashboard },
-  { id: "search", label: "搜歌点播", desc: "全 9 源 · BV · 歌单", icon: Search },
-  { id: "overlay", label: "OBS 视觉工坊", desc: "6 套主题 · 实时预览", icon: Palette },
-  { id: "room", label: "直播间与账号", desc: "多房 · OpenBLive · 扫码", icon: Radio },
-  { id: "rules", label: "规则与引擎", desc: "防搞事 · R128 · mpv", icon: ShieldCheck },
+  { id: "search", label: "搜歌点播", desc: "全 9 源 · BV 直达", icon: Search },
+  { id: "playlists", label: "歌单中心", desc: "多歌单 · 日推同步", icon: ListMusic },
+  { id: "overlay", label: "OBS 视觉工坊", desc: "独立视频 · 歌词源", icon: Palette },
+  { id: "room", label: "直播间与账号", desc: "多房 · 扫码登录", icon: Radio },
+  { id: "rules", label: "规则与引擎", desc: "防搞事 · R128 · 托盘", icon: ShieldCheck },
 ];
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -47,6 +51,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   roomId,
   rooms,
   queueCount,
+  playlistCount,
   serverPort,
   audioBackend,
   lastUpdate,
@@ -116,6 +121,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {queueCount}
                     </span>
                   )}
+                  {item.id === "playlists" && playlistCount > 0 && (
+                    <span className="rounded-full bg-sky-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300">
+                      {playlistCount}
+                    </span>
+                  )}
                   {item.id === "room" && connectedCount > 0 && (
                     <span className="rounded-full bg-emerald-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-300">
                       {connectedCount}
@@ -162,7 +172,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               ? "检查更新中..."
               : lastUpdate?.has_update
               ? `新版本 v${lastUpdate.latest_version}`
-              : "v0.1.0 · 检查更新"}
+              : `v${lastUpdate?.current_version ?? pkg.version} · 检查更新`}
           </span>
           {lastUpdate?.has_update && (
             <span className="h-1.5 w-1.5 rounded-full bg-amber-300 shadow-[0_0_8px_#fcd34d]" />
