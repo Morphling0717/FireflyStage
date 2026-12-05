@@ -948,9 +948,26 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   <Film className="h-4 w-4 text-sky-400" />
                   <span className="text-sm font-semibold text-white">后台审片窗（防翻车）</span>
                 </div>
-                <span className="rounded-full bg-white/10 px-2.5 py-0.5 text-[11px] text-slate-300">
-                  {desktopOutputsVideoAudio ? "本窗口出声" : "静音预览（OBS 出声）"}
-                </span>
+                <button
+                  onClick={() =>
+                    fireflyApi.updateConfig({
+                      ...snapshot.config,
+                      video_audio_output: desktopOutputsVideoAudio ? "obs_overlay" : "desktop_preview",
+                    })
+                  }
+                  className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                    desktopOutputsVideoAudio
+                      ? "border-emerald-400/40 bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30"
+                      : "border-amber-300/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  }`}
+                  title={
+                    desktopOutputsVideoAudio
+                      ? "当前由萤幕桌面窗口出声（系统桌面音频），点击切回 OBS 独立混音器出声"
+                      : "当前由 OBS 浏览器源出声（若耳机听不到请在 OBS 高级音频属性开启「监听并输出」，或直接点击切换为萤幕本窗口出声）"
+                  }
+                >
+                  {desktopOutputsVideoAudio ? "🔊 本窗口出声（点此切 OBS）" : "🔇 OBS 出声（没声点此切本窗）"}
+                </button>
               </div>
 
               <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-black">

@@ -585,6 +585,14 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                   });
                 }
               }}
+              onPlaying={(e) => {
+                const v = e.currentTarget;
+                const wantMuted = muted || !audioEnabled;
+                if (!wantMuted && v.muted) {
+                  v.muted = false;
+                  v.volume = Math.max(0, Math.min(1, volume));
+                }
+              }}
               onError={() => {
                 if (isLiveObs && videoRetry < 4) {
                   window.setTimeout(() => {

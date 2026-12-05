@@ -709,6 +709,30 @@ pub async fn inject_firefly_sources(
             }
             updated.push(src.input_name.to_string());
         }
+
+        // For OBS-routed video audio (`reroute_audio: true`), OBS defaults newly created browser sources
+        // to `OBS_MONITORING_TYPE_NONE` (Monitor Off), so the streamer hears NO sound in their headphones!
+        // Automatically unmute and enable Monitor & Output so both streamer and viewers hear video immediately.
+        if src.reroute_audio {
+            let _ = client
+                .call(
+                    "SetInputMute",
+                    Some(json!({
+                        "inputName": src.input_name,
+                        "inputMuted": false,
+                    })),
+                )
+                .await;
+            let _ = client
+                .call(
+                    "SetInputAudioMonitorType",
+                    Some(json!({
+                        "inputName": src.input_name,
+                        "monitorType": "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT",
+                    })),
+                )
+                .await;
+        }
     }
 
     client.close().await;
@@ -832,6 +856,9 @@ mod tests {
 
         let created_names = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let created_clone = created_names.clone();
+        let monitor_calls =
+            std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+        let monitor_clone = monitor_calls.clone();
 
         // Spawn mock OBS WebSocket v5 server handling 3 sequential sessions (probe, inject, refresh)
         let server_task = tokio::spawn(async move {
@@ -903,7 +930,19 @@ mod tests {
                             created_clone.lock().push(name);
                             json!({ "sceneItemId": 42 })
                         }
-                        "SetSceneItemTransform" | "PressInputPropertiesButton" => json!({}),
+                        "SetInputAudioMonitorType" => {
+                            let name = req["d"]["requestData"]["inputName"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            let mtype = req["d"]["requestData"]["monitorType"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string();
+                            monitor_clone.lock().push((name, mtype));
+                            json!({})
+                        }
+                        "SetInputMute" | "SetSceneItemTransform" | "PressInputPropertiesButton" => json!({}),
                         _ => json!({}),
                     };
                     let resp = json!({
@@ -944,6 +983,13 @@ mod tests {
         assert!(res.created.contains(&SOURCE_NAME_BOARD.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_VIDEO.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_LYRICS.to_string()));
+        assert_eq!(
+            *monitor_calls.lock(),
+            vec![(
+                SOURCE_NAME_VIDEO.to_string(),
+                "OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT".to_string()
+            )]
+        );
 
         // 3. Refresh all FireflyStage sources
         let refreshed = refresh_firefly_sources(cfg.server_port, "127.0.0.1", port, expected_pw)

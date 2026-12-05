@@ -352,3 +352,12 @@
    - 「规则与指令」新增「SC 醒目留言点歌插队」专属配置区与 `¥30/¥50/¥100/¥200` 快捷门槛按钮；
    - 「实时弹幕与指令测试台」新增 SC 身份切换、金额输入框与一键「SC 点歌插队」模拟按钮，队列/正在播放/弹幕流均显示金色 `SC ¥XX` 徽标；
    - OBS 点歌板、队列项、独立视频 HUD 显示 `SC ¥XX` 标识，底部指令走马灯自动追加 `SC ≥¥XX 点歌插队` 提示。
+
+
+### Milestone 12: 修复 OBS 独立视频源默认「关闭监听」导致主播听不到视频声音的问题
+1. **OBS 一键加源自动开启「监听并输出」** (`crates/firefly-core/src/obs.rs`)：
+   - 对开启 `reroute_audio: true`（「通过 OBS 控制音频」）的 `萤幕 · 独立视频源`，在创建/更新后自动调用 OBS WebSocket v5 `SetInputMute(false)` 与 `SetInputAudioMonitorType("OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT")`，避免 OBS 默认「关闭监听」导致主播自己耳机无声。
+2. **后台审片窗一键切换视频出声通道** (`apps/desktop/src/components/StageDashboard.tsx`)：
+   - 将「后台审片窗」右上角的状态徽标升级为一键切换按钮（`🔇 OBS 出声（没声点此切本窗）` ↔ `🔊 本窗口出声（点此切 OBS）`），主播无需翻找设置即可 1 秒切到桌面出声或切回 OBS 独立混音器。
+3. **OBS CEF 静音自动回退恢复** (`apps/desktop/src/components/ObsOverlayView.tsx`)：
+   - 在 `<video>` `onPlaying` 中补充自动解除静音恢复逻辑，防止瞬时自动播放拦截后一直保持静音。
