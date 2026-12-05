@@ -3,6 +3,7 @@ use firefly_core::model::{
     BlacklistEntry, BlacklistKind, PlaybackMode, QueueItem, SavedPlaylist, StageSnapshot,
 };
 use firefly_core::mpv::MpvProbeResult;
+use firefly_core::obs::{ObsInjectResult, ObsProbeStatus};
 use firefly_core::player::AudioDeviceInfo;
 use firefly_core::updater::UpdateCheckResult;
 use firefly_core::FireflyEngine;
@@ -89,6 +90,46 @@ pub async fn set_video_quality(
 #[tauri::command]
 pub fn list_system_fonts(state: State<'_, AppState>) -> Vec<String> {
     state.engine.list_system_fonts()
+}
+
+#[tauri::command]
+pub async fn probe_obs(
+    state: State<'_, AppState>,
+    host: Option<String>,
+    port: Option<u16>,
+    password: Option<String>,
+) -> Result<ObsProbeStatus, String> {
+    Ok(state.engine.probe_obs(host, port, password).await)
+}
+
+#[tauri::command]
+pub async fn inject_obs_sources(
+    state: State<'_, AppState>,
+    scene_name: Option<String>,
+    widgets: Vec<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    password: Option<String>,
+) -> Result<ObsInjectResult, String> {
+    state
+        .engine
+        .inject_obs_sources(scene_name, widgets, host, port, password)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn refresh_obs_sources(
+    state: State<'_, AppState>,
+    host: Option<String>,
+    port: Option<u16>,
+    password: Option<String>,
+) -> Result<Vec<String>, String> {
+    state
+        .engine
+        .refresh_obs_sources(host, port, password)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

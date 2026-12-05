@@ -207,6 +207,9 @@ pub fn run() {
             commands::set_video_playback_rate,
             commands::set_video_quality,
             commands::list_system_fonts,
+            commands::probe_obs,
+            commands::inject_obs_sources,
+            commands::refresh_obs_sources,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FireflyStage desktop application");

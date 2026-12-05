@@ -148,6 +148,9 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/audio/probe_mpv", post(api_probe_mpv))
         .route("/api/system/check_update", get(api_check_update))
         .route("/api/system/fonts", get(api_system_fonts))
+        .route("/api/obs/probe", post(api_obs_probe))
+        .route("/api/obs/inject", post(api_obs_inject))
+        .route("/api/obs/refresh", post(api_obs_refresh))
         .route("/api/local/rescan", post(api_rescan_local))
         .route("/api/player/next", post(api_play_next))
         .route("/api/player/toggle_pause", post(api_toggle_pause))
@@ -619,6 +622,81 @@ async fn api_check_update(State(engine): State<Arc<FireflyEngine>>) -> impl Into
 
 async fn api_system_fonts(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     Json(engine.list_system_fonts())
+}
+
+#[derive(Deserialize, Default)]
+struct ObsConnBody {
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ObsInjectBody {
+    #[serde(default)]
+    scene_name: Option<String>,
+    #[serde(default)]
+    widgets: Vec<String>,
+    #[serde(default)]
+    host: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    password: Option<String>,
+}
+
+async fn api_obs_probe(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<ObsConnBody>,
+) -> impl IntoResponse {
+    Json(engine.probe_obs(body.host, body.port, body.password).await)
+}
+
+async fn api_obs_inject(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<ObsInjectBody>,
+) -> impl IntoResponse {
+    match engine
+        .inject_obs_sources(
+            body.scene_name,
+            body.widgets,
+            body.host,
+            body.port,
+            body.password,
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_obs_refresh(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<ObsConnBody>,
+) -> impl IntoResponse {
+    match engine
+        .refresh_obs_sources(body.host, body.port, body.password)
+        .await
+    {
+        Ok(refreshed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "refreshed": refreshed })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_rescan_local(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {

@@ -306,3 +306,6 @@
    - `MediaProxyStore` 与 `proxy_media_handler` 升级为多 CDN 节点自动故障转移（主节点 403/5xx 时自动切换备用镜像）；
    - `ObsOverlayView.tsx` 移除 OBS 实机 `<video>` 容器上的 CSS `transform` 进场关键帧动画（规避部分显卡下 OBS CEF 硬件加速 `<video>` 合成黑屏/透明层问题），增加 `key` 绑定 `proxy_url`、`onError` 与 3.5 秒卡帧/零宽高看门狗自动重试。
 6. **GitHub Secret Scanning 告警清理**：移除 `docs/DEVLOG.md` 中的酷我公开微信 OAuth AppID 明文（该 AppID 属于酷我官网公开登录参数，并非私钥或敏感凭证）。
+7. **自动检测本地 OBS 进程 + OBS WebSocket v5 一键加源与刷新缓存（`crates/firefly-core/src/obs.rs`、`OverlayStudio.tsx`）**：
+   - 零外部依赖通过 Win32 Toolhelp32 API 毫秒级检测本机已打开的 `obs64.exe` / `obs32.exe` 进程，并通过官方 OBS 28+ 内置 WebSocket v5（SHA-256 挑战-应答认证，连接信息持久化到 SQLite `obs_ws`）拉取场景列表与现有浏览器源；
+   - 支持一键在选定 OBS 场景自动创建或更新「萤幕 · 点歌板」、「萤幕 · 独立视频源」（自动勾选 `reroute_audio` 通过 OBS 控制音频并按画布分辨率居中摆放）、「萤幕 · 独立歌词源」，以及一键远程触发全部萤幕源「刷新当前页面缓存」（`refreshnocache`），包含完整 Mock OBS WebSocket v5 端到端单元测试。

@@ -5,6 +5,7 @@ pub mod fonts;
 pub mod loudness;
 pub mod model;
 pub mod mpv;
+pub mod obs;
 pub mod player;
 pub mod plugins;
 pub mod storage;
@@ -1919,6 +1920,108 @@ impl FireflyEngine {
 
     pub fn list_system_fonts(&self) -> Vec<String> {
         fonts::list_system_fonts()
+    }
+
+    fn resolve_and_save_obs_ws(
+        &self,
+        host: Option<String>,
+        port: Option<u16>,
+        password: Option<String>,
+    ) -> (String, u16, String, AppConfig) {
+        let mut st = self.state.write();
+        let mut changed = false;
+        if let Some(h) = host {
+            let trimmed = h.trim().to_string();
+            let final_h = if trimmed.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                trimmed
+            };
+            if st.config.obs_ws.host != final_h {
+                st.config.obs_ws.host = final_h;
+                changed = true;
+            }
+        }
+        if let Some(p) = port {
+            if p > 0 && st.config.obs_ws.port != p {
+                st.config.obs_ws.port = p;
+                changed = true;
+            }
+        }
+        if let Some(pw) = password {
+            if st.config.obs_ws.password != pw {
+                st.config.obs_ws.password = pw;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.storage.save_config(&st.config);
+        }
+        (
+            st.config.obs_ws.host.clone(),
+            st.config.obs_ws.port,
+            st.config.obs_ws.password.clone(),
+            st.config.clone(),
+        )
+    }
+
+    pub async fn probe_obs(
+        &self,
+        host: Option<String>,
+        port: Option<u16>,
+        password: Option<String>,
+    ) -> obs::ObsProbeStatus {
+        let (h, p, pw, cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        let status = obs::probe_obs_status(&h, p, &pw).await;
+        self.events.publish(EngineEvent::ConfigUpdated(cfg));
+        status
+    }
+
+    pub async fn inject_obs_sources(
+        &self,
+        scene_name: Option<String>,
+        widgets: Vec<String>,
+        host: Option<String>,
+        port: Option<u16>,
+        password: Option<String>,
+    ) -> Result<obs::ObsInjectResult> {
+        let (h, p, pw, cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        let res = obs::inject_firefly_sources(
+            &cfg,
+            &h,
+            p,
+            &pw,
+            scene_name.as_deref(),
+            &widgets,
+        )
+        .await?;
+        self.emit_toast("success", "OBS 源已一键加入", res.message.clone());
+        self.publish_full_snapshot();
+        Ok(res)
+    }
+
+    pub async fn refresh_obs_sources(
+        &self,
+        host: Option<String>,
+        port: Option<u16>,
+        password: Option<String>,
+    ) -> Result<Vec<String>> {
+        let (h, p, pw, cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        let list = obs::refresh_firefly_sources(cfg.server_port, &h, p, &pw).await?;
+        if list.is_empty() {
+            self.emit_toast(
+                "info",
+                "未在 OBS 中找到萤幕浏览器源",
+                "可点击「一键自动添加到 OBS」直接创建",
+            );
+        } else {
+            self.emit_toast(
+                "success",
+                "已刷新 OBS 源缓存",
+                format!("共刷新 {} 个源：{}", list.len(), list.join("、")),
+            );
+        }
+        Ok(list)
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {

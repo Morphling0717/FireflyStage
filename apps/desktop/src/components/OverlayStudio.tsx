@@ -5,16 +5,21 @@ import {
   AlignRight,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   ExternalLink,
   Film,
   Layout,
+  Loader2,
   Music2,
   Palette,
+  Plug,
   RefreshCw,
   RotateCcw,
   Search,
   Sparkles,
   Type,
+  Wand2,
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
 import {
@@ -22,6 +27,7 @@ import {
   resolveVideoWidget,
   type LyricsWidgetConfig,
   type NowPlaying,
+  type ObsProbeStatus,
   type OverlayConfig,
   type QueueItem,
   type StageSnapshot,
@@ -369,6 +375,21 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
 
+  // OBS process detection & OBS WebSocket v5 one-click source injection
+  const [obsHost, setObsHost] = useState(snapshot.config.obs_ws?.host || "127.0.0.1");
+  const [obsPort, setObsPort] = useState(String(snapshot.config.obs_ws?.port || 4455));
+  const [obsPassword, setObsPassword] = useState(snapshot.config.obs_ws?.password || "");
+  const [showObsPw, setShowObsPw] = useState(false);
+  const [obsStatus, setObsStatus] = useState<ObsProbeStatus | null>(null);
+  const [probingObs, setProbingObs] = useState(false);
+  const [selectedScene, setSelectedScene] = useState<string>("");
+  const [injectBoard, setInjectBoard] = useState(true);
+  const [injectVideo, setInjectVideo] = useState(true);
+  const [injectLyrics, setInjectLyrics] = useState(snapshot.config.overlay.lyrics_mode === "separate");
+  const [injectingObs, setInjectingObs] = useState(false);
+  const [refreshingObs, setRefreshingObs] = useState(false);
+  const [obsActionMsg, setObsActionMsg] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
+
   const loadSystemFonts = async () => {
     setLoadingFonts(true);
     try {
@@ -381,8 +402,82 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     }
   };
 
+  const runProbeObs = async (override?: { host?: string; port?: number; password?: string }) => {
+    setProbingObs(true);
+    try {
+      const parsedPort = Number(obsPort) || 4455;
+      const st = await fireflyApi.probeObs(
+        override?.host ?? obsHost,
+        override?.port ?? parsedPort,
+        override?.password ?? obsPassword,
+      );
+      setObsStatus(st);
+      if (st.current_scene && (!selectedScene || !st.scenes.includes(selectedScene))) {
+        setSelectedScene(st.current_scene);
+      } else if (st.scenes.length > 0 && !selectedScene) {
+        setSelectedScene(st.scenes[0]);
+      }
+    } catch (e) {
+      setObsActionMsg({ tone: "err", text: `检测 OBS 失败：${String(e)}` });
+    } finally {
+      setProbingObs(false);
+    }
+  };
+
+  const handleInjectObs = async () => {
+    const widgets: string[] = [];
+    if (injectBoard) widgets.push("board");
+    if (injectVideo) widgets.push("video");
+    if (injectLyrics) widgets.push("lyrics");
+    if (widgets.length === 0) {
+      setObsActionMsg({ tone: "err", text: "请至少勾选一个要添加的 OBS 源" });
+      return;
+    }
+    setInjectingObs(true);
+    setObsActionMsg(null);
+    try {
+      const parsedPort = Number(obsPort) || 4455;
+      const res = await fireflyApi.injectObsSources(
+        selectedScene || null,
+        widgets,
+        obsHost,
+        parsedPort,
+        obsPassword,
+      );
+      setObsActionMsg({ tone: "ok", text: res.message });
+      await runProbeObs();
+    } catch (e) {
+      setObsActionMsg({ tone: "err", text: `自动添加失败：${String(e)}` });
+    } finally {
+      setInjectingObs(false);
+    }
+  };
+
+  const handleRefreshObs = async () => {
+    setRefreshingObs(true);
+    setObsActionMsg(null);
+    try {
+      const parsedPort = Number(obsPort) || 4455;
+      const list = await fireflyApi.refreshObsSources(obsHost, parsedPort, obsPassword);
+      setObsActionMsg(
+        list.length > 0
+          ? { tone: "ok", text: `已远程刷新 ${list.length} 个 OBS 源缓存：${list.join("、")}` }
+          : { tone: "info", text: "OBS 中暂未找到萤幕浏览器源，可先点击「一键自动添加到 OBS」" },
+      );
+    } catch (e) {
+      setObsActionMsg({ tone: "err", text: `刷新缓存失败：${String(e)}` });
+    } finally {
+      setRefreshingObs(false);
+    }
+  };
+
   useEffect(() => {
     loadSystemFonts();
+    runProbeObs({
+      host: snapshot.config.obs_ws?.host || "127.0.0.1",
+      port: snapshot.config.obs_ws?.port || 4455,
+      password: snapshot.config.obs_ws?.password || "",
+    });
   }, []);
 
   const overlay = snapshot.config.overlay;
@@ -483,6 +578,190 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               </button>
             </div>
           </div>
+        </div>
+
+        {/* OBS Process Detection + OBS WebSocket v5 One-Click Auto-Inject Panel */}
+        <div className="rounded-2xl border border-indigo-400/25 bg-gradient-to-r from-indigo-500/[0.09] via-sky-500/[0.05] to-transparent p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
+                <Wand2 className="h-3.5 w-3.5 text-sky-300" />
+                自动检测本地 OBS · 一键加入场景源
+              </span>
+              {obsStatus && (
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                    obsStatus.ws_authenticated
+                      ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                      : obsStatus.obs_running
+                      ? "border-amber-300/40 bg-amber-400/15 text-amber-200"
+                      : "border-white/15 bg-white/5 text-slate-400"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      obsStatus.ws_authenticated
+                        ? "bg-emerald-400 shadow-[0_0_8px_#34d399]"
+                        : obsStatus.obs_running
+                        ? "bg-amber-300"
+                        : "bg-slate-500"
+                    }`}
+                  />
+                  {obsStatus.ws_authenticated
+                    ? `已连接 ${obsStatus.obs_version ? `OBS ${obsStatus.obs_version}` : "OBS"}`
+                    : obsStatus.obs_running
+                    ? `已检测到 ${obsStatus.obs_process_name || "OBS"} 正在运行`
+                    : "未检测到已打开的 OBS"}
+                </span>
+              )}
+              {obsStatus?.ws_authenticated && obsStatus.existing_firefly_sources.length > 0 && (
+                <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[10px] text-sky-200">
+                  已有 {obsStatus.existing_firefly_sources.length} 个萤幕源
+                </span>
+              )}
+            </div>
+
+            {/* Compact OBS WebSocket Connection Inputs */}
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <input
+                value={obsHost}
+                onChange={(e) => setObsHost(e.target.value)}
+                placeholder="127.0.0.1"
+                title="OBS WebSocket 主机地址"
+                className="w-24 rounded-xl border border-white/10 bg-black/40 px-2.5 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-400/45"
+              />
+              <input
+                value={obsPort}
+                onChange={(e) => setObsPort(e.target.value)}
+                placeholder="4455"
+                title="OBS WebSocket 端口（OBS 28+ 默认 4455）"
+                className="w-16 rounded-xl border border-white/10 bg-black/40 px-2 py-1 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-400/45"
+              />
+              <div className="relative">
+                <input
+                  type={showObsPw ? "text" : "password"}
+                  value={obsPassword}
+                  onChange={(e) => setObsPassword(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && runProbeObs()}
+                  placeholder="WebSocket 密码（如开启）"
+                  className="w-40 rounded-xl border border-white/10 bg-black/40 py-1 pl-2.5 pr-7 text-[11px] text-white outline-none focus:border-sky-400/45"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowObsPw((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  title={showObsPw ? "隐藏密码" : "显示密码"}
+                >
+                  {showObsPw ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                </button>
+              </div>
+              <button
+                onClick={() => runProbeObs()}
+                disabled={probingObs}
+                className="inline-flex items-center gap-1 rounded-xl border border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                {probingObs ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Plug className="h-3 w-3" />
+                )}
+                检测并连接
+              </button>
+            </div>
+          </div>
+
+          {obsStatus?.ws_authenticated ? (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.07] pt-3">
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-400">目标 OBS 场景</span>
+                  <select
+                    value={selectedScene}
+                    onChange={(e) => setSelectedScene(e.target.value)}
+                    className="rounded-xl border border-white/15 bg-[#0d111e] px-2.5 py-1 text-xs text-white outline-none focus:border-sky-400/45"
+                  >
+                    {obsStatus.scenes.map((s) => (
+                      <option key={s} value={s} className="bg-[#0d111e]">
+                        {s}
+                        {s === obsStatus.current_scene ? "（当前场景）" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={injectBoard}
+                    onChange={(e) => setInjectBoard(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  点歌板源
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={injectVideo}
+                    onChange={(e) => setInjectVideo(e.target.checked)}
+                    className="accent-sky-400"
+                  />
+                  独立视频源（自动勾 OBS 控音）
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={injectLyrics}
+                    onChange={(e) => setInjectLyrics(e.target.checked)}
+                    className="accent-emerald-400"
+                  />
+                  独立歌词源
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  onClick={handleInjectObs}
+                  disabled={injectingObs}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-400 to-indigo-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 shadow-[0_4px_16px_rgba(56,189,248,0.28)] hover:brightness-105 disabled:opacity-50"
+                >
+                  {injectingObs ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3.5 w-3.5" />
+                  )}
+                  一键添加到 OBS（已有则自动更新）
+                </button>
+                <button
+                  onClick={handleRefreshObs}
+                  disabled={refreshingObs}
+                  className="inline-flex items-center gap-1 rounded-xl border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-slate-200 hover:border-amber-300/40 hover:text-amber-200 disabled:opacity-50"
+                  title="远程触发 OBS 内全部萤幕浏览器源的「刷新当前页面缓存」"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${refreshingObs ? "animate-spin" : ""}`} />
+                  一键刷新源缓存
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-2 text-[11px] leading-relaxed text-slate-300/90">
+              {obsStatus?.message ||
+                "点击「检测并连接」自动识别正在运行的 OBS 28+；若未开启，请在 OBS 顶部菜单点「工具 → WebSocket 服务器设置 → 勾选开启 WebSocket 服务器」，将端口与密码填在上方保存后即可永久一键添加。"}
+            </div>
+          )}
+
+          {obsActionMsg && (
+            <div
+              className={`mt-2.5 rounded-xl border px-3 py-1.5 text-[11px] ${
+                obsActionMsg.tone === "err"
+                  ? "border-rose-400/35 bg-rose-500/15 text-rose-200"
+                  : obsActionMsg.tone === "ok"
+                  ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                  : "border-sky-400/35 bg-sky-500/15 text-sky-200"
+              }`}
+            >
+              {obsActionMsg.text}
+            </div>
+          )}
         </div>
 
         <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">

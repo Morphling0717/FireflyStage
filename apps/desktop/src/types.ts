@@ -345,6 +345,34 @@ export function resolveLyricsWidget(overlay: OverlayConfig): LyricsWidgetConfig 
   };
 }
 
+export interface ObsWebSocketConfig {
+  host: string;
+  port: number;
+  password: string;
+}
+
+export interface ObsProbeStatus {
+  obs_running: boolean;
+  obs_process_name?: string | null;
+  ws_reachable: boolean;
+  ws_authenticated: boolean;
+  auth_required: boolean;
+  obs_version?: string | null;
+  obs_ws_version?: string | null;
+  current_scene?: string | null;
+  scenes: string[];
+  existing_firefly_sources: string[];
+  message: string;
+}
+
+export interface ObsInjectResult {
+  scene_name: string;
+  created: string[];
+  updated: string[];
+  refreshed: string[];
+  message: string;
+}
+
 export interface TextInfoConfig {
   enabled: boolean;
   output_dir: string;
@@ -384,6 +412,7 @@ export interface AppConfig {
   qiege: QiegeConfig;
   yinliang: YinliangConfig;
   overlay: OverlayConfig;
+  obs_ws?: ObsWebSocketConfig;
   textinfo: TextInfoConfig;
 }
 

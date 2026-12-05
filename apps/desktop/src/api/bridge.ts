@@ -9,6 +9,8 @@ import type {
   EngineEvent,
   MediaInfo,
   MpvProbeResult,
+  ObsInjectResult,
+  ObsProbeStatus,
   PlaybackMode,
   PlayOrderMode,
   ProviderAuthStatus,
@@ -113,6 +115,79 @@ export const fireflyApi = {
   async listSystemFonts(): Promise<string[]> {
     if (isTauriRuntime()) return invoke<string[]>("list_system_fonts");
     return apiJson<string[]>("/api/system/fonts");
+  },
+
+  async probeObs(
+    host?: string,
+    port?: number,
+    password?: string,
+  ): Promise<ObsProbeStatus> {
+    if (isTauriRuntime()) {
+      return invoke<ObsProbeStatus>("probe_obs", {
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      });
+    }
+    return apiJson<ObsProbeStatus>("/api/obs/probe", {
+      method: "POST",
+      body: JSON.stringify({
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      }),
+    });
+  },
+
+  async injectObsSources(
+    sceneName: string | null,
+    widgets: string[],
+    host?: string,
+    port?: number,
+    password?: string,
+  ): Promise<ObsInjectResult> {
+    if (isTauriRuntime()) {
+      return invoke<ObsInjectResult>("inject_obs_sources", {
+        sceneName,
+        widgets,
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      });
+    }
+    return apiJson<ObsInjectResult>("/api/obs/inject", {
+      method: "POST",
+      body: JSON.stringify({
+        scene_name: sceneName,
+        widgets,
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      }),
+    });
+  },
+
+  async refreshObsSources(
+    host?: string,
+    port?: number,
+    password?: string,
+  ): Promise<string[]> {
+    if (isTauriRuntime()) {
+      return invoke<string[]>("refresh_obs_sources", {
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      });
+    }
+    const data = await apiJson<{ refreshed: string[] }>("/api/obs/refresh", {
+      method: "POST",
+      body: JSON.stringify({
+        host: host ?? null,
+        port: port ?? null,
+        password: password ?? null,
+      }),
+    });
+    return data.refreshed;
   },
 
   async setVolume(volume: number): Promise<void> {

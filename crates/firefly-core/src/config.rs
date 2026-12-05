@@ -595,6 +595,35 @@ impl Default for OverlayConfig {
     }
 }
 
+/// Connection settings for OBS Studio's built-in WebSocket v5 server (OBS 28+).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObsWebSocketConfig {
+    #[serde(default = "default_obs_ws_host")]
+    pub host: String,
+    #[serde(default = "default_obs_ws_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub password: String,
+}
+
+fn default_obs_ws_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_obs_ws_port() -> u16 {
+    4455
+}
+
+impl Default for ObsWebSocketConfig {
+    fn default() -> Self {
+        Self {
+            host: default_obs_ws_host(),
+            port: default_obs_ws_port(),
+            password: String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextInfoConfig {
     pub enabled: bool,
@@ -681,6 +710,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub yinliang: YinliangConfig,
     pub overlay: OverlayConfig,
+    #[serde(default)]
+    pub obs_ws: ObsWebSocketConfig,
     pub textinfo: TextInfoConfig,
 }
 
@@ -744,6 +775,7 @@ impl Default for AppConfig {
             qiege: QiegeConfig::default(),
             yinliang: YinliangConfig::default(),
             overlay: OverlayConfig::default(),
+            obs_ws: ObsWebSocketConfig::default(),
             textinfo: TextInfoConfig::default(),
         }
     }
