@@ -280,3 +280,7 @@
   2. 「舞台总控」待播暂存视频点击「播放视频」时自动确保以 `video_stage` 起播，历史记录中 B 站视频同步提供「重播视频」；
   3. 正在播放区新增显眼提示与一键切换按钮：若当前 B 站视频处于仅音频模式，直接显示「当前仅播音频 · 点击切到视频画面」可一键开启 OBS 独立视频源画面；
   4. `ObsOverlayView.tsx` 为 `<video>` 增加 `onCanPlay` 续播触发与普通浏览器 `NotAllowedError` 自动静音回退，提升在 OBS 与外部浏览器预览下的播放稳定性。
+
+### 九、升级版本号至 `v0.1.3` 并正式发布 GitHub Release
+- 统一将 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 版本号升级至 `0.1.3`，更新 `.github/workflows/release.yml` 完整中文变更日志。
+- 全量单元测试 **38 / 38 通过（0 警告）**，`pnpm tauri build` 本地构建 `FireflyStage_0.1.3_x64-setup.exe` 与 `FireflyStage_0.1.3_x64_zh-CN.msi`，并推送 `v0.1.3` 标签触发 GitHub Release 自动构建发布。
