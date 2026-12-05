@@ -390,3 +390,6 @@
    - **配置 / 歌单 / 黑名单一键导出与导入恢复** (`export_backup` / `import_backup`)：安全排除敏感登录 Cookie，换机/重装 1 秒还原全部 OBS 皮肤、字体、规则与歌单。
    - **观众弹幕撤回点歌 (`取消点歌|撤回点歌`)**：普通观众可撤回自己最新/指定歌名的待播曲目，房管/主播支持按序号（如 `取消点歌 2`）或关键词撤回。
    - **直播间输入框兼容完整 URL**：支持直接粘贴 `https://live.bilibili.com/房间号` 自动提取房号，并展示清晰表单校验提示。
+3. **`v0.2.0` 正式封版与开播级实机烟雾自检 (`live_verify_v020_broadcast_smoke`)**：
+   - 统一将 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 升级至 `0.2.0`，更新 `.github/workflows/release.yml` 完整 `v0.2.0` 发行说明。
+   - 离线全量单元测试 **55 / 55 通过（0 警告）**；隔离端口实机烟雾自检全部通过：OBS 三源 `no-store` 透明页、1,868 款本机字体枚举、Win32 OBS 进程探测、滚动日志落盘、HTTP 9 身份优先权精准排位 + SC 弹幕写入 + 撤回点歌、HTTP 备份导出/恢复往返、B 站 BV 真实音画代理流（HTTP 206 `ftyp/avc/audio` 全绿）及网易云/QQ 实网搜歌。

@@ -786,3 +786,285 @@ async fn live_verify_all_platform_bilingual_lyrics() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== 五大音乐平台双语歌词全曲回放验证 100% 通过 ==========");
 }
+
+/// Broadcast-grade pre-release end-to-end smoke verification for v0.2.0.
+/// Exercises real HTTP API + OBS overlay assets + 9-tier priority + SC + cancel + backup/restore
+/// + system fonts + OBS probe + live Bilibili BV video proxy (video+audio MP4) + NetEase/QQ live streams.
+/// Run via:
+/// `cargo test -p firefly-server --test live_verify live_verify_v020_broadcast_smoke -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_verify_v020_broadcast_smoke() {
+    use firefly_core::config::AutoPlayMode;
+    use firefly_core::logging::DailyLogWriter;
+    use firefly_core::model::{BlacklistKind, PlaybackMode};
+    use std::io::Write as _;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "firefly_v020_smoke_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init isolated v0.2.0 engine");
+    engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+    // Bind isolated Axum server on ephemeral local port serving built `apps/desktop/dist`
+    let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/dist");
+    assert!(
+        dist_dir.join("overlay.html").is_file(),
+        "apps/desktop/dist/overlay.html must exist before running smoke test"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let port = listener.local_addr().unwrap().port();
+    {
+        let mut cfg = engine.snapshot().config;
+        cfg.server_port = port;
+        engine.update_config(cfg).expect("set ephemeral server_port");
+    }
+    let router = firefly_server::build_router(Arc::clone(&engine), Some(dist_dir));
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let base = format!("http://127.0.0.1:{port}");
+
+    println!("\n========== 1. OBS 三源页面与缓存头校验 ==========");
+    for w in ["board", "video", "lyrics"] {
+        let resp = http
+            .get(format!("{base}/overlay.html?widget={w}"))
+            .send()
+            .await
+            .expect("fetch overlay.html");
+        assert_eq!(resp.status(), 200);
+        let cc = resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            cc.contains("no-store"),
+            "overlay.html must send no-store cache-control, got {cc}"
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("data-obs-overlay=\"true\""));
+        println!("[OK] /overlay.html?widget={w} HTTP 200 · Cache-Control: {cc}");
+    }
+
+    println!("\n========== 2. 系统字体 & OBS 进程探测 & 滚动日志校验 ==========");
+    let fonts: Vec<String> = http
+        .get(format!("{base}/api/system/fonts"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fonts.len() >= 10, "expected >= 10 system fonts, got {}", fonts.len());
+    println!("[OK] 枚举本机已安装字体: {} 款（示例: {:?}）", fonts.len(), &fonts[..fonts.len().min(5)]);
+
+    let obs_probe: serde_json::Value = http
+        .post(format!("{base}/api/obs/probe"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    println!(
+        "[OK] OBS 进程与 WS 探测: obs_running={}, ws_connected={}, msg={}",
+        obs_probe["obs_running"], obs_probe["ws_connected"], obs_probe["message"]
+    );
+
+    let log_writer = DailyLogWriter::new(engine.logs_dir(), 7);
+    {
+        let mut g = log_writer.make_guard();
+        writeln!(g, "v0.2.0 broadcast smoke log check").unwrap();
+        g.flush().unwrap();
+    }
+    let log_files: Vec<_> = std::fs::read_dir(engine.logs_dir())
+        .unwrap()
+        .flatten()
+        .collect();
+    assert!(!log_files.is_empty(), "rolling log file should be created");
+    println!("[OK] 滚动日志文件落盘正常: {:?}", log_files[0].file_name());
+
+    println!("\n========== 3. HTTP 接口 9 身份优先权分级 + SC弹幕记录 + 撤回点歌校验 ==========");
+    let cases = [
+        ("无牌观众", None, false, false, 0u8, None, None, "点歌 无牌曲"),
+        ("灯牌粉", None, false, false, 0u8, Some("萤火"), None, "点歌 灯牌曲"),
+        ("舰长君", None, false, false, 3u8, None, None, "点歌 舰长曲"),
+        ("提督君", None, false, false, 2u8, None, None, "点歌 提督曲"),
+        ("总督君", None, false, false, 1u8, None, None, "点歌 总督曲"),
+        ("房管君", None, false, true, 0u8, None, None, "点歌 房管曲"),
+        ("SC老板", Some("sc888"), false, false, 0u8, None, Some(88u64), "点歌 SC曲"),
+        ("主播君", None, true, true, 0u8, None, None, "点歌 主播曲"),
+        ("开发者", Some("8628183"), false, false, 0u8, None, None, "点歌 开发者曲"),
+    ];
+    for (uname, uid, is_anchor, is_admin, guard_level, medal_name, sc_price, text) in cases {
+        let r = http
+            .post(format!("{base}/api/room/mock_danmaku"))
+            .json(&serde_json::json!({
+                "username": uname,
+                "uid": uid,
+                "is_anchor": is_anchor,
+                "is_admin": is_admin,
+                "guard_level": guard_level,
+                "medal_name": medal_name,
+                "medal_level": medal_name.map(|_| 15),
+                "medal_lighted": medal_name.map(|_| true),
+                "sc_price_cny": sc_price,
+                "text": text,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let snap: serde_json::Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let queue_titles: Vec<String> = snap["queue"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|it| format!("{}({})", it["media"]["title"].as_str().unwrap(), it["priority"].as_str().unwrap()))
+        .collect();
+    println!("[OK] 实机 HTTP 队列排位结果: {:?}", queue_titles);
+    assert_eq!(
+        queue_titles,
+        vec![
+            "开发者曲(developer)",
+            "主播曲(host)",
+            "SC曲(gift)",
+            "房管曲(admin)",
+            "总督曲(governor)",
+            "提督曲(admiral)",
+            "舰长曲(captain)",
+            "灯牌曲(medal)",
+            "无牌曲(normal)",
+        ]
+    );
+    let has_sc_dm = snap["recent_danmaku"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["sc_price_cny"].as_u64() == Some(88));
+    assert!(has_sc_dm, "SC ¥88 must be present in recent_danmaku");
+    println!("[OK] SC 醒目留言已同步写入实时弹幕流");
+
+    // Viewer withdraws own SC song via HTTP mock danmaku `撤回点歌`
+    let r_cancel = http
+        .post(format!("{base}/api/room/mock_danmaku"))
+        .json(&serde_json::json!({
+            "username": "SC老板",
+            "uid": "sc888",
+            "is_admin": false,
+            "guard_level": 0,
+            "text": "撤回点歌",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_cancel.status(), 204);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let snap2: serde_json::Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap2["queue"].as_array().unwrap().len(), 8);
+    println!("[OK] 弹幕撤回点歌 HTTP 全链路校验通过 (9 -> 8)");
+
+    println!("\n========== 4. HTTP 备份导出与一键恢复校验 ==========");
+    engine.add_blacklist(BlacklistKind::Keyword, "烟雾禁忌".into(), false, "smoke".into());
+    let backup: serde_json::Value = http
+        .get(format!("{base}/api/system/backup"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(backup["format_version"], 1);
+    assert_eq!(backup["app_version"], "0.2.0");
+    let restore_resp = http
+        .post(format!("{base}/api/system/restore"))
+        .json(&backup)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), 200);
+    println!("[OK] /api/system/backup -> /api/system/restore 往返通过 (version={})", backup["app_version"]);
+
+    println!("\n========== 5. B站 BV 真实视频流代理 (含视频+音频轨) + 网易云/QQ实网检索 ==========");
+    let bv_meta = engine
+        .registry
+        .resolve_media_across(&["bilibili-video".to_string()], "BV1fx411A7hz")
+        .await
+        .expect("resolve BV1fx411A7hz");
+    let bv_info = engine
+        .registry
+        .get_media_info(&bv_meta)
+        .await
+        .expect("get BV info");
+    engine
+        .enqueue_manual(bv_info.clone(), PlaybackMode::VideoStage, true)
+        .await
+        .expect("play BV video");
+    let np = engine.snapshot().now_playing.expect("now_playing active");
+    let proxy_url = np.proxy_url.expect("proxy_url populated");
+    let vid_resp = http
+        .get(&proxy_url)
+        .header("Range", "bytes=0-131071")
+        .send()
+        .await
+        .expect("proxy video range fetch");
+    assert_eq!(vid_resp.status(), 206, "video proxy must support HTTP 206 Range");
+    let bytes = vid_resp.bytes().await.unwrap();
+    let has_ftyp = bytes.windows(4).any(|w| w == b"ftyp");
+    let has_avc = bytes.windows(4).any(|w| w == b"avc1" || w == b"hev1");
+    let has_audio = bytes.windows(4).any(|w| w == b"mp4a" || w == b"soun");
+    assert!(has_ftyp && has_avc && has_audio, "MP4 stream must include video + audio tracks!");
+    println!(
+        "[OK] B站真实视频代理流验证通过: 《{}》 ({}) HTTP 206 · ftyp={} avc={} audio={}",
+        bv_info.title,
+        np.video_quality_label.unwrap_or_default(),
+        has_ftyp,
+        has_avc,
+        has_audio
+    );
+    engine.stop();
+
+    let ne_hits = engine.registry.search("netease", "夜曲 周杰伦", 1, 3).await.expect("netease search");
+    assert!(!ne_hits.is_empty(), "netease search returned empty");
+    let qq_hits = engine.registry.search("qq", "晴天 周杰伦", 1, 3).await.expect("qq search");
+    assert!(!qq_hits.is_empty(), "qq search returned empty");
+    println!(
+        "[OK] 实网搜歌验证通过: 网易云首条《{}》 · QQ音乐首条《{}》",
+        ne_hits[0].title, qq_hits[0].title
+    );
+
+    srv_handle.abort();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("\n========== FireflyStage v0.2.0 开播级实机烟雾自检 100% 通过 ==========");
+}
