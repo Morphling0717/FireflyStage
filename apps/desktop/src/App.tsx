@@ -16,6 +16,11 @@ export const App: React.FC = () => {
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
   const [updateModal, setUpdateModal] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [videoSeekSignal, setVideoSeekSignal] = useState<{
+    seq: number;
+    trackId: string;
+    secs: number;
+  } | null>(null);
   const snapshotRef = useRef<StageSnapshot | null>(null);
   snapshotRef.current = snapshot;
 
@@ -85,6 +90,34 @@ export const App: React.FC = () => {
           break;
         case "update_checked":
           setSnapshot((prev) => (prev ? { ...prev, last_update_check: ev.data } : prev));
+          break;
+        case "video_seek":
+          setVideoSeekSignal((prev) => ({
+            seq: (prev?.seq ?? 0) + 1,
+            trackId: ev.data.track_id,
+            secs: ev.data.position_secs,
+          }));
+          setSnapshot((prev) =>
+            prev && prev.now_playing && prev.now_playing.item.id === ev.data.track_id
+              ? {
+                  ...prev,
+                  now_playing: {
+                    ...prev.now_playing,
+                    position_secs: ev.data.position_secs,
+                  },
+                }
+              : prev,
+          );
+          break;
+        case "video_playback_rate_changed":
+          setSnapshot((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  config: { ...prev.config, video_playback_rate: ev.data },
+                }
+              : prev,
+          );
           break;
         case "toast":
           setToasts((prev) => [...prev.slice(-3), ev.data]);
@@ -213,7 +246,11 @@ export const App: React.FC = () => {
 
         <div className="relative min-h-0 flex-1 overflow-hidden">
           {tab === "stage" && (
-            <StageDashboard snapshot={snapshot} onOpenPlaylists={() => setTab("playlists")} />
+            <StageDashboard
+              snapshot={snapshot}
+              videoSeekSignal={videoSeekSignal}
+              onOpenPlaylists={() => setTab("playlists")}
+            />
           )}
           {tab === "search" && (
             <SearchRequestPanel snapshot={snapshot} onOpenPlaylists={() => setTab("playlists")} />

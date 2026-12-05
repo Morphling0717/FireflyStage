@@ -147,13 +147,17 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/audio/device", post(api_set_audio_device))
         .route("/api/audio/probe_mpv", post(api_probe_mpv))
         .route("/api/system/check_update", get(api_check_update))
+        .route("/api/system/fonts", get(api_system_fonts))
         .route("/api/local/rescan", post(api_rescan_local))
         .route("/api/player/next", post(api_play_next))
         .route("/api/player/toggle_pause", post(api_toggle_pause))
         .route("/api/player/stop", post(api_stop))
+        .route("/api/player/seek", post(api_seek))
         .route("/api/player/volume", post(api_set_volume))
         .route("/api/player/order_mode", post(api_set_order_mode))
         .route("/api/player/video_toggle", post(api_set_video_enabled))
+        .route("/api/player/video_rate", post(api_set_video_rate))
+        .route("/api/player/video_quality", post(api_set_video_quality))
         .route("/api/player/manual_mode", post(api_set_manual_only_mode))
         .route("/api/player/auto_play_mode", post(api_set_auto_play_mode))
         .route("/api/config", post(api_update_config))
@@ -181,7 +185,14 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
                     "/overlay.html",
                     get(move || async move {
                         match tokio::fs::read_to_string(&overlay_html).await {
-                            Ok(html) => Html(html).into_response(),
+                            Ok(html) => (
+                                [(
+                                    axum::http::header::CACHE_CONTROL,
+                                    "no-store, no-cache, must-revalidate",
+                                )],
+                                Html(html),
+                            )
+                                .into_response(),
                             Err(_) => (StatusCode::NOT_FOUND, "overlay.html not built").into_response(),
                         }
                     }),
@@ -254,6 +265,7 @@ async fn handle_ws_connection(socket: WebSocket, engine: Arc<FireflyEngine>) {
     }
 
     let mut rx = engine.events.subscribe();
+    let resync_engine = engine.clone();
 
     let send_task = tokio::spawn(async move {
         loop {
@@ -265,7 +277,15 @@ async fn handle_ws_connection(socket: WebSocket, engine: Arc<FireflyEngine>) {
                         }
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "OBS WebSocket client lagged; resyncing full snapshot");
+                    let fresh = EngineEvent::Snapshot(resync_engine.snapshot());
+                    if let Ok(txt) = serde_json::to_string(&fresh) {
+                        if sender.send(Message::Text(txt.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -597,6 +617,10 @@ async fn api_check_update(State(engine): State<Arc<FireflyEngine>>) -> impl Into
     Json(engine.check_for_updates().await)
 }
 
+async fn api_system_fonts(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    Json(engine.list_system_fonts())
+}
+
 async fn api_rescan_local(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     let count = engine.rescan_local_library();
     Json(serde_json::json!({ "dirs": count }))
@@ -622,6 +646,19 @@ async fn api_toggle_pause(State(engine): State<Arc<FireflyEngine>>) -> impl Into
 
 async fn api_stop(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     engine.stop();
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct SeekBody {
+    secs: f64,
+}
+
+async fn api_seek(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<SeekBody>,
+) -> impl IntoResponse {
+    engine.seek(body.secs);
     StatusCode::NO_CONTENT
 }
 
@@ -655,6 +692,38 @@ async fn api_set_video_enabled(
 ) -> impl IntoResponse {
     let _ = engine.set_global_video_enabled(body.enabled).await;
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct VideoRateBody {
+    rate: f32,
+}
+
+async fn api_set_video_rate(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<VideoRateBody>,
+) -> impl IntoResponse {
+    engine.set_video_playback_rate(body.rate);
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct VideoQualityBody {
+    quality: String,
+}
+
+async fn api_set_video_quality(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<VideoQualityBody>,
+) -> impl IntoResponse {
+    match engine.set_video_quality(body.quality).await {
+        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Deserialize)]

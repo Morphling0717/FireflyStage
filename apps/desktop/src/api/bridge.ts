@@ -88,6 +88,31 @@ export const fireflyApi = {
 
   async seekPlayback(secs: number): Promise<void> {
     if (isTauriRuntime()) return invoke("seek_playback", { secs });
+    await apiJson("/api/player/seek", {
+      method: "POST",
+      body: JSON.stringify({ secs }),
+    });
+  },
+
+  async setVideoPlaybackRate(rate: number): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_video_playback_rate", { rate });
+    await apiJson("/api/player/video_rate", {
+      method: "POST",
+      body: JSON.stringify({ rate }),
+    });
+  },
+
+  async setVideoQuality(quality: string): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_video_quality", { quality });
+    await apiJson("/api/player/video_quality", {
+      method: "POST",
+      body: JSON.stringify({ quality }),
+    });
+  },
+
+  async listSystemFonts(): Promise<string[]> {
+    if (isTauriRuntime()) return invoke<string[]>("list_system_fonts");
+    return apiJson<string[]>("/api/system/fonts");
   },
 
   async setVolume(volume: number): Promise<void> {

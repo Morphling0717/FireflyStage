@@ -122,8 +122,18 @@ impl BilibiliVideoProvider {
         match quality {
             Quality::Video1080p | Quality::Sq | Quality::Hq => "80",
             Quality::Video720p | Quality::K320 => "64",
-            Quality::Standard | Quality::K128 => "32",
+            Quality::Video480p => "32",
+            Quality::Video360p | Quality::Standard | Quality::K128 => "16",
             _ => "64",
+        }
+    }
+
+    fn qn_to_quality(qn: i64) -> Quality {
+        match qn {
+            80..=i64::MAX => Quality::Video1080p,
+            64..=79 => Quality::Video720p,
+            32..=63 => Quality::Video480p,
+            _ => Quality::Video360p,
         }
     }
 
@@ -412,48 +422,79 @@ impl MediaProvider for BilibiliVideoProvider {
 
         // 1. Progressive MP4 stream (works seamlessly in OBS HTML5 <video> with muxed audio+video)
         if prefer_video {
-            let mut params = BTreeMap::new();
-            params.insert("bvid".into(), bvid.clone());
-            params.insert("cid".into(), cid.to_string());
-            params.insert("qn".into(), Self::map_video_qn(quality).into());
-            params.insert("fnval".into(), "1".into());
-            params.insert("platform".into(), "html5".into());
-            params.insert("high_quality".into(), "1".into());
+            let target_qn = Self::map_video_qn(quality);
+            let mut best_qn: i64 = 0;
 
-            let signed = self
-                .wbi
-                .sign_params(&self.client, Some(&cookie), &params)
-                .await
-                .unwrap_or_else(|_| {
-                    format!(
-                        "bvid={bvid}&cid={cid}&qn={}&fnval=1&platform=html5&high_quality=1",
-                        Self::map_video_qn(quality)
-                    )
-                });
+            // Try html5+high_quality first (gives progressive MP4 even without login), and if the user
+            // requested 1080P while logged in (`SESSDATA`) and html5 capped at <=720P, also try PC durl!
+            let attempts: Vec<bool> = if quality == Quality::Video1080p {
+                vec![true, false]
+            } else {
+                vec![true]
+            };
 
-            let play_url = format!("https://api.bilibili.com/x/player/wbi/playurl?{signed}");
-            if let Ok(resp) = self
-                .client
-                .get(&play_url)
-                .header("Referer", &referer)
-                .header("Cookie", &cookie)
-                .send()
-                .await
-            {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
-                    if let Some(durl) = json["data"]["durl"].as_array() {
-                        if let Some(first) = durl.first() {
-                            let mut raw_urls: Vec<String> = Vec::new();
-                            if let Some(u) = first["url"].as_str().filter(|s| !s.is_empty()) {
-                                raw_urls.push(u.to_string());
-                            }
-                            if let Some(backups) = first["backup_url"].as_array() {
-                                for b in backups {
-                                    if let Some(u) = b.as_str().filter(|s| !s.is_empty()) {
-                                        raw_urls.push(u.to_string());
-                                    }
+            for use_html5 in attempts {
+                let mut params = BTreeMap::new();
+                params.insert("bvid".into(), bvid.clone());
+                params.insert("cid".into(), cid.to_string());
+                params.insert("qn".into(), target_qn.into());
+                params.insert("fnval".into(), "1".into());
+                if use_html5 {
+                    params.insert("platform".into(), "html5".into());
+                    params.insert("high_quality".into(), "1".into());
+                } else {
+                    params.insert("try_look".into(), "1".into());
+                }
+
+                let signed = self
+                    .wbi
+                    .sign_params(&self.client, Some(&cookie), &params)
+                    .await
+                    .unwrap_or_else(|_| {
+                        if use_html5 {
+                            format!(
+                                "bvid={bvid}&cid={cid}&qn={target_qn}&fnval=1&platform=html5&high_quality=1"
+                            )
+                        } else {
+                            format!("bvid={bvid}&cid={cid}&qn={target_qn}&fnval=1&try_look=1")
+                        }
+                    });
+
+                let play_url = format!("https://api.bilibili.com/x/player/wbi/playurl?{signed}");
+                let Ok(resp) = self
+                    .client
+                    .get(&play_url)
+                    .header("Referer", &referer)
+                    .header("Cookie", &cookie)
+                    .send()
+                    .await
+                else {
+                    continue;
+                };
+                let Ok(json) = resp.json::<serde_json::Value>().await else {
+                    continue;
+                };
+                let actual_qn = json["data"]["quality"].as_i64().unwrap_or(64);
+                let actual_quality = Self::qn_to_quality(actual_qn);
+                // Only accept MP4 progressive containers (skip legacy FLV on PC fallback since HTML5 <video> can't play FLV)
+                let fmt = json["data"]["format"].as_str().unwrap_or("");
+                if !use_html5 && fmt.contains("flv") {
+                    continue;
+                }
+                if let Some(durl) = json["data"]["durl"].as_array() {
+                    if let Some(first) = durl.first() {
+                        let mut raw_urls: Vec<String> = Vec::new();
+                        if let Some(u) = first["url"].as_str().filter(|s| !s.is_empty()) {
+                            raw_urls.push(u.to_string());
+                        }
+                        if let Some(backups) = first["backup_url"].as_array() {
+                            for b in backups {
+                                if let Some(u) = b.as_str().filter(|s| !s.is_empty()) {
+                                    raw_urls.push(u.to_string());
                                 }
                             }
+                        }
+                        if !raw_urls.is_empty() && (urls.is_empty() || actual_qn > best_qn) {
                             raw_urls.sort_by_key(|u| {
                                 if u.contains("akamaized.net") {
                                     2u8
@@ -464,19 +505,27 @@ impl MediaProvider for BilibiliVideoProvider {
                                 }
                             });
                             let mut seen = std::collections::HashSet::new();
+                            let mut next_urls = Vec::new();
                             for u in raw_urls {
                                 if seen.insert(u.clone()) {
-                                    urls.push(MediaUrl {
+                                    next_urls.push(MediaUrl {
                                         url: u,
-                                        quality: Quality::Video720p,
+                                        quality: actual_quality,
                                         stream_kind: MediaKind::Video,
                                         headers: headers.clone(),
                                         mime_type: Some("video/mp4".into()),
                                     });
                                 }
                             }
+                            if !next_urls.is_empty() {
+                                urls = next_urls;
+                                best_qn = actual_qn;
+                            }
                         }
                     }
+                }
+                if best_qn >= 80 {
+                    break;
                 }
             }
         }

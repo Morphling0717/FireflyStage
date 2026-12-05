@@ -58,6 +58,8 @@ pub enum Quality {
     K320,
     Hq,
     Sq,
+    Video360p,
+    Video480p,
     Video720p,
     Video1080p,
 }

@@ -74,10 +74,23 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 
 interface StageDashboardProps {
   snapshot: StageSnapshot;
+  videoSeekSignal?: { seq: number; trackId: string; secs: number } | null;
   onOpenPlaylists?: () => void;
 }
 
-export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpenPlaylists }) => {
+const VIDEO_SPEED_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const VIDEO_QUALITY_PRESETS = [
+  { id: "360p", label: "360P" },
+  { id: "480p", label: "480P" },
+  { id: "720p", label: "720P" },
+  { id: "1080p", label: "1080P" },
+];
+
+export const StageDashboard: React.FC<StageDashboardProps> = ({
+  snapshot,
+  videoSeekSignal = null,
+  onOpenPlaylists,
+}) => {
   const [listTab, setListTab] = useState<"queue" | "idle" | "history">("queue");
   const [mockUser, setMockUser] = useState("萤火测试观众");
   const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin">("normal");
@@ -86,6 +99,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
   const [newPlName, setNewPlName] = useState("");
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
+  const [switchingQuality, setSwitchingQuality] = useState(false);
   const [rowFeedback, setRowFeedback] = useState<{
     id: string;
     label: string;
@@ -93,6 +108,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
   } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const appliedInitialSeekRef = useRef<string | null>(null);
 
   const autoPlayMode: AutoPlayMode = getAutoPlayMode(snapshot.config.diange);
   const manualOnly = autoPlayMode === "manual_all";
@@ -164,12 +180,21 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
     Boolean(np) && np?.effective_mode === "video_stage" && Boolean(np?.proxy_url);
   const desktopOutputsVideoAudio =
     snapshot.config.video_audio_output === "desktop_preview";
+  const videoPlaybackRate = Math.max(0.5, Math.min(2.0, snapshot.config.video_playback_rate ?? 1.0));
+  const videoQualityPref = (snapshot.config.video_quality || "720p").toLowerCase();
+
+  useEffect(() => {
+    appliedInitialSeekRef.current = null;
+  }, [np?.item.id, np?.proxy_url]);
 
   useEffect(() => {
     const v = previewVideoRef.current;
     if (!v || !isVideoActive) return;
     v.muted = !desktopOutputsVideoAudio || snapshot.config.muted;
     v.volume = snapshot.config.muted ? 0 : snapshot.config.volume;
+    if (Math.abs(v.playbackRate - videoPlaybackRate) > 0.01) {
+      v.playbackRate = videoPlaybackRate;
+    }
     if (snapshot.status === "paused") {
       v.pause();
     } else if (snapshot.status === "playing") {
@@ -180,13 +205,43 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
     desktopOutputsVideoAudio,
     snapshot.config.muted,
     snapshot.config.volume,
+    videoPlaybackRate,
     snapshot.status,
     np?.proxy_url,
   ]);
 
+  // Apply explicit scrubber seek commands to backstage preview <video> immediately!
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    if (!v || !videoSeekSignal || !np) return;
+    if (videoSeekSignal.trackId !== np.item.id) return;
+    const target = Math.max(
+      0,
+      Number.isFinite(v.duration) && v.duration > 0
+        ? Math.min(v.duration, videoSeekSignal.secs)
+        : videoSeekSignal.secs,
+    );
+    try {
+      v.currentTime = target;
+    } catch {
+      // ignore if metadata not loaded yet
+    }
+  }, [videoSeekSignal?.seq, np?.item.id]);
+
+  const handleQualityChange = async (q: string) => {
+    if (switchingQuality) return;
+    setSwitchingQuality(true);
+    try {
+      await fireflyApi.setVideoQuality(q);
+    } finally {
+      setSwitchingQuality(false);
+    }
+  };
+
+  const shownPos = draggingSeek ?? (np?.position_secs || 0);
   const pct =
     np && np.duration_secs > 0
-      ? Math.min(100, Math.max(0, (np.position_secs / np.duration_secs) * 100))
+      ? Math.min(100, Math.max(0, (shownPos / np.duration_secs) * 100))
       : 0;
 
   const sendMock = async (textOverride?: string) => {
@@ -708,15 +763,43 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
           <div className="mt-6">
             <div className="flex items-center gap-3">
               <span className="w-11 font-mono text-xs tabular-nums text-slate-400">
-                {formatTime(np?.position_secs)}
+                {formatTime(shownPos)}
               </span>
               <input
                 type="range"
                 min={0}
                 max={np?.duration_secs || 100}
-                step={1}
-                value={np?.position_secs || 0}
-                onChange={(e) => fireflyApi.seekPlayback(Number(e.target.value))}
+                step={0.5}
+                value={shownPos}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  setDraggingSeek(next);
+                  // Also immediately seek preview video for ultra-snappy scrubbing
+                  if (isVideoActive && previewVideoRef.current) {
+                    try {
+                      previewVideoRef.current.currentTime = next;
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }}
+                onPointerUp={(e) => {
+                  const next = Number((e.target as HTMLInputElement).value);
+                  setDraggingSeek(null);
+                  fireflyApi.seekPlayback(next);
+                }}
+                onKeyUp={(e) => {
+                  const next = Number((e.target as HTMLInputElement).value);
+                  setDraggingSeek(null);
+                  fireflyApi.seekPlayback(next);
+                }}
+                onBlur={() => {
+                  if (draggingSeek !== null) {
+                    const target = draggingSeek;
+                    setDraggingSeek(null);
+                    fireflyApi.seekPlayback(target);
+                  }
+                }}
                 disabled={!np}
                 className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-white/10 accent-amber-400"
               />
@@ -855,16 +938,42 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
               <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-black">
                 <video
                   ref={previewVideoRef}
-                  key={np.item.id}
+                  key={`${np.item.id}-${np.proxy_url ?? ""}`}
                   src={np.proxy_url ?? undefined}
                   autoPlay
                   playsInline
+                  preload="auto"
                   muted={!desktopOutputsVideoAudio || snapshot.config.muted}
                   className="aspect-video w-full object-contain"
-                  onTimeUpdate={(e) => {
-                    if (!desktopOutputsVideoAudio) return;
+                  onLoadedMetadata={(e) => {
                     const v = e.currentTarget;
-                    fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                    v.playbackRate = videoPlaybackRate;
+                    const initSeek = np.initial_seek_secs ?? 0;
+                    const seekKey = `${np.item.id}-${np.proxy_url ?? ""}`;
+                    if (initSeek > 0.8 && appliedInitialSeekRef.current !== seekKey) {
+                      appliedInitialSeekRef.current = seekKey;
+                      try {
+                        v.currentTime =
+                          Number.isFinite(v.duration) && v.duration > 0
+                            ? Math.min(v.duration - 0.2, initSeek)
+                            : initSeek;
+                      } catch {
+                        // ignore
+                      }
+                    }
+                  }}
+                  onCanPlay={(e) => {
+                    const v = e.currentTarget;
+                    if (Math.abs(v.playbackRate - videoPlaybackRate) > 0.01) {
+                      v.playbackRate = videoPlaybackRate;
+                    }
+                  }}
+                  onTimeUpdate={(e) => {
+                    if (draggingSeek !== null) return;
+                    const v = e.currentTarget;
+                    if (desktopOutputsVideoAudio) {
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                    }
                   }}
                   onEnded={() => {
                     const endedId = np.item.id;
@@ -882,6 +991,61 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
                   className="h-1 bg-sky-400 transition-all duration-300"
                   style={{ width: `${pct}%` }}
                 />
+              </div>
+
+              {/* Bilibili Video Speed & Quality Controls (synced to OBS + Backstage!) */}
+              <div className="mt-3 space-y-2 rounded-2xl border border-white/[0.07] bg-black/25 p-2.5 text-[11px]">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="font-medium text-slate-400">倍速</span>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {VIDEO_SPEED_PRESETS.map((rate) => {
+                      const active = Math.abs(videoPlaybackRate - rate) < 0.01;
+                      return (
+                        <button
+                          key={rate}
+                          onClick={() => fireflyApi.setVideoPlaybackRate(rate)}
+                          className={`rounded-lg border px-2 py-0.5 font-mono transition-colors ${
+                            active
+                              ? "border-sky-400/50 bg-sky-400/20 font-semibold text-sky-200"
+                              : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:text-white"
+                          }`}
+                        >
+                          {rate}x
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-medium text-slate-400">画质</span>
+                    {np.video_quality_label && (
+                      <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                        实际 {np.video_quality_label}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1">
+                    {VIDEO_QUALITY_PRESETS.map((q) => {
+                      const active = videoQualityPref === q.id;
+                      return (
+                        <button
+                          key={q.id}
+                          disabled={switchingQuality}
+                          onClick={() => handleQualityChange(q.id)}
+                          className={`rounded-lg border px-2 py-0.5 font-mono transition-colors disabled:opacity-50 ${
+                            active
+                              ? "border-amber-300/50 bg-amber-400/20 font-semibold text-amber-200"
+                              : "border-white/10 bg-white/[0.04] text-slate-300 hover:border-white/25 hover:text-white"
+                          }`}
+                        >
+                          {q.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
             </div>
 

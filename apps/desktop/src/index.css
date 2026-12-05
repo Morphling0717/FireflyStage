@@ -212,3 +212,27 @@ html[data-obs-overlay="true"] #overlay-root {
     1px 1px 0 rgba(0, 0, 0, 0.85),
     -1px -1px 0 rgba(0, 0, 0, 0.85);
 }
+
+/* Smooth seamless vertical auto-scroll when OBS queue exceeds max visible items */
+@keyframes firefly-queue-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, -50%, 0);
+  }
+}
+
+.firefly-queue-scroll-track {
+  display: flex;
+  flex-direction: column;
+  will-change: transform;
+  animation-name: firefly-queue-scroll;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+.firefly-queue-mask {
+  mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 90%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 8%, black 90%, transparent 100%);
+}

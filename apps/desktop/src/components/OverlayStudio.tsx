@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AlignCenter,
   AlignLeft,
@@ -10,6 +10,9 @@ import {
   Layout,
   Music2,
   Palette,
+  RefreshCw,
+  RotateCcw,
+  Search,
   Sparkles,
   Type,
 } from "lucide-react";
@@ -156,12 +159,231 @@ const DEMO_QUEUE: QueueItem[] = [
     requested_at_ms: 0,
     is_idle: false,
   },
+  {
+    id: "q3",
+    media: {
+      title: "晴天",
+      artist: "周杰伦",
+      artists: ["周杰伦"],
+      album: "叶惠美",
+      cover: { url: "" },
+      duration_secs: 269,
+      media_kind: "audio",
+      meta: { provider: "netease", identifier: "186016" },
+    },
+    requester: { uid: "4", name: "奶茶不加糖", is_admin: false, guard_level: 0 },
+    playback_mode: "audio_only",
+    priority: "normal",
+    requested_at_ms: 0,
+    is_idle: false,
+  },
+  {
+    id: "q4",
+    media: {
+      title: "富士山下",
+      artist: "陈奕迅",
+      artists: ["陈奕迅"],
+      album: "What's Going On...?",
+      cover: { url: "" },
+      duration_secs: 259,
+      media_kind: "audio",
+      meta: { provider: "kuwo", identifier: "004" },
+    },
+    requester: { uid: "5", name: "深夜单曲循环", is_admin: false, guard_level: 0 },
+    playback_mode: "audio_only",
+    priority: "normal",
+    requested_at_ms: 0,
+    is_idle: false,
+  },
+  {
+    id: "q5",
+    media: {
+      title: "Lemon",
+      artist: "米津玄師",
+      artists: ["米津玄師"],
+      album: "Lemon",
+      cover: { url: "" },
+      duration_secs: 255,
+      media_kind: "audio",
+      meta: { provider: "netease", identifier: "536622304" },
+    },
+    requester: { uid: "6", name: "摸鱼听歌人", is_admin: false, guard_level: 0 },
+    playback_mode: "audio_only",
+    priority: "normal",
+    requested_at_ms: 0,
+    is_idle: false,
+  },
+  {
+    id: "q6",
+    media: {
+      title: "起风了",
+      artist: "买辣椒也用券",
+      artists: ["买辣椒也用券"],
+      album: "起风了",
+      cover: { url: "" },
+      duration_secs: 325,
+      media_kind: "audio",
+      meta: { provider: "kugou", identifier: "006" },
+    },
+    requester: { uid: "7", name: "第6位排队的观众", is_admin: false, guard_level: 0 },
+    playback_mode: "audio_only",
+    priority: "normal",
+    requested_at_ms: 0,
+    is_idle: false,
+  },
 ];
+
+interface FontFamilyPickerProps {
+  label: string;
+  value: string;
+  fonts: string[];
+  loading: boolean;
+  accentTone: "amber" | "sky" | "emerald";
+  onRefresh: () => void;
+  onChange: (family: string) => void;
+}
+
+const FontFamilyPicker: React.FC<FontFamilyPickerProps> = ({
+  label,
+  value,
+  fonts,
+  loading,
+  accentTone,
+  onRefresh,
+  onChange,
+}) => {
+  const [filter, setFilter] = useState("");
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return fonts;
+    return fonts.filter((f) => f.toLowerCase().includes(q));
+  }, [fonts, filter]);
+
+  const activeCls =
+    accentTone === "sky"
+      ? "border-sky-400/50 bg-sky-400/20 text-sky-100"
+      : accentTone === "emerald"
+      ? "border-emerald-400/50 bg-emerald-400/20 text-emerald-100"
+      : "border-amber-300/50 bg-amber-400/20 text-amber-100";
+
+  return (
+    <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.025] p-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+          <Type className="h-3.5 w-3.5 opacity-80" />
+          <span>{label}</span>
+          <span className="font-mono text-[10px] font-normal text-slate-400">
+            ({fonts.length} 个本机字体)
+          </span>
+        </div>
+        <div className="flex items-center gap-1">
+          {value && (
+            <button
+              onClick={() => onChange("")}
+              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300 hover:text-white"
+              title="恢复软件默认字体"
+            >
+              <RotateCcw className="h-3 w-3" /> 恢复默认
+            </button>
+          )}
+          <button
+            onClick={onRefresh}
+            disabled={loading}
+            className="rounded-lg border border-white/10 bg-white/5 p-1 text-slate-400 hover:text-white disabled:opacity-50"
+            title="重新扫描电脑已安装字体"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <div className="relative flex-1">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
+          <input
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="搜索已安装字体（如 微软雅黑 / 楷体 / 思源 / 霞鹜）..."
+            className="w-full rounded-xl border border-white/10 bg-black/40 py-1.5 pl-7 pr-2.5 text-xs text-white outline-none focus:border-white/30"
+          />
+        </div>
+        <select
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          style={value ? { fontFamily: `"${value}", sans-serif` } : undefined}
+          className="max-w-[160px] rounded-xl border border-white/10 bg-[#0d111e] px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-white/30"
+        >
+          <option value="" className="bg-[#0d111e]">
+            默认系统字体
+          </option>
+          {value && !fonts.includes(value) && (
+            <option value={value} className="bg-[#0d111e]">
+              {value}
+            </option>
+          )}
+          {filtered.map((f) => (
+            <option key={f} value={f} className="bg-[#0d111e]">
+              {f}
+            </option>
+          ))}
+        </select>
+      </div>
+
+      {filtered.length > 0 && (
+        <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto pr-1 pt-0.5">
+          <button
+            onClick={() => onChange("")}
+            className={`rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+              !value
+                ? activeCls
+                : "border-white/10 bg-black/25 text-slate-300 hover:border-white/25 hover:text-white"
+            }`}
+          >
+            默认字体
+          </button>
+          {filtered.slice(0, 60).map((f) => (
+            <button
+              key={f}
+              onClick={() => onChange(f)}
+              style={{ fontFamily: `"${f}", "Microsoft YaHei UI", sans-serif` }}
+              className={`rounded-lg border px-2 py-1 text-[11px] transition-colors ${
+                value === f
+                  ? activeCls
+                  : "border-white/10 bg-black/25 text-slate-300 hover:border-white/25 hover:text-white"
+              }`}
+              title={`点击应用本机字体：${f}`}
+            >
+              {f}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [useDemoData, setUseDemoData] = useState(true);
   const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics">("board");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [systemFonts, setSystemFonts] = useState<string[]>([]);
+  const [loadingFonts, setLoadingFonts] = useState(false);
+
+  const loadSystemFonts = async () => {
+    setLoadingFonts(true);
+    try {
+      const list = await fireflyApi.listSystemFonts();
+      setSystemFonts(list);
+    } catch {
+      // ignore
+    } finally {
+      setLoadingFonts(false);
+    }
+  };
+
+  useEffect(() => {
+    loadSystemFonts();
+  }, []);
 
   const overlay = snapshot.config.overlay;
   const videoCfg = resolveVideoWidget(overlay);
@@ -517,7 +739,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     className="w-full accent-amber-400"
                   />
                 </div>
-                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                   <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
                     <span>底部指令走马灯</span>
                     <input
@@ -527,6 +749,21 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                       className="accent-amber-400"
                     />
                   </label>
+                  <div className="flex flex-col justify-center rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs">
+                    <div className="flex justify-between text-[11px] text-slate-300">
+                      <span>走马灯字体</span>
+                      <span className="font-mono text-amber-300">{overlay.marquee_font_size ?? 15}px</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={10}
+                      max={40}
+                      step={1}
+                      value={overlay.marquee_font_size ?? 15}
+                      onChange={(e) => updateBoard({ marquee_font_size: Number(e.target.value) })}
+                      className="w-full accent-amber-400"
+                    />
+                  </div>
                   <div className="flex flex-col justify-center rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs">
                     <div className="flex justify-between text-[11px] text-slate-300">
                       <span>走马灯周期</span>
@@ -555,6 +792,17 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   />
                 </div>
               </div>
+
+              {/* Board System Font Family */}
+              <FontFamilyPicker
+                label="点歌板字体（本机已安装字体）"
+                value={overlay.font_family ?? ""}
+                fonts={systemFonts}
+                loading={loadingFonts}
+                accentTone="amber"
+                onRefresh={loadSystemFonts}
+                onChange={(font_family) => updateBoard({ font_family })}
+              />
 
               {/* Board Themes */}
               <div>
@@ -705,6 +953,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   { key: "show_lyrics" as const, label: "点歌板内嵌歌词" },
                   { key: "show_translation" as const, label: "内嵌歌词翻译" },
                   { key: "show_queue" as const, label: "显示待播队列" },
+                  { key: "queue_auto_scroll" as const, label: "队列超限自动滚动" },
                   { key: "show_requester" as const, label: "显示点歌人" },
                   { key: "enable_animations" as const, label: "微粒与切歌动效" },
                 ].map((item) => (
@@ -715,7 +964,13 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     <span>{item.label}</span>
                     <input
                       type="checkbox"
-                      checked={item.key === "enable_animations" ? overlay.enable_animations !== false : Boolean(overlay[item.key])}
+                      checked={
+                        item.key === "enable_animations"
+                          ? overlay.enable_animations !== false
+                          : item.key === "queue_auto_scroll"
+                          ? overlay.queue_auto_scroll !== false
+                          : Boolean(overlay[item.key])
+                      }
                       onChange={(e) => updateBoard({ [item.key]: e.target.checked })}
                       className="accent-amber-400"
                     />
@@ -728,6 +983,17 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           {/* ======================== 2. VIDEO INSPECTOR ======================== */}
           {activeWidget === "video" && (
             <div className="space-y-4">
+              {/* Video System Font Family */}
+              <FontFamilyPicker
+                label="独立视频源信息栏字体（本机已安装字体）"
+                value={videoCfg.font_family ?? ""}
+                fonts={systemFonts}
+                loading={loadingFonts}
+                accentTone="sky"
+                onRefresh={loadSystemFonts}
+                onChange={(font_family) => updateVideo({ font_family })}
+              />
+
               {/* Video Themes */}
               <div>
                 <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
@@ -907,6 +1173,17 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           {/* ======================== 3. LYRICS INSPECTOR ======================== */}
           {activeWidget === "lyrics" && (
             <div className="space-y-4">
+              {/* Lyrics System Font Family */}
+              <FontFamilyPicker
+                label="独立歌词源字体（本机已安装字体）"
+                value={lyricsCfg.font_family ?? ""}
+                fonts={systemFonts}
+                loading={loadingFonts}
+                accentTone="emerald"
+                onRefresh={loadSystemFonts}
+                onChange={(font_family) => updateLyrics({ font_family })}
+              />
+
               {/* Lyrics Themes */}
               <div>
                 <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">

@@ -106,6 +106,12 @@ pub struct NowPlaying {
     pub proxy_url: Option<String>,
     pub duration_secs: f64,
     pub position_secs: f64,
+    /// Actual resolved Bilibili video quality label (e.g. "1080P", "720P", "480P", "360P")
+    #[serde(default)]
+    pub video_quality_label: Option<String>,
+    /// Target resume timestamp when a video element mounts (used by quality switches / seeks)
+    #[serde(default)]
+    pub initial_seek_secs: f64,
     #[serde(default)]
     pub measured_lufs: Option<f32>,
     #[serde(default)]

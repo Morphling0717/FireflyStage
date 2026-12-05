@@ -28,12 +28,15 @@ pub async fn proxy_media_handler(
     Path(token): Path<String>,
     req_headers: HeaderMap,
 ) -> Response {
-    let Some(media_url) = engine.proxy_store.get(&token) else {
+    let Some(candidates) = engine.proxy_store.get_candidates(&token) else {
         return (StatusCode::NOT_FOUND, "Media proxy token expired or not found").into_response();
+    };
+    let Some(primary) = candidates.first() else {
+        return (StatusCode::NOT_FOUND, "Media proxy candidate list is empty").into_response();
     };
 
     // Support local `file://` passthrough if ever requested via HTTP
-    if let Some(local_path) = media_url.url.strip_prefix("file://") {
+    if let Some(local_path) = primary.url.strip_prefix("file://") {
         match tokio::fs::read(local_path).await {
             Ok(bytes) => {
                 return Response::builder()
@@ -48,25 +51,50 @@ pub async fn proxy_media_handler(
     }
 
     let client = shared_proxy_client();
+    let range_hdr = req_headers
+        .get(header::RANGE)
+        .and_then(|r| r.to_str().ok())
+        .map(|s| s.to_string());
 
-    let mut upstream_req = client.get(&media_url.url);
-    for (k, v) in &media_url.headers {
-        upstream_req = upstream_req.header(k, v);
-    }
+    let mut chosen_resp: Option<(reqwest::Response, Option<String>)> = None;
+    let mut last_err_msg = String::new();
 
-    // Forward Range header so HTML5 <video> seeking and progressive buffering work smoothly
-    if let Some(range) = req_headers.get(header::RANGE) {
-        if let Ok(r) = range.to_str() {
-            upstream_req = upstream_req.header(header::RANGE, r);
+    for candidate in &candidates {
+        let mut upstream_req = client.get(&candidate.url);
+        for (k, v) in &candidate.headers {
+            upstream_req = upstream_req.header(k, v);
+        }
+        if let Some(r) = &range_hdr {
+            upstream_req = upstream_req.header(header::RANGE, r.as_str());
+        }
+
+        match upstream_req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if resp.status().is_success() || code == 206 || code == 304 {
+                    chosen_resp = Some((resp, candidate.mime_type.clone()));
+                    break;
+                }
+                tracing::warn!(
+                    status = code,
+                    url = %candidate.url,
+                    "Upstream media mirror returned non-2xx, trying fallback mirror if available"
+                );
+                last_err_msg = format!("Upstream HTTP {code}");
+            }
+            Err(err) => {
+                tracing::warn!(%err, url = %candidate.url, "Upstream media proxy mirror failed, trying next");
+                last_err_msg = err.to_string();
+            }
         }
     }
 
-    let upstream_resp = match upstream_req.send().await {
-        Ok(r) => r,
-        Err(err) => {
-            tracing::warn!(%err, "Upstream media proxy request failed");
-            return (StatusCode::BAD_GATEWAY, format!("Upstream error: {err}")).into_response();
-        }
+    let Some((upstream_resp, fallback_mime)) = chosen_resp else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("Upstream error: {last_err_msg}"),
+        )
+            .into_response();
     };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16())
@@ -75,7 +103,8 @@ pub async fn proxy_media_handler(
     let mut builder = Response::builder()
         .status(status)
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .header(header::ACCEPT_RANGES, "bytes");
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CACHE_CONTROL, "no-store");
 
     for h in [
         header::CONTENT_TYPE,
@@ -88,7 +117,7 @@ pub async fn proxy_media_handler(
     }
 
     if upstream_resp.headers().get(header::CONTENT_TYPE).is_none() {
-        if let Some(mime) = &media_url.mime_type {
+        if let Some(mime) = &fallback_mime {
             if let Ok(hv) = HeaderValue::from_str(mime) {
                 builder = builder.header(header::CONTENT_TYPE, hv);
             }

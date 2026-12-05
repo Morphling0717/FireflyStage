@@ -248,7 +248,7 @@
 
 ### 四、攻克酷我音乐双渠道扫码登录（对应反馈 #12）
 12. **酷我音乐官方 QQ / 微信双渠道扫码 + Cookie 鉴权（`crates/firefly-miaosic/src/providers/kuwo.rs`）**：
-    - 逆向提取酷我官网前端 `dcc6cd7.js` 真实 OAuth 入口：微信开放平台 `appid=wx41c1275bb3e28427`（`WeixinCallback.jsp`）与 QQ 互联 `client_id=100243533`（`qq.jsp`）。
+    - 逆向提取酷我官网前端 `dcc6cd7.js` 真实公开 OAuth 入口：微信开放平台扫码回调（`WeixinCallback.jsp`）与 QQ 互联扫码回调（`qq.jsp`）。
     - 实现 `KuwoCredential`（跨重定向链路与内联回调脚本捕获 `userid`/`websid`/`sid`/`t3`/`t3kwid`/`uname3`/`username`/`logintype` 全量会话 Cookie）、完整 `qr_login_start` / `qr_login_poll` / `set_cookie` / `save_session` / `restore_session` 生命周期，并在 `playUrl` 与 `convert_url2` 播放取流链路自动注入用户登录态与 `user={userid}`。
 
 ### 五、桌面窗口与队列持久化（对应反馈 #13、#14）
@@ -284,3 +284,25 @@
 ### 九、升级版本号至 `v0.1.3` 并正式发布 GitHub Release
 - 统一将 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 版本号升级至 `0.1.3`，更新 `.github/workflows/release.yml` 完整中文变更日志。
 - 全量单元测试 **38 / 38 通过（0 警告）**，`pnpm tauri build` 本地构建 `FireflyStage_0.1.3_x64-setup.exe` 与 `FireflyStage_0.1.3_x64_zh-CN.msi`，并推送 `v0.1.3` 标签触发 GitHub Release 自动构建发布。
+
+---
+
+## 2026-12-05 — 7 项实播进阶反馈落地（系统字体 / 走马灯字号 / 队列滚动 / 视频拖动倍速画质 / OBS 视频稳定加固）
+
+1. **OBS 三源独立选择本机已安装系统字体（`crates/firefly-core/src/fonts.rs`、`OverlayStudio.tsx`、`ObsOverlayView.tsx`）**：
+   - 新增零外部依赖 Win32 GDI `EnumFontFamiliesExW` 系统字体枚举接口（`GET /api/system/fonts` + Tauri `list_system_fonts`），自动识别主播电脑上已安装的全部中英文字体（如微软雅黑、楷体、思源黑体、霞鹜文楷等），过滤 `@` 竖排别名并按中文字体优先排序。
+   - 点歌板源、独立视频源、独立歌词源均支持独立搜索/预览/切换本机字体及一键恢复默认。
+2. **走马灯独立字号调节（`config.rs`、`OverlayStudio.tsx`、`ObsOverlayView.tsx`）**：
+   - 新增 `marquee_font_size`（`10px ~ 40px`，默认 `15px`），与点歌板正文 `font_scale` 完全解耦，独立调节底部指令走马灯字体大小。
+3. **OBS 待播队列超限自动平滑滚动（`index.css`、`ObsOverlayView.tsx`、`OverlayStudio.tsx`）**：
+   - 新增 `queue_auto_scroll`（默认开启）；当队列总曲数超过 `max_visible_queue` 上限时，固定展示窗口高度并无缝循环纵向滚动全部排队项，完整保留每位观众的真实排位编号（`#1 ~ #N`），让后排观众也能清楚看到自己排在第几位。
+4. **B 站视频支持拖动进度条、调倍速与热切换画质（`bilivideo.rs`、`event.rs`、`lib.rs`、`StageDashboard.tsx`、`ObsOverlayView.tsx`）**：
+   - **拖动进度条**：修复 `seek()` 仅处理音频未同步视频的问题，新增 `EngineEvent::VideoSeek` 事件与 `/api/player/seek`，拖动主控台进度条时同步精准定位后台审片窗与 OBS 独立视频源 `<video>` 进度。
+   - **调倍速**：新增 `video_playback_rate`（`0.5x / 0.75x / 1.0x / 1.25x / 1.5x / 2.0x`）与 `EngineEvent::VideoPlaybackRateChanged`，双端 `<video>` 实时同步倍速。
+   - **调画质**：扩展 `Quality` 为 `360P / 480P / 720P / 1080P` 并读取 B 站实际返回清晰度标签；播放中途切换画质时自动拉取目标清晰度流并记录 `initial_seek_secs`，双端切换后自动从当前秒数无缝续播。
+5. **修复并全面加固“总控有画面但 OBS 视频源无画面且进度条在动”的隐蔽同步/渲染问题**：
+   - `/overlay.html` 响应头新增 `Cache-Control: no-store, no-cache, must-revalidate`，避免升级后 OBS CEF 残留旧缓存页；
+   - WebSocket 广播发生 `RecvError::Lagged` 时立即主动补发完整 `Snapshot`，且 `overlay-main.tsx` 新增 `onopen` 同步与 `proxy_url` 缺失自愈拉取；
+   - `MediaProxyStore` 与 `proxy_media_handler` 升级为多 CDN 节点自动故障转移（主节点 403/5xx 时自动切换备用镜像）；
+   - `ObsOverlayView.tsx` 移除 OBS 实机 `<video>` 容器上的 CSS `transform` 进场关键帧动画（规避部分显卡下 OBS CEF 硬件加速 `<video>` 合成黑屏/透明层问题），增加 `key` 绑定 `proxy_url`、`onError` 与 3.5 秒卡帧/零宽高看门狗自动重试。
+6. **GitHub Secret Scanning 告警清理**：移除 `docs/DEVLOG.md` 中的酷我公开微信 OAuth AppID 明文（该 AppID 属于酷我官网公开登录参数，并非私钥或敏感凭证）。

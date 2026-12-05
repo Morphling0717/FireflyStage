@@ -70,6 +70,28 @@ pub fn seek_playback(state: State<'_, AppState>, secs: f64) {
 }
 
 #[tauri::command]
+pub fn set_video_playback_rate(state: State<'_, AppState>, rate: f32) {
+    state.engine.set_video_playback_rate(rate);
+}
+
+#[tauri::command]
+pub async fn set_video_quality(
+    state: State<'_, AppState>,
+    quality: String,
+) -> Result<(), String> {
+    state
+        .engine
+        .set_video_quality(quality)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_system_fonts(state: State<'_, AppState>) -> Vec<String> {
+    state.engine.list_system_fonts()
+}
+
+#[tauri::command]
 pub fn set_volume(state: State<'_, AppState>, volume: f32) {
     state.engine.set_volume(volume);
 }

@@ -293,6 +293,125 @@ async fn live_verify_user_feedback_batch() {
         }
     }
 
+    println!("\n========== 6. 系统字体 / 仅歌自动切全部自动并发拉流 / 拖动进度 / 倍速 / 画质切换实测 ==========");
+    // 6a. System installed fonts endpoint
+    let fonts_resp = http
+        .get(format!("{base}/api/system/fonts"))
+        .send()
+        .await
+        .expect("GET /api/system/fonts");
+    assert_eq!(fonts_resp.status().as_u16(), 200);
+    let fonts: Vec<String> = fonts_resp.json().await.expect("parse fonts list");
+    assert!(!fonts.is_empty(), "Expected non-empty installed Windows fonts");
+    println!(
+        "[OK] /api/system/fonts 检测到 {} 个系统已安装字体，前 8 个: {:?}",
+        fonts.len(),
+        &fonts[..fonts.len().min(8)]
+    );
+
+    // 6b. Cache-Control: no-store on /overlay.html
+    let ov_resp = http
+        .get(format!("{base}/overlay.html?widget=video"))
+        .send()
+        .await
+        .expect("GET overlay video");
+    let cc = ov_resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(cc.contains("no-store"), "overlay.html must disable caching, got: {cc}");
+    println!("[OK] /overlay.html?widget=video Cache-Control={cc}");
+
+    // 6c. Reproduce AudioOnlyAuto -> AutoAll transition + concurrent Desktop & OBS proxy requests!
+    engine.stop();
+    engine.clear_queue();
+    engine.set_auto_play_mode(AutoPlayMode::AudioOnlyAuto);
+    let bv_meta2 = firefly_miaosic::MediaMeta::new("bilibili-video", "BV1fx411A7hz");
+    let bv_info2 = engine.registry.get_media_info(&bv_meta2).await.expect("get BV info");
+    engine
+        .enqueue_manual(bv_info2, firefly_core::model::PlaybackMode::VideoStage, false)
+        .await
+        .expect("enqueue deferred BV");
+    assert_eq!(engine.snapshot().queue.len(), 1);
+    assert!(engine.snapshot().now_playing.is_none());
+
+    // Switch from AudioOnlyAuto -> AutoAll and start video
+    engine.set_auto_play_mode(AutoPlayMode::AutoAll);
+    engine.play_next().await.expect("play_next after switch to AutoAll");
+    let after_switch = engine.snapshot();
+    let np2 = after_switch.now_playing.expect("video playing after switch");
+    assert_eq!(np2.effective_mode, firefly_core::model::PlaybackMode::VideoStage);
+    let purl2 = np2
+        .proxy_url
+        .expect("proxy_url present")
+        .replace(":29580", &format!(":{test_port}"));
+
+    // Concurrent requests simulating Desktop StageDashboard + OBS Browser Source opening the stream simultaneously
+    let (r_desktop, r_obs) = tokio::join!(
+        http.get(&purl2).header("Range", "bytes=0-4095").send(),
+        http.get(&purl2).header("Range", "bytes=0-4095").send()
+    );
+    let rd = r_desktop.expect("desktop proxy req");
+    let ro = r_obs.expect("obs proxy req");
+    assert!(rd.status().is_success(), "Desktop concurrent proxy failed: {}", rd.status());
+    assert!(ro.status().is_success(), "OBS concurrent proxy failed: {}", ro.status());
+    println!(
+        "[OK] AudioOnlyAuto→AutoAll 并发双端拉流成功: Desktop={} OBS={}",
+        rd.status(),
+        ro.status()
+    );
+
+    // 6d. Video Seek + Video Speed + Video Quality hot-switch (1080P & 360P)
+    let seek_resp = http
+        .post(format!("{base}/api/player/seek"))
+        .json(&serde_json::json!({ "secs": 45.0 }))
+        .send()
+        .await
+        .expect("POST /api/player/seek");
+    assert_eq!(seek_resp.status().as_u16(), 204);
+    assert!((engine.snapshot().now_playing.unwrap().position_secs - 45.0).abs() < 0.1);
+    println!("[OK] /api/player/seek -> 45.0s 成功");
+
+    let rate_resp = http
+        .post(format!("{base}/api/player/video_rate"))
+        .json(&serde_json::json!({ "rate": 1.5 }))
+        .send()
+        .await
+        .expect("POST /api/player/video_rate");
+    assert_eq!(rate_resp.status().as_u16(), 204);
+    assert!((engine.snapshot().config.video_playback_rate - 1.5).abs() < 0.01);
+    println!("[OK] /api/player/video_rate -> 1.5x 成功");
+
+    for q in ["1080p", "360p"] {
+        let q_resp = http
+            .post(format!("{base}/api/player/video_quality"))
+            .json(&serde_json::json!({ "quality": q }))
+            .send()
+            .await
+            .expect("POST /api/player/video_quality");
+        assert_eq!(q_resp.status().as_u16(), 204, "quality switch to {q} failed");
+        let q_snap = engine.snapshot();
+        let q_np = q_snap.now_playing.unwrap();
+        let q_url = q_np
+            .proxy_url
+            .unwrap()
+            .replace(":29580", &format!(":{test_port}"));
+        let probe = http
+            .get(&q_url)
+            .header("Range", "bytes=0-2047")
+            .send()
+            .await
+            .expect("probe switched quality proxy");
+        assert!(probe.status().is_success());
+        println!(
+            "[OK] /api/player/video_quality({q}) -> 实际={:?} 续播点={:.1}s HTTP={}",
+            q_np.video_quality_label,
+            q_np.initial_seek_secs,
+            probe.status()
+        );
+    }
+
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== 全部用户反馈项真机验证通过 ==========");

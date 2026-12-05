@@ -15,8 +15,26 @@ function parseWidgetParam(): ObsWidgetMode {
 
 const ObsOverlayApp: React.FC = () => {
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
+  const [videoSeekSignal, setVideoSeekSignal] = useState<{
+    seq: number;
+    trackId: string;
+    secs: number;
+  } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const resyncTimerRef = useRef<number | null>(null);
   const widgetMode = useMemo(() => parseWidgetParam(), []);
+
+  const fetchFreshSnapshot = async () => {
+    try {
+      const res = await fetch("/api/snapshot", { cache: "no-store" });
+      if (res.ok) {
+        const snap = (await res.json()) as StageSnapshot;
+        setSnapshot(snap);
+      }
+    } catch {
+      // ignore transient HTTP errors
+    }
+  };
 
   useEffect(() => {
     let closed = false;
@@ -28,6 +46,11 @@ const ObsOverlayApp: React.FC = () => {
       const host = window.location.host || "127.0.0.1:29580";
       const ws = new WebSocket(`${proto}//${host}/ws`);
       wsRef.current = ws;
+
+      ws.onopen = () => {
+        // Belt-and-suspenders fresh snapshot fetch in case OBS just woke from cache/sleep
+        fetchFreshSnapshot();
+      };
 
       ws.onmessage = (evt) => {
         try {
@@ -63,6 +86,34 @@ const ObsOverlayApp: React.FC = () => {
             case "config_updated":
               setSnapshot((prev) => (prev ? { ...prev, config: ev.data } : prev));
               break;
+            case "video_seek":
+              setVideoSeekSignal((prev) => ({
+                seq: (prev?.seq ?? 0) + 1,
+                trackId: ev.data.track_id,
+                secs: ev.data.position_secs,
+              }));
+              setSnapshot((prev) =>
+                prev && prev.now_playing && prev.now_playing.item.id === ev.data.track_id
+                  ? {
+                      ...prev,
+                      now_playing: {
+                        ...prev.now_playing,
+                        position_secs: ev.data.position_secs,
+                      },
+                    }
+                  : prev,
+              );
+              break;
+            case "video_playback_rate_changed":
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      config: { ...prev.config, video_playback_rate: ev.data },
+                    }
+                  : prev,
+              );
+              break;
           }
         } catch {
           // ignore malformed payload
@@ -80,9 +131,27 @@ const ObsOverlayApp: React.FC = () => {
     return () => {
       closed = true;
       if (timer) window.clearTimeout(timer);
+      if (resyncTimerRef.current) window.clearTimeout(resyncTimerRef.current);
       wsRef.current?.close();
     };
   }, []);
+
+  // Self-healing guard: if OBS sees an active video_stage track missing proxy_url (e.g. missed WS event
+  // during a mode switch), immediately re-fetch /api/snapshot so the video source never stays stuck blank!
+  useEffect(() => {
+    const np = snapshot?.now_playing;
+    if (
+      np &&
+      np.effective_mode === "video_stage" &&
+      !np.proxy_url &&
+      (snapshot.status === "playing" || np.position_secs > 0)
+    ) {
+      if (resyncTimerRef.current) window.clearTimeout(resyncTimerRef.current);
+      resyncTimerRef.current = window.setTimeout(() => {
+        fetchFreshSnapshot();
+      }, 350);
+    }
+  }, [snapshot?.status, snapshot?.now_playing?.item.id, snapshot?.now_playing?.effective_mode, snapshot?.now_playing?.proxy_url, snapshot?.now_playing?.position_secs]);
 
   if (!snapshot) return null;
 
@@ -117,6 +186,8 @@ const ObsOverlayApp: React.FC = () => {
         qiege={snapshot.config.qiege}
         volume={snapshot.config.volume}
         muted={snapshot.config.muted}
+        videoPlaybackRate={snapshot.config.video_playback_rate ?? 1}
+        videoSeekSignal={videoSeekSignal}
         isLiveObs={true}
         audioEnabled={snapshot.config.video_audio_output === "obs_overlay"}
         onVideoProgress={(trackId, pos, dur) =>

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod decoder;
 pub mod event;
+pub mod fonts;
 pub mod loudness;
 pub mod model;
 pub mod mpv;
@@ -39,25 +40,55 @@ use tokio::sync::mpsc as tokio_mpsc;
 use updater::UpdateCheckResult;
 use uuid::Uuid;
 
-/// In-memory registry mapping opaque proxy tokens to upstream `MediaUrl` (with Referer/Cookie headers).
+/// In-memory registry mapping opaque proxy tokens to ordered upstream `MediaUrl` candidates
+/// (primary + backup CDN mirrors with Referer/Cookie headers).
 #[derive(Default)]
 pub struct MediaProxyStore {
-    entries: DashMap<String, MediaUrl>,
+    entries: DashMap<String, Vec<MediaUrl>>,
 }
 
 impl MediaProxyStore {
     pub fn register(&self, media_url: MediaUrl) -> String {
-        // Keep map bounded to recent 32 entries
-        if self.entries.len() > 32 {
+        self.register_candidates(vec![media_url])
+    }
+
+    pub fn register_candidates(&self, candidates: Vec<MediaUrl>) -> String {
+        // Keep map bounded without nuking the current active token prematurely
+        if self.entries.len() > 64 {
             self.entries.clear();
         }
         let token = Uuid::new_v4().simple().to_string();
-        self.entries.insert(token.clone(), media_url);
+        self.entries.insert(token.clone(), candidates);
         token
     }
 
     pub fn get(&self, token: &str) -> Option<MediaUrl> {
+        self.entries
+            .get(token)
+            .and_then(|r| r.value().first().cloned())
+    }
+
+    pub fn get_candidates(&self, token: &str) -> Option<Vec<MediaUrl>> {
         self.entries.get(token).map(|r| r.value().clone())
+    }
+}
+
+fn parse_video_quality_pref(pref: &str) -> Quality {
+    match pref.trim().to_ascii_lowercase().as_str() {
+        "1080p" | "1080" | "80" => Quality::Video1080p,
+        "480p" | "480" | "32" => Quality::Video480p,
+        "360p" | "360" | "16" => Quality::Video360p,
+        _ => Quality::Video720p,
+    }
+}
+
+fn quality_to_video_label(q: Quality) -> &'static str {
+    match q {
+        Quality::Video1080p => "1080P",
+        Quality::Video720p => "720P",
+        Quality::Video480p => "480P",
+        Quality::Video360p => "360P",
+        _ => "720P",
     }
 }
 
@@ -1448,7 +1479,7 @@ impl FireflyEngine {
             }
         }
 
-        let (effective_mode, server_port, volume, muted, loudness_cfg) = {
+        let (effective_mode, server_port, volume, muted, loudness_cfg, video_quality_pref) = {
             let mut st = self.state.write();
             st.vote_skip_voters.clear();
             st.duration_skip_triggered = false;
@@ -1468,6 +1499,8 @@ impl FireflyEngine {
                 proxy_url: None,
                 duration_secs: item.media.duration_secs.unwrap_or(0) as f64,
                 position_secs: 0.0,
+                video_quality_label: None,
+                initial_seek_secs: 0.0,
                 measured_lufs: None,
                 loudness_gain_db: None,
                 lyrics: Vec::new(),
@@ -1480,6 +1513,7 @@ impl FireflyEngine {
                 st.config.volume,
                 st.config.muted,
                 st.config.loudness,
+                st.config.video_quality.clone(),
             )
         };
         self.persist_queue();
@@ -1487,7 +1521,7 @@ impl FireflyEngine {
 
         let prefer_video = effective_mode == PlaybackMode::VideoStage;
         let quality = if prefer_video {
-            Quality::Video720p
+            parse_video_quality_pref(&video_quality_pref)
         } else {
             Quality::K320
         };
@@ -1526,8 +1560,17 @@ impl FireflyEngine {
         let _ = self.storage.append_history(&item);
 
         if effective_mode == PlaybackMode::VideoStage && chosen.stream_kind == MediaKind::Video {
-            // Video Stage mode: OBS Overlay / Desktop video player renders video & audio via local proxy
-            let token = self.proxy_store.register(chosen);
+            // Video Stage mode: register ALL video CDN mirrors so OBS / Desktop proxy can fail over seamlessly!
+            let video_candidates: Vec<MediaUrl> = urls
+                .into_iter()
+                .filter(|u| u.stream_kind == MediaKind::Video)
+                .collect();
+            let resolved_label = quality_to_video_label(chosen.quality).to_string();
+            let token = self.proxy_store.register_candidates(if video_candidates.is_empty() {
+                vec![chosen]
+            } else {
+                video_candidates
+            });
             let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
             {
                 let mut st = self.state.write();
@@ -1535,6 +1578,8 @@ impl FireflyEngine {
                 if let Some(np) = st.now_playing.as_mut() {
                     np.stream_token = Some(token);
                     np.proxy_url = Some(proxy_url);
+                    np.video_quality_label = Some(resolved_label);
+                    np.initial_seek_secs = 0.0;
                     np.lyrics = lyrics;
                 }
             }
@@ -1747,26 +1792,133 @@ impl FireflyEngine {
     }
 
     pub fn seek(self: &Arc<Self>, secs: f64) {
-        let clamped = secs.max(0.0);
-        let is_audio = self
-            .state
-            .read()
-            .now_playing
-            .as_ref()
-            .map(|np| np.effective_mode == PlaybackMode::AudioOnly)
-            .unwrap_or(false);
-        if is_audio {
-            self.audio.seek(Duration::from_secs_f64(clamped));
-        }
-        let track_id = self
-            .state
-            .read()
-            .now_playing
-            .as_ref()
-            .map(|np| np.item.id.clone());
-        if let Some(tid) = track_id {
+        let clamped_raw = secs.max(0.0);
+        let (mode_and_id, clamped) = {
+            let mut st = self.state.write();
+            if let Some(np) = st.now_playing.as_mut() {
+                let max_d = if np.duration_secs > 0.0 {
+                    np.duration_secs
+                } else {
+                    clamped_raw
+                };
+                let target = clamped_raw.min(max_d);
+                if np.effective_mode == PlaybackMode::VideoStage {
+                    np.position_secs = target;
+                    np.initial_seek_secs = target;
+                }
+                (Some((np.effective_mode, np.item.id.clone())), target)
+            } else {
+                (None, clamped_raw)
+            }
+        };
+
+        if let Some((mode, tid)) = mode_and_id {
+            match mode {
+                PlaybackMode::AudioOnly => {
+                    self.audio.seek(Duration::from_secs_f64(clamped));
+                }
+                PlaybackMode::VideoStage => {
+                    self.events.publish(EngineEvent::VideoSeek {
+                        track_id: tid.clone(),
+                        position_secs: clamped,
+                    });
+                }
+            }
             self.update_playback_position(&tid, clamped, None);
         }
+    }
+
+    pub fn set_video_playback_rate(&self, rate: f32) {
+        let clamped = (rate.clamp(0.5, 2.0) * 100.0).round() / 100.0;
+        let updated_cfg = {
+            let mut st = self.state.write();
+            st.config.video_playback_rate = clamped;
+            let _ = self.storage.save_config(&st.config);
+            st.config.clone()
+        };
+        self.events
+            .publish(EngineEvent::VideoPlaybackRateChanged(clamped));
+        self.events.publish(EngineEvent::ConfigUpdated(updated_cfg));
+        self.publish_full_snapshot();
+    }
+
+    pub async fn set_video_quality(self: &Arc<Self>, quality: String) -> Result<()> {
+        let normalized = match quality.trim().to_ascii_lowercase().as_str() {
+            "1080p" | "1080" | "80" => "1080p",
+            "480p" | "480" | "32" => "480p",
+            "360p" | "360" | "16" => "360p",
+            _ => "720p",
+        }
+        .to_string();
+
+        let (active_video, server_port) = {
+            let mut st = self.state.write();
+            st.config.video_quality = normalized.clone();
+            let _ = self.storage.save_config(&st.config);
+            let active = st.now_playing.as_ref().and_then(|np| {
+                if np.effective_mode == PlaybackMode::VideoStage {
+                    Some((
+                        np.item.id.clone(),
+                        np.item.media.meta.clone(),
+                        np.position_secs,
+                    ))
+                } else {
+                    None
+                }
+            });
+            (active, st.config.server_port)
+        };
+
+        if let Some((track_id, meta, resume_pos)) = active_video {
+            let q = parse_video_quality_pref(&normalized);
+            let urls = self
+                .registry
+                .get_media_urls(&meta, q, true)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let video_candidates: Vec<MediaUrl> = urls
+                .into_iter()
+                .filter(|u| u.stream_kind == MediaKind::Video)
+                .collect();
+            if let Some(first) = video_candidates.first() {
+                let resolved_label = quality_to_video_label(first.quality).to_string();
+                let token = self.proxy_store.register_candidates(video_candidates);
+                let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
+                let mut applied = false;
+                {
+                    let mut st = self.state.write();
+                    if let Some(np) = st.now_playing.as_mut() {
+                        if np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage {
+                            np.stream_token = Some(token);
+                            np.proxy_url = Some(proxy_url);
+                            np.video_quality_label = Some(resolved_label.clone());
+                            np.initial_seek_secs = resume_pos;
+                            applied = true;
+                        }
+                    }
+                }
+                if applied {
+                    self.emit_toast(
+                        "success",
+                        "视频画质已切换",
+                        format!("目标 {} · 实际播放 {}（已自动续播当前进度）", normalized.to_uppercase(), resolved_label),
+                    );
+                }
+            }
+        } else {
+            self.emit_toast(
+                "info",
+                "默认视频画质已更新",
+                format!("后续 B 站视频将优先以 {} 播放", normalized.to_uppercase()),
+            );
+        }
+
+        self.publish_full_snapshot();
+        Ok(())
+    }
+
+    pub fn list_system_fonts(&self) -> Vec<String> {
+        fonts::list_system_fonts()
     }
 
     pub fn list_audio_devices(&self) -> Vec<AudioDeviceInfo> {
@@ -2788,6 +2940,8 @@ mod tests {
                     proxy_url: None,
                     duration_secs: 180.0,
                     position_secs: 42.0,
+                    video_quality_label: None,
+                    initial_seek_secs: 0.0,
                     measured_lufs: None,
                     loudness_gain_db: None,
                     lyrics: vec![],
@@ -2871,5 +3025,80 @@ mod tests {
         assert_eq!(parsed.overlay.lyrics.theme, "pill");
         assert!((parsed.overlay.lyrics.font_scale - 1.8).abs() < 1e-4);
         assert_eq!(parsed.overlay.lyrics.align, "left");
+    }
+
+    #[tokio::test]
+    async fn video_seek_and_rate_broadcast_events_and_update_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_video_ctrl_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        let mut rx = engine.events.subscribe();
+
+        let item = QueueItem::new(
+            MediaInfo {
+                title: "测试BV视频".into(),
+                artist: "UP主".into(),
+                artists: vec!["UP主".into()],
+                album: "Bilibili".into(),
+                cover: Picture::default(),
+                duration_secs: Some(240),
+                media_kind: MediaKind::Video,
+                meta: MediaMeta::new("bilibili-video", "BV1fx411A7hz"),
+            },
+            LiveUser::host(),
+            PlaybackMode::VideoStage,
+            RequestPriority::Host,
+            false,
+        );
+        let track_id = item.id.clone();
+        {
+            let mut st = engine.state.write();
+            st.status = PlayerStatus::Playing;
+            st.now_playing = Some(NowPlaying {
+                item,
+                effective_mode: PlaybackMode::VideoStage,
+                stream_token: Some("tok".into()),
+                proxy_url: Some("http://127.0.0.1:29580/proxy/media/tok".into()),
+                duration_secs: 240.0,
+                position_secs: 10.0,
+                video_quality_label: Some("720P".into()),
+                initial_seek_secs: 0.0,
+                measured_lufs: None,
+                loudness_gain_db: None,
+                lyrics: vec![],
+                lyric_now: None,
+                lyric_trans: None,
+            });
+        }
+
+        engine.seek(88.5);
+        engine.set_video_playback_rate(1.5);
+
+        let snap = engine.snapshot();
+        assert!((snap.now_playing.as_ref().unwrap().position_secs - 88.5).abs() < 0.01);
+        assert!((snap.now_playing.as_ref().unwrap().initial_seek_secs - 88.5).abs() < 0.01);
+        assert!((snap.config.video_playback_rate - 1.5).abs() < 0.01);
+
+        let mut saw_seek = false;
+        let mut saw_rate = false;
+        while let Ok(ev) = rx.try_recv() {
+            match ev {
+                EngineEvent::VideoSeek {
+                    track_id: tid,
+                    position_secs,
+                } if tid == track_id && (position_secs - 88.5).abs() < 0.01 => saw_seek = true,
+                EngineEvent::VideoPlaybackRateChanged(r) if (r - 1.5).abs() < 0.01 => {
+                    saw_rate = true
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_seek, "VideoSeek event must be broadcast");
+        assert!(saw_rate, "VideoPlaybackRateChanged event must be broadcast");
+        assert!(!engine.list_system_fonts().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

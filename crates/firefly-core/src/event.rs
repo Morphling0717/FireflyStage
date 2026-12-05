@@ -28,6 +28,11 @@ pub enum EngineEvent {
     RoomsUpdated(Vec<RoomStatusInfo>),
     ConfigUpdated(AppConfig),
     UpdateChecked(UpdateCheckResult),
+    VideoSeek {
+        track_id: String,
+        position_secs: f64,
+    },
+    VideoPlaybackRateChanged(f32),
     Toast(ToastNotice),
 }
 

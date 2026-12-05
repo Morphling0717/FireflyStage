@@ -177,6 +177,8 @@ export interface NowPlaying {
   proxy_url?: string | null;
   duration_secs: number;
   position_secs: number;
+  video_quality_label?: string | null;
+  initial_seek_secs?: number;
   measured_lufs?: number | null;
   loudness_gain_db?: number | null;
   lyrics: Lyrics[];
@@ -247,6 +249,7 @@ export interface VideoWidgetConfig {
   show_requester: boolean;
   show_progress: boolean;
   enable_animations: boolean;
+  font_family?: string;
 }
 
 export interface LyricsWidgetConfig {
@@ -262,6 +265,7 @@ export interface LyricsWidgetConfig {
   show_prev_next: boolean;
   show_translation: boolean;
   enable_animations: boolean;
+  font_family?: string;
 }
 
 export interface OverlayConfig {
@@ -283,7 +287,10 @@ export interface OverlayConfig {
   card_width?: number;
   show_marquee?: boolean;
   marquee_speed?: number;
+  marquee_font_size?: number;
   marquee_custom_text?: string;
+  font_family?: string;
+  queue_auto_scroll?: boolean;
   separate_video_source?: boolean;
   lyrics_mode?: "embedded" | "separate" | string;
   lyrics_width?: number;
@@ -304,6 +311,7 @@ export const DEFAULT_VIDEO_WIDGET: VideoWidgetConfig = {
   show_requester: true,
   show_progress: true,
   enable_animations: true,
+  font_family: "",
 };
 
 export const DEFAULT_LYRICS_WIDGET: LyricsWidgetConfig = {
@@ -319,6 +327,7 @@ export const DEFAULT_LYRICS_WIDGET: LyricsWidgetConfig = {
   show_prev_next: true,
   show_translation: true,
   enable_animations: true,
+  font_family: "",
 };
 
 export function resolveVideoWidget(overlay: OverlayConfig): VideoWidgetConfig {
@@ -355,6 +364,8 @@ export interface AppConfig {
   active_playlist_id: string;
   global_video_enabled: boolean;
   video_audio_output: VideoAudioOutput;
+  video_quality?: "360p" | "480p" | "720p" | "1080p" | string;
+  video_playback_rate?: number;
   use_idle_playlist: boolean;
   play_next_on_error: boolean;
   local_music_dirs: string[];
@@ -455,6 +466,8 @@ export type EngineEvent =
   | { event: "rooms_updated"; data: RoomStatusInfo[] }
   | { event: "config_updated"; data: AppConfig }
   | { event: "update_checked"; data: UpdateCheckResult }
+  | { event: "video_seek"; data: { track_id: string; position_secs: number } }
+  | { event: "video_playback_rate_changed"; data: number }
   | { event: "toast"; data: ToastNotice };
 
 export function formatTime(secs?: number | null): string {

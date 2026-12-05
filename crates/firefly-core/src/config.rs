@@ -363,6 +363,9 @@ pub struct VideoWidgetConfig {
     pub show_progress: bool,
     #[serde(default = "default_true")]
     pub enable_animations: bool,
+    /// Custom system installed font family for the video HUD (empty = default system stack)
+    #[serde(default)]
+    pub font_family: String,
 }
 
 fn default_video_theme() -> String {
@@ -402,6 +405,7 @@ impl Default for VideoWidgetConfig {
             show_requester: true,
             show_progress: true,
             enable_animations: true,
+            font_family: String::new(),
         }
     }
 }
@@ -435,6 +439,9 @@ pub struct LyricsWidgetConfig {
     pub show_translation: bool,
     #[serde(default = "default_true")]
     pub enable_animations: bool,
+    /// Custom system installed font family for standalone lyrics (empty = default system stack)
+    #[serde(default)]
+    pub font_family: String,
 }
 
 fn default_lyrics_theme() -> String {
@@ -474,8 +481,21 @@ impl Default for LyricsWidgetConfig {
             show_prev_next: true,
             show_translation: true,
             enable_animations: true,
+            font_family: String::new(),
         }
     }
+}
+
+fn default_marquee_font_size() -> u16 {
+    15
+}
+
+fn default_video_quality() -> String {
+    "720p".into()
+}
+
+fn default_video_playback_rate() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -512,9 +532,18 @@ pub struct OverlayConfig {
     /// Seconds per marquee scroll cycle
     #[serde(default = "default_marquee_speed")]
     pub marquee_speed: u16,
+    /// Independent font size in px for the bottom command marquee (10..42)
+    #[serde(default = "default_marquee_font_size")]
+    pub marquee_font_size: u16,
     /// Optional custom marquee text (empty = auto-generate from active commands)
     #[serde(default)]
     pub marquee_custom_text: String,
+    /// Custom system installed font family for the song board (empty = default system stack)
+    #[serde(default)]
+    pub font_family: String,
+    /// Automatically vertically scroll the queue when queue length exceeds `max_visible_queue`
+    #[serde(default = "default_true")]
+    pub queue_auto_scroll: bool,
     /// Decouple BV video playback into an independent OBS source (`/overlay.html?widget=video`)
     #[serde(default = "default_true")]
     pub separate_video_source: bool,
@@ -553,7 +582,10 @@ impl Default for OverlayConfig {
             card_width: default_card_width(),
             show_marquee: true,
             marquee_speed: default_marquee_speed(),
+            marquee_font_size: default_marquee_font_size(),
             marquee_custom_text: String::new(),
+            font_family: String::new(),
+            queue_auto_scroll: true,
             separate_video_source: true,
             lyrics_mode: default_lyrics_mode(),
             lyrics_width: default_lyrics_width(),
@@ -602,6 +634,12 @@ pub struct AppConfig {
     /// Master host toggle: when false, BV video items play audio-only without showing video on OBS
     pub global_video_enabled: bool,
     pub video_audio_output: VideoAudioOutput,
+    /// Preferred Bilibili video quality: `"360p"` | `"480p"` | `"720p"` | `"1080p"`
+    #[serde(default = "default_video_quality")]
+    pub video_quality: String,
+    /// Playback speed for Bilibili videos (`0.5` .. `2.0`, default `1.0`)
+    #[serde(default = "default_video_playback_rate")]
+    pub video_playback_rate: f32,
     pub use_idle_playlist: bool,
     pub play_next_on_error: bool,
     pub local_music_dirs: Vec<String>,
@@ -686,6 +724,8 @@ impl Default for AppConfig {
             active_playlist_id: default_playlist_id(),
             global_video_enabled: true,
             video_audio_output: VideoAudioOutput::ObsOverlay,
+            video_quality: default_video_quality(),
+            video_playback_rate: default_video_playback_rate(),
             use_idle_playlist: true,
             play_next_on_error: true,
             local_music_dirs: Vec::new(),
