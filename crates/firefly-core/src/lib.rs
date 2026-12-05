@@ -1594,6 +1594,9 @@ impl FireflyEngine {
                     np.video_quality_label = Some(resolved_label);
                     np.initial_seek_secs = 0.0;
                     np.lyrics = lyrics;
+                    let (ln, lt) = compute_active_lyrics(&np.lyrics, np.position_secs);
+                    np.lyric_now = ln;
+                    np.lyric_trans = lt;
                 }
             }
             self.publish_full_snapshot();
@@ -1635,6 +1638,9 @@ impl FireflyEngine {
                     np.stream_token = Some(token);
                     np.proxy_url = Some(proxy_url);
                     np.lyrics = lyrics;
+                    let (ln, lt) = compute_active_lyrics(&np.lyrics, np.position_secs);
+                    np.lyric_now = ln;
+                    np.lyric_trans = lt;
                 }
             }
 
@@ -1819,6 +1825,9 @@ impl FireflyEngine {
                     np.position_secs = target;
                     np.initial_seek_secs = target;
                 }
+                let (ln, lt) = compute_active_lyrics(&np.lyrics, target);
+                np.lyric_now = ln;
+                np.lyric_trans = lt;
                 (Some((np.effective_mode, np.item.id.clone())), target)
             } else {
                 (None, clamped_raw)
@@ -2758,16 +2767,7 @@ fn compute_active_lyrics(
     lyrics: &[Lyrics],
     position_secs: f64,
 ) -> (Option<LyricContext>, Option<LyricLine>) {
-    let primary = lyrics.iter().find(|l| l.lang != "trans").or_else(|| lyrics.first());
-    let trans = lyrics.iter().find(|l| l.lang == "trans");
-
-    let now_ctx = primary.and_then(|l| l.find_context(position_secs, 1, 2));
-    let trans_line = trans.and_then(|t| {
-        t.find_index(position_secs)
-            .and_then(|idx| t.lines.get(idx).cloned())
-    });
-
-    (now_ctx, trans_line)
+    firefly_miaosic::lyric::align_active_lyrics(lyrics, position_secs)
 }
 
 #[cfg(test)]

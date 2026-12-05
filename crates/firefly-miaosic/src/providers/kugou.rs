@@ -1,15 +1,20 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{
+    detect_lyric_lang, is_metadata_credit_line, parse_lrc_auto_lang, sanitize_translation_text,
+    LyricLine, Lyrics,
+};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use flate2::read::ZlibDecoder;
 use md5::{Digest, Md5};
 use parking_lot::RwLock;
 use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -75,6 +80,129 @@ fn kugou_html_special_regex() -> &'static Regex {
         Regex::new(r#""(?:specialid|special_id)"\s*:\s*"?(\d+)"?"#)
             .expect("valid kugou html specialid regex")
     })
+}
+
+const KUGOU_KRC_KEY: [u8; 16] = [
+    64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105,
+];
+
+fn krc_line_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").expect("valid krc line regex"))
+}
+
+fn krc_word_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<-?\d+,-?\d+(?:,-?\d+)?>").expect("valid krc word regex"))
+}
+
+fn krc_language_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[language:([^\]]+)\]").expect("valid krc lang regex"))
+}
+
+/// Decrypt Kugou KRC binary format (`krc1` magic + 16-byte XOR key + zlib deflate).
+pub fn decode_krc_bytes(raw: &[u8]) -> Option<String> {
+    if raw.len() <= 4 || &raw[..4] != b"krc1" {
+        return None;
+    }
+    let xored: Vec<u8> = raw[4..]
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| b ^ KUGOU_KRC_KEY[i % KUGOU_KRC_KEY.len()])
+        .collect();
+    let mut decoder = ZlibDecoder::new(xored.as_slice());
+    let mut out = String::new();
+    decoder.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Parse decrypted Kugou KRC lyrics into aligned original + Chinese translation tracks.
+pub fn parse_krc_lyrics(krc_text: &str) -> Vec<Lyrics> {
+    let cleaned = krc_text.trim_start_matches('\u{FEFF}');
+    let mut trans_rows: Vec<String> = Vec::new();
+    if let Some(cap) = krc_language_regex().captures(cleaned) {
+        if let Some(b64) = cap.get(1).map(|m| m.as_str().trim()) {
+            if let Ok(bytes) = BASE64.decode(b64) {
+                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if let Some(arr) = json["content"].as_array() {
+                        if let Some(entry) = arr.iter().find(|e| e["type"].as_i64() == Some(1)) {
+                            if let Some(rows) = entry["lyricContent"].as_array() {
+                                for row in rows {
+                                    let joined = row
+                                        .as_array()
+                                        .map(|parts| {
+                                            parts
+                                                .iter()
+                                                .filter_map(|p| p.as_str())
+                                                .collect::<String>()
+                                        })
+                                        .unwrap_or_default();
+                                    trans_rows.push(joined);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let line_re = krc_line_regex();
+    let word_re = krc_word_tag_regex();
+    let mut primary_lines = Vec::new();
+    let mut trans_lines = Vec::new();
+    let mut timed_idx = 0usize;
+
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        let Some(cap) = line_re.captures(trimmed) else {
+            continue;
+        };
+        let start_ms: u64 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let time = (start_ms as f64) / 1000.0;
+        let body = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
+        let orig_text = word_re.replace_all(body, "").trim().to_string();
+
+        primary_lines.push(LyricLine {
+            time,
+            text: orig_text,
+        });
+
+        if let Some(raw_tr) = trans_rows.get(timed_idx) {
+            let tr = sanitize_translation_text(raw_tr);
+            if !tr.is_empty() {
+                trans_lines.push(LyricLine { time, text: tr });
+            }
+        }
+        timed_idx += 1;
+    }
+
+    if primary_lines.is_empty() {
+        return Vec::new();
+    }
+
+    let sung_sample: String = primary_lines
+        .iter()
+        .filter(|l| !is_metadata_credit_line(&l.text))
+        .map(|l| l.text.as_str())
+        .collect();
+    let lang = detect_lyric_lang(&sung_sample);
+
+    let mut out = vec![Lyrics {
+        lang,
+        lines: primary_lines,
+    }];
+    if !trans_lines.is_empty() {
+        out.push(Lyrics {
+            lang: "trans".to_string(),
+            lines: trans_lines,
+        });
+    }
+    out
 }
 
 fn md5_hex(input: &str) -> String {
@@ -651,6 +779,36 @@ impl MediaProvider for KugouProvider {
             return Ok(Vec::new());
         }
 
+        // 1. Prefer KRC format which includes exact 1-to-1 bilingual Chinese translations ([language:...])
+        if let Ok(resp) = self
+            .client
+            .get("http://lyrics.kugou.com/download")
+            .query(&[
+                ("ver", "1"),
+                ("client", "pc"),
+                ("fmt", "krc"),
+                ("charset", "utf8"),
+                ("id", id),
+                ("accesskey", accesskey),
+            ])
+            .send()
+            .await
+        {
+            if let Ok(dl) = resp.json::<serde_json::Value>().await {
+                if let Some(content_b64) = dl["content"].as_str().filter(|s| !s.is_empty()) {
+                    if let Ok(bytes) = BASE64.decode(content_b64) {
+                        if let Some(krc_text) = decode_krc_bytes(&bytes) {
+                            let parsed = parse_krc_lyrics(&krc_text);
+                            if !parsed.is_empty() {
+                                return Ok(parsed);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Fallback to plain LRC
         let dl: serde_json::Value = self
             .client
             .get("http://lyrics.kugou.com/download")
@@ -670,7 +828,10 @@ impl MediaProvider for KugouProvider {
         if let Some(content_b64) = dl["content"].as_str().filter(|s| !s.is_empty()) {
             if let Ok(bytes) = BASE64.decode(content_b64) {
                 if let Ok(text) = String::from_utf8(bytes) {
-                    return Ok(vec![parse_lrc_auto_lang(&text)]);
+                    let parsed = parse_lrc_auto_lang(&text);
+                    if !parsed.lines.is_empty() {
+                        return Ok(vec![parsed]);
+                    }
                 }
             }
         }
@@ -1183,5 +1344,39 @@ mod tests {
         let web_sig = signature_web_params(&p);
         assert_eq!(web_sig.len(), 32);
         assert!(web_sig.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+    }
+
+    #[test]
+    fn decodes_kugou_krc_with_bilingual_translation() {
+        use flate2::{write::ZlibEncoder, Compression};
+        use std::io::Write;
+
+        let lang_json = serde_json::json!({
+            "content": [
+                { "type": 1, "lyricContent": [[" "], ["要是这是场梦"], ["该有多好"]] }
+            ]
+        });
+        let lang_b64 = BASE64.encode(lang_json.to_string());
+        let plain = format!(
+            "[language:{lang_b64}]\n[0,500]<0,200,0>作<200,200,0>词\n[1134,1246]<0,328,0>夢<328,272,0>な<600,168,0>ら<768,312,0>ば\n[2380,4002]<0,304,0>ど<304,352,0>れ<656,168,0>ほ<824,448,0>ど\n"
+        );
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(plain.as_bytes()).unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut raw = b"krc1".to_vec();
+        for (i, &b) in compressed.iter().enumerate() {
+            raw.push(b ^ KUGOU_KRC_KEY[i % KUGOU_KRC_KEY.len()]);
+        }
+
+        let decoded = decode_krc_bytes(&raw).expect("krc decode");
+        let tracks = parse_krc_lyrics(&decoded);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].lang, "ja");
+        assert_eq!(tracks[0].lines[1].text, "夢ならば");
+        assert!((tracks[0].lines[1].time - 1.134).abs() < 1e-4);
+        assert_eq!(tracks[1].lang, "trans");
+        assert_eq!(tracks[1].lines[0].text, "要是这是场梦");
+        assert!((tracks[1].lines[0].time - 1.134).abs() < 1e-4);
+        assert_eq!(tracks[1].lines[1].text, "该有多好");
     }
 }

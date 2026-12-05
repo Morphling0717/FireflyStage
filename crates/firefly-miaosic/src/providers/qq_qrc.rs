@@ -448,7 +448,7 @@ fn qrc_line_regex() -> &'static Regex {
 
 fn qrc_word_tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(\d+,\d+\)").expect("valid qrc word tag regex"))
+    RE.get_or_init(|| Regex::new(r"\(-?\d+,-?\d+(?:,-?\d+)?\)").expect("valid qrc word tag regex"))
 }
 
 fn unescape_xml_attr(s: &str) -> String {

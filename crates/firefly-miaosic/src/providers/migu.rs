@@ -1,5 +1,5 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, Quality,
@@ -391,22 +391,48 @@ impl MediaProvider for MiguProvider {
             .as_str()
             .filter(|s| !s.is_empty())
             .or_else(|| item["lyricUrl"].as_str().filter(|s| !s.is_empty()));
-        let Some(url) = lrc_url else {
-            return Ok(Vec::new());
-        };
+        let trc_url = item["trcUrl"].as_str().filter(|s| !s.is_empty());
 
-        let raw = self
-            .client
-            .get(url.replace("http://", "https://"))
-            .header("Referer", "https://y.migu.cn/")
-            .send()
-            .await?
-            .text()
-            .await?;
-        if raw.trim().is_empty() {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        if let Some(url) = lrc_url {
+            if let Ok(resp) = self
+                .client
+                .get(url.replace("http://", "https://"))
+                .header("Referer", "https://y.migu.cn/")
+                .send()
+                .await
+            {
+                if let Ok(raw) = resp.text().await {
+                    if !raw.trim().is_empty() {
+                        let parsed = parse_lrc_auto_lang(&raw);
+                        if !parsed.lines.is_empty() {
+                            out.push(parsed);
+                        }
+                    }
+                }
+            }
         }
-        Ok(vec![parse_lrc_auto_lang(&raw)])
+
+        if let Some(url) = trc_url {
+            if let Ok(resp) = self
+                .client
+                .get(url.replace("http://", "https://"))
+                .header("Referer", "https://y.migu.cn/")
+                .send()
+                .await
+            {
+                if let Ok(raw) = resp.text().await {
+                    if !raw.trim().is_empty() {
+                        let parsed = parse_trans_lrc("trans", &raw);
+                        if !parsed.lines.is_empty() {
+                            out.push(parsed);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {

@@ -1,5 +1,5 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc, parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
@@ -453,12 +453,18 @@ impl MediaProvider for NeteaseProvider {
         let mut out = Vec::new();
         if let Some(lrc) = json["lrc"]["lyric"].as_str() {
             if !lrc.trim().is_empty() {
-                out.push(parse_lrc_auto_lang(lrc));
+                let parsed = parse_lrc_auto_lang(lrc);
+                if !parsed.lines.is_empty() {
+                    out.push(parsed);
+                }
             }
         }
         if let Some(tlrc) = json["tlyric"]["lyric"].as_str() {
             if !tlrc.trim().is_empty() {
-                out.push(parse_lrc("trans", tlrc));
+                let parsed = parse_trans_lrc("trans", tlrc);
+                if !parsed.lines.is_empty() {
+                    out.push(parsed);
+                }
             }
         }
         Ok(out)

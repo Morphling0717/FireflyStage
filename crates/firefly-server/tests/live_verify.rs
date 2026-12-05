@@ -574,3 +574,212 @@ async fn live_verify_all_platform_playlists() {
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== 全平台歌单导入真机验证 100% 通过 ==========");
 }
+
+#[tokio::test]
+#[ignore]
+async fn live_verify_all_platform_bilingual_lyrics() {
+    use firefly_miaosic::lyric::align_active_lyrics;
+    use firefly_miaosic::MediaMeta;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "firefly_lyrics_verify_{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let user_data_dir = FireflyEngine::default_data_dir();
+    for fname in ["firefly.db", "firefly.db-wal", "firefly.db-shm"] {
+        let src = user_data_dir.join(fname);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, tmp_dir.join(fname));
+        }
+    }
+    let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init engine");
+
+    // Helper: simulate full playback across every primary lyric line and assert ZERO stuck/junk translations!
+    let verify_song = |label: &str, tracks: &[firefly_miaosic::Lyrics], expect_trans: bool| {
+        assert!(!tracks.is_empty(), "[{label}] expected non-empty lyrics");
+        let primary = tracks
+            .iter()
+            .find(|l| l.lang != "trans" && l.lang != "roma" && !l.lines.is_empty())
+            .expect("primary lyrics track");
+        let mut matched_trans = 0usize;
+        let mut prev_trans_key: Option<(i64, String)> = None;
+        let mut max_consecutive_same_trans = 0usize;
+        let mut current_same_run = 0usize;
+        let mut sample_pair: Option<(String, String)> = None;
+
+        for (i, line) in primary.lines.iter().enumerate() {
+            let next_t = primary
+                .lines
+                .get(i + 1)
+                .map(|n| n.time)
+                .unwrap_or(line.time + 2.0);
+            let probe_t = line.time + ((next_t - line.time).max(0.0) * 0.5).min(0.05);
+            let (ctx, tr) = align_active_lyrics(tracks, probe_t);
+            let Some(ctx) = ctx else {
+                continue;
+            };
+            if ctx.index != i {
+                continue;
+            }
+            if let Some(tr_line) = tr {
+                // Must NEVER output junk placeholders or copyright banners
+                assert_ne!(tr_line.text.trim(), "//", "[{label}] leaked // at idx={i}");
+                assert_ne!(tr_line.text.trim(), "/", "[{label}] leaked / at idx={i}");
+                assert!(
+                    !tr_line.text.contains("享有本翻译"),
+                    "[{label}] leaked copyright banner: {}",
+                    tr_line.text
+                );
+                assert!(
+                    !line.text.trim().is_empty(),
+                    "[{label}] translation must not show during empty spacer at t={}",
+                    line.time
+                );
+                matched_trans += 1;
+                if sample_pair.is_none() {
+                    sample_pair = Some((line.text.clone(), tr_line.text.clone()));
+                }
+                let key = ((tr_line.time * 1000.0).round() as i64, tr_line.text.clone());
+                if prev_trans_key.as_ref() == Some(&key) {
+                    current_same_run += 1;
+                } else {
+                    prev_trans_key = Some(key);
+                    current_same_run = 1;
+                }
+                max_consecutive_same_trans = max_consecutive_same_trans.max(current_same_run);
+            } else {
+                prev_trans_key = None;
+                current_same_run = 0;
+            }
+        }
+
+        assert!(
+            max_consecutive_same_trans <= 1,
+            "[{label}] STUCK TRANSLATION DETECTED! Same translation repeated across {max_consecutive_same_trans} consecutive primary lines!"
+        );
+        if expect_trans {
+            assert!(
+                matched_trans > 0,
+                "[{label}] expected bilingual translations > 0, got 0 (tracks={})",
+                tracks.len()
+            );
+        }
+        println!(
+            "[OK] {label}: lang={} primary={} matched_trans={} max_stuck={} | sample={:?}",
+            primary.lang,
+            primary.lines.len(),
+            matched_trans,
+            max_consecutive_same_trans,
+            sample_pair
+        );
+    };
+
+    println!("\n========== 1. 网易云真实高危双语/混语歌曲全曲回放校验 ==========");
+    let netease_cases: &[(&str, &str, bool)] = &[
+        ("网易云 Lemon", "536622304", true),
+        ("网易云 前前前世 (含57s间奏)", "426881487", true),
+        ("网易云 Shape of You (含25行片尾)", "451703096", true),
+        ("网易云 연애의 조건 (前奏带括号首句)", "27867073", true),
+        ("网易云 下一站 (含/占位符与17行致谢)", "3409349905", true),
+        ("网易云 无 意 (中英混唱14行中文无译)", "3448738711", true),
+        ("网易云 I'M A BLACKHOLE (00:00重叠加括号)", "3443942182", true),
+        ("网易云 降温 (仅1行孤立❄翻译)", "3453304463", false),
+    ];
+    for (label, id, expect_trans) in netease_cases {
+        let tracks = engine
+            .registry
+            .get_media_lyrics(&MediaMeta::new("netease", *id))
+            .await
+            .unwrap_or_else(|e| panic!("fetch {label} failed: {e}"));
+        verify_song(label, &tracks, *expect_trans);
+    }
+
+    println!("\n========== 2. QQ 音乐 QRC+翻译 (10ms偏移 + // + 版权头) ==========");
+    for (label, mid) in [
+        ("QQ Lemon", "000akynZ2Rbro5"),
+        ("QQ アイドル", "001MFU8s2twj4U"),
+        ("QQ STAY (23行//)", "0043EX2e2F6JCA"),
+        ("QQ 前前前世", "004S6lsG3uompS"),
+    ] {
+        let tracks = engine
+            .registry
+            .get_media_lyrics(&MediaMeta::new("qq", mid))
+            .await
+            .unwrap_or_else(|e| panic!("fetch {label} failed: {e}"));
+        verify_song(label, &tracks, true);
+    }
+
+    println!("\n========== 3. 酷我音乐错位双语拆轨校验 ==========");
+    for (label, rid, expect_orig, expect_tr) in [
+        ("酷我 Lemon", "40602735", "夢ならば", "如果只是一场梦"),
+        ("酷我 夜に駆ける", "83759543", "沈むように溶けてゆくように", "像是沉溺溶化一般"),
+        ("酷我 Love Story", "3493737", "We were both young when I first saw you", "当我第一次看见你的时候 我们都还年轻"),
+    ] {
+        let tracks = engine
+            .registry
+            .get_media_lyrics(&MediaMeta::new("kuwo", rid))
+            .await
+            .unwrap_or_else(|e| panic!("fetch {label} failed: {e}"));
+        verify_song(label, &tracks, true);
+        // Verify exact semantic alignment (NOT shifted by 1 line!)
+        let prim = &tracks[0];
+        let target = prim
+            .lines
+            .iter()
+            .find(|l| l.text == expect_orig)
+            .unwrap_or_else(|| panic!("[{label}] missing orig line {expect_orig}"));
+        let (_, tr) = align_active_lyrics(&tracks, target.time + 0.05);
+        assert_eq!(
+            tr.as_ref().map(|x| x.text.as_str()),
+            Some(expect_tr),
+            "[{label}] Kuwo translation alignment mismatch!"
+        );
+    }
+
+    println!("\n========== 4. 酷狗音乐 KRC 原生双语解码校验 ==========");
+    for (label, hash, expect_orig, expect_tr) in [
+        ("酷狗 Lemon", "da60f11f69affc7107adede9dd17352a", "夢ならば", "要是这是场梦"),
+        ("酷狗 Love Story", "193b72d4456a4cc02a3de7c673fc4e23", "We were both young when I first saw you", "当我第一次看见你的时候 我们都还年轻"),
+    ] {
+        let tracks = engine
+            .registry
+            .get_media_lyrics(&MediaMeta::new("kugou", hash))
+            .await
+            .unwrap_or_else(|e| panic!("fetch {label} failed: {e}"));
+        verify_song(label, &tracks, true);
+        let prim = &tracks[0];
+        let target = prim
+            .lines
+            .iter()
+            .find(|l| l.text == expect_orig)
+            .unwrap_or_else(|| panic!("[{label}] missing orig line {expect_orig}"));
+        let (_, tr) = align_active_lyrics(&tracks, target.time + 0.05);
+        assert_eq!(
+            tr.as_ref().map(|x| x.text.as_str()),
+            Some(expect_tr),
+            "[{label}] Kugou KRC translation alignment mismatch!"
+        );
+    }
+
+    println!("\n========== 5. 咪咕音乐 LRC+TRC 双语校验 ==========");
+    for kw in ["Love Story Taylor Swift", "Shape of You"] {
+        let hits = engine
+            .registry
+            .search("migu", kw, 1, 2)
+            .await
+            .expect("migu search");
+        if let Some(first) = hits.first() {
+            let tracks = engine
+                .registry
+                .get_media_lyrics(&first.meta)
+                .await
+                .expect("migu lyrics");
+            verify_song(&format!("咪咕 {}", first.title), &tracks, true);
+        }
+    }
+
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("\n========== 五大音乐平台双语歌词全曲回放验证 100% 通过 ==========");
+}

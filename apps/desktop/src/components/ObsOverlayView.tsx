@@ -327,7 +327,8 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
     const lyricNow = nowPlaying?.lyric_now;
     const prevLine = lyricsCfg.show_prev_next ? lyricNow?.prev?.[lyricNow.prev.length - 1]?.text || "" : "";
     const curLine = lyricNow?.now?.text || "";
-    const transLine = lyricsCfg.show_translation ? nowPlaying?.lyric_trans?.text || "" : "";
+    const transLine =
+      lyricsCfg.show_translation && curLine.trim() ? nowPlaying?.lyric_trans?.text || "" : "";
     const nextLine = lyricsCfg.show_prev_next ? lyricNow?.next?.[0]?.text || "" : "";
 
     if (!nowPlaying || (!curLine && !nextLine && !prevLine)) {
@@ -1033,7 +1034,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
             >
               {nowPlaying.lyric_now.now.text || "♪ 间奏中 ♪"}
             </div>
-            {overlay.show_translation && nowPlaying.lyric_trans?.text && (
+            {overlay.show_translation && nowPlaying.lyric_now.now.text.trim() && nowPlaying.lyric_trans?.text && (
               <div className="mt-1 text-slate-200/85" style={{ fontSize: fs(14) }}>
                 {nowPlaying.lyric_trans.text}
               </div>

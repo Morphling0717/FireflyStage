@@ -1,5 +1,8 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{
+    detect_lyric_lang, is_metadata_credit_line, parse_lrc_auto_lang, sanitize_translation_text,
+    LyricLine, Lyrics,
+};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
@@ -411,6 +414,88 @@ fn decode_basic_html_entities(s: &str) -> String {
         .replace("&nbsp;", " ")
         .trim()
         .to_string()
+}
+
+fn parse_kuwo_lrclist(arr: &[serde_json::Value]) -> Vec<Lyrics> {
+    let mut entries: Vec<(f64, String)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let sec: f64 = item["time"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .or_else(|| item["time"].as_f64())
+            .unwrap_or(0.0)
+            .max(0.0);
+        let text = decode_basic_html_entities(item["lineLyric"].as_str().unwrap_or_default());
+        entries.push((sec, text));
+    }
+    if entries.is_empty() {
+        return Vec::new();
+    }
+
+    // Kuwo bilingual lyrics interleave `[orig_0 @ t0, trans_0 @ t1, orig_1 @ t1, trans_1 @ t2, ...]`,
+    // where each translation entry at index `2k+1` carries the NEXT line's timestamp `t_{k+1}`!
+    let is_interleaved_bilingual = if entries.len() >= 4 && entries.len() % 2 == 0 {
+        let pairs = entries.len() / 2 - 1;
+        let mut matched = 0usize;
+        for k in 0..pairs {
+            if (entries[2 * k + 1].0 - entries[2 * k + 2].0).abs() < 0.05 {
+                matched += 1;
+            }
+        }
+        pairs > 0 && matched * 10 >= pairs * 6
+    } else {
+        false
+    };
+
+    if is_interleaved_bilingual {
+        let mut primary_lines = Vec::with_capacity(entries.len() / 2);
+        let mut trans_lines = Vec::new();
+        for k in 0..(entries.len() / 2) {
+            let (orig_time, ref orig_text) = entries[2 * k];
+            primary_lines.push(LyricLine {
+                time: orig_time,
+                text: orig_text.clone(),
+            });
+            let tr = sanitize_translation_text(&entries[2 * k + 1].1);
+            if !tr.is_empty() {
+                trans_lines.push(LyricLine {
+                    time: orig_time,
+                    text: tr,
+                });
+            }
+        }
+        let sung_sample: String = primary_lines
+            .iter()
+            .filter(|l| !is_metadata_credit_line(&l.text))
+            .map(|l| l.text.as_str())
+            .collect();
+        let lang = detect_lyric_lang(&sung_sample);
+        let mut out = vec![Lyrics {
+            lang,
+            lines: primary_lines,
+        }];
+        if !trans_lines.is_empty() {
+            out.push(Lyrics {
+                lang: "trans".to_string(),
+                lines: trans_lines,
+            });
+        }
+        return out;
+    }
+
+    // Standard single-language Kuwo lrclist
+    let mut lrc_lines = Vec::with_capacity(entries.len());
+    for (sec, text) in entries {
+        let m = (sec / 60.0).floor() as u64;
+        let s = sec - (m as f64) * 60.0;
+        lrc_lines.push(format!("[{m:02}:{s:05.2}]{text}"));
+    }
+    let parsed = parse_lrc_auto_lang(&lrc_lines.join("\n"));
+    if parsed.lines.is_empty() {
+        Vec::new()
+    } else {
+        vec![parsed]
+    }
 }
 
 pub struct KuwoProvider {
@@ -1208,23 +1293,10 @@ impl MediaProvider for KuwoProvider {
             }
         };
 
-        let mut lines = Vec::new();
-        if let Some(arr) = json["data"]["lrclist"].as_array() {
-            for item in arr {
-                let sec: f64 = item["time"]
-                    .as_str()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0.0);
-                let text = item["lineLyric"].as_str().unwrap_or_default();
-                let m = (sec / 60.0).floor() as u64;
-                let s = sec - (m as f64) * 60.0;
-                lines.push(format!("[{m:02}:{s:05.2}]{text}"));
-            }
-        }
-        if lines.is_empty() {
+        let Some(arr) = json["data"]["lrclist"].as_array() else {
             return Ok(Vec::new());
-        }
-        Ok(vec![parse_lrc_auto_lang(&lines.join("\n"))])
+        };
+        Ok(parse_kuwo_lrclist(arr))
     }
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
@@ -1520,5 +1592,30 @@ mod tests {
                 .identifier,
             "1082685104"
         );
+    }
+
+    #[test]
+    fn splits_kuwo_shifted_bilingual_lrclist_accurately() {
+        let arr = vec![
+            serde_json::json!({"time": "0.0", "lineLyric": "Lemon - 米津玄師"}),
+            serde_json::json!({"time": "1.54", "lineLyric": "   "}),
+            serde_json::json!({"time": "1.54", "lineLyric": "夢ならば"}),
+            serde_json::json!({"time": "2.88", "lineLyric": "如果只是一场梦"}),
+            serde_json::json!({"time": "2.88", "lineLyric": "どれほどよかったでしょう"}),
+            serde_json::json!({"time": "6.88", "lineLyric": "那该有多好"}),
+        ];
+        let tracks = parse_kuwo_lrclist(&arr);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].lang, "ja");
+        assert_eq!(tracks[0].lines.len(), 3);
+        assert_eq!(tracks[0].lines[1].text, "夢ならば");
+        assert!((tracks[0].lines[1].time - 1.54).abs() < 1e-4);
+        assert_eq!(tracks[1].lang, "trans");
+        assert_eq!(tracks[1].lines.len(), 2);
+        // Translation of 夢ならば MUST be anchored to 1.54s, NOT 2.88s!
+        assert_eq!(tracks[1].lines[0].text, "如果只是一场梦");
+        assert!((tracks[1].lines[0].time - 1.54).abs() < 1e-4);
+        assert_eq!(tracks[1].lines[1].text, "那该有多好");
+        assert!((tracks[1].lines[1].time - 2.88).abs() < 1e-4);
     }
 }

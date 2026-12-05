@@ -1,5 +1,5 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc, parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{parse_lrc, parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
 use crate::providers::qq_qrc::{decode_qrc_hex, normalize_qrc_to_lrc};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
@@ -1648,7 +1648,7 @@ impl MediaProvider for QQMusicProvider {
         }
         if let Some(raw) = resp["data"]["trans"].as_str() {
             if let Some(text) = Self::decode_lyric_field(raw) {
-                let parsed = parse_lrc("trans", &text);
+                let parsed = parse_trans_lrc("trans", &text);
                 if !parsed.lines.is_empty() {
                     out.push(parsed);
                 }
