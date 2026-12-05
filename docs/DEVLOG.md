@@ -272,3 +272,11 @@
     - **独立歌词源（`?widget=lyrics`）**：独立样式（纯透明描边 / 柔光字幕条 + 5 套底板主题）、高亮色与翻译文字色、左/中/右对齐、独立宽度、字号缩放、整体缩放、不透明度、圆角、以及上下句显示 / 双语翻译 / 切换动效开关，不再受点歌板「隐藏内嵌歌词」影响。
 - **OBS 视觉工坊分源调试器（`OverlayStudio.tsx`、`ObsOverlayView.tsx`）**：点击顶部任意 OBS 源卡片或预览切换器，右侧调试器自动切换为对应源的专属面板，并明确提示修改仅作用于当前源（附可选手动「同步点歌板配色」按钮，绝不自动联动）。
 - 新增单元测试 `overlay_board_video_lyrics_configs_are_independent`（Rust 单元测试 **38 / 38 通过，0 警告**），重新打包 Windows x64 安装包。
+
+### 八、修复 B 站视频播放时默认落入「仅音频」导致独立视频源无画面的交互陷阱
+- **实机诊断**：读取运行实例 `/api/snapshot` 定位到：在「搜歌点播」点击 B 站视频「加入队列」时此前硬编码传入 `audio_only`，且在「仅歌自动·视频暂存」下点击「播放视频」按钮也未自动切换至 `video_stage`，导致正在播放的 B 站视频（`BV1fx411A7hz`）实际处于 `effective_mode = "audio_only"`，独立视频源（`?widget=video`）因此保持透明待机。实测代理拉取 `BV1fx411A7hz` 视频流（含 `Range: bytes=0-` 与 `bytes=0-4095`）均返回 `HTTP 206 Partial Content` (`video/mp4`, 有效 `ftyp` 帧头)。
+- **修复落地（`SearchRequestPanel.tsx`、`StageDashboard.tsx`、`ObsOverlayView.tsx`）**：
+  1. 「搜歌点播」中针对 B 站视频结果，「加入视频队列」在全局开启视频时默认以 `video_stage` 入队，并将「播放视频(出画面)」置为高亮主操作、「仅播音频」清晰区分；
+  2. 「舞台总控」待播暂存视频点击「播放视频」时自动确保以 `video_stage` 起播，历史记录中 B 站视频同步提供「重播视频」；
+  3. 正在播放区新增显眼提示与一键切换按钮：若当前 B 站视频处于仅音频模式，直接显示「当前仅播音频 · 点击切到视频画面」可一键开启 OBS 独立视频源画面；
+  4. `ObsOverlayView.tsx` 为 `<video>` 增加 `onCanPlay` 续播触发与普通浏览器 `NotAllowedError` 自动静音回退，提升在 OBS 与外部浏览器预览下的播放稳定性。

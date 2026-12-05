@@ -200,6 +200,17 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
     );
   };
 
+  const playQueuedVideoWithStage = async (item: QueueItem) => {
+    if (
+      item.media.media_kind === "video" &&
+      snapshot.config.global_video_enabled &&
+      item.playback_mode !== "video_stage"
+    ) {
+      await fireflyApi.toggleItemMode(item.id);
+    }
+    await fireflyApi.playQueueItem(item.id);
+  };
+
   const renderQueueRow = (item: QueueItem, idx: number, listKind: "queue" | "idle" | "history") => {
     const badge = providerBadge(item.media.meta.provider);
     const isBili = item.media.media_kind === "video";
@@ -218,7 +229,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
           if (isManualClickable) {
             handleManualAction(item, listKind);
           } else if (isDeferredVideo) {
-            fireflyApi.playQueueItem(item.id);
+            playQueuedVideoWithStage(item);
           }
         }}
         title={
@@ -366,8 +377,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
           ) : isDeferredVideo ? (
             <>
               <button
-                onClick={() => fireflyApi.playQueueItem(item.id)}
-                title="立即在点歌台播放该视频"
+                onClick={() => playQueuedVideoWithStage(item)}
+                title="立即在点歌台与 OBS 独立视频源播放该视频"
                 className="inline-flex items-center gap-1 rounded-lg border border-amber-300/45 bg-amber-400/20 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/30"
               >
                 <Play className="h-3 w-3" /> 播放视频
@@ -491,10 +502,16 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
           )}
           {listKind === "history" && (
             <button
-              onClick={() => fireflyApi.enqueueMedia(item.media, item.playback_mode, false)}
+              onClick={() =>
+                fireflyApi.enqueueMedia(
+                  item.media,
+                  isBili && snapshot.config.global_video_enabled ? "video_stage" : item.playback_mode,
+                  false,
+                )
+              }
               className="rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-xs text-slate-300 hover:border-amber-300/30 hover:text-amber-200"
             >
-              重播
+              {isBili && snapshot.config.global_video_enabled ? "重播视频" : "重播"}
             </button>
           )}
         </div>
@@ -637,11 +654,26 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({ snapshot, onOpen
                     <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300">
                       点播：{np.item.requester.name}
                     </span>
-                    {np.effective_mode === "video_stage" && (
+                    {np.effective_mode === "video_stage" ? (
                       <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/15 px-2 py-0.5 text-[11px] text-sky-200">
-                        <Film className="h-3 w-3" /> OBS 正在输出视频画面
+                        <Film className="h-3 w-3" /> OBS 独立视频源输出中
                       </span>
-                    )}
+                    ) : np.item.media.media_kind === "video" ? (
+                      <button
+                        onClick={async () => {
+                          if (!snapshot.config.global_video_enabled) {
+                            await fireflyApi.setGlobalVideoEnabled(true);
+                          }
+                          if (np.item.playback_mode !== "video_stage") {
+                            await fireflyApi.toggleItemMode(np.item.id);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-amber-300/45 bg-amber-400/15 px-2 py-0.5 text-[11px] font-medium text-amber-200 hover:bg-amber-400/25"
+                        title="当前 B 站视频处于仅音频模式（OBS 视频源不会显示画面），点击立即切到视频出画面"
+                      >
+                        <Film className="h-3 w-3" /> 当前仅播音频 · 点击切到视频画面
+                      </button>
+                    ) : null}
                   </div>
                   <h2 className="mt-2 truncate text-2xl font-bold tracking-tight text-white">
                     {np.item.media.title}

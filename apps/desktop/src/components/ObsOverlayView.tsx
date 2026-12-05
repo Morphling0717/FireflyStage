@@ -167,16 +167,23 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   const shouldRenderVideoPlayer =
     effectiveWidget === "video" || (effectiveWidget === "all" && isVideoStage);
 
-  // Sync play/pause & volume to HTML5 <video>
+  // Sync play/pause & volume to HTML5 <video> with autoplay fallback for browsers blocking unmuted playback
   useEffect(() => {
     const el = videoRef.current;
     if (!el || !shouldRenderVideoPlayer || !isVideoStage || !nowPlaying?.proxy_url) return;
-    el.volume = muted || !audioEnabled ? 0 : Math.max(0, Math.min(1, volume));
-    el.muted = muted || !audioEnabled;
+    const wantMuted = muted || !audioEnabled;
+    el.volume = wantMuted ? 0 : Math.max(0, Math.min(1, volume));
+    el.muted = wantMuted;
     if (status === "paused") {
       el.pause();
     } else if (status === "playing") {
-      el.play().catch(() => {});
+      el.play().catch((err) => {
+        // In regular Chrome/Edge preview tabs, unmuted autoplay may be blocked; retry muted so video still plays!
+        if (!el.muted && err && String(err.name) === "NotAllowedError") {
+          el.muted = true;
+          el.play().catch(() => {});
+        }
+      });
     }
   }, [status, volume, muted, audioEnabled, shouldRenderVideoPlayer, isVideoStage, nowPlaying?.proxy_url]);
 
@@ -447,6 +454,18 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               className={`w-full bg-black object-contain ${
                 isFullscreen ? "h-full" : isPip ? "aspect-video" : "aspect-video"
               }`}
+              onCanPlay={(e) => {
+                if (status !== "playing") return;
+                const v = e.currentTarget;
+                if (v.paused) {
+                  v.play().catch((err) => {
+                    if (!v.muted && err && String(err.name) === "NotAllowedError") {
+                      v.muted = true;
+                      v.play().catch(() => {});
+                    }
+                  });
+                }
+              }}
               onTimeUpdate={(e) => {
                 if (!isLiveObs || !onVideoProgress) return;
                 const now = performance.now();

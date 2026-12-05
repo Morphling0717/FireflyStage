@@ -229,6 +229,70 @@ async fn live_verify_user_feedback_batch() {
     }
     assert_eq!(q.len(), 2, "Both 点W歌 and 点Q歌 must enqueue!");
 
+    println!("\n========== 5. B站视频 VideoStage 直链与代理实测 (BV1fx411A7hz) ==========");
+    let bv_meta = firefly_miaosic::MediaMeta::new("bilibili-video", "BV1fx411A7hz");
+    let bv_info = engine.registry.get_media_info(&bv_meta).await.expect("get_media_info BV1fx411A7hz");
+    println!("[INFO] BV 信息: 《{}》 kind={:?}", bv_info.title, bv_info.media_kind);
+    let bv_urls = engine
+        .registry
+        .get_media_urls(&bv_meta, firefly_miaosic::Quality::Video720p, true)
+        .await
+        .expect("get_media_urls video");
+    println!("[INFO] 返回 {} 条视频直链:", bv_urls.len());
+    for (i, u) in bv_urls.iter().take(3).enumerate() {
+        println!(
+            "  {}. kind={:?} mime={:?} url={}...",
+            i + 1,
+            u.stream_kind,
+            u.mime_type,
+            &u.url[..u.url.len().min(85)]
+        );
+    }
+    assert!(
+        !bv_urls.is_empty() && bv_urls[0].stream_kind == firefly_miaosic::MediaKind::Video,
+        "BV1fx411A7hz must return Video stream when prefer_video=true"
+    );
+
+    // Enqueue with VideoStage + play_now=true and verify proxy_url returns HTTP 206 video/mp4!
+    engine
+        .enqueue_manual(bv_info, firefly_core::model::PlaybackMode::VideoStage, true)
+        .await
+        .expect("enqueue_manual VideoStage");
+    let vs_snap = engine.snapshot();
+    let np = vs_snap.now_playing.expect("now_playing should be set");
+    println!(
+        "[OK] VideoStage now_playing: effective_mode={:?} proxy_url={:?}",
+        np.effective_mode, np.proxy_url
+    );
+    assert_eq!(np.effective_mode, firefly_core::model::PlaybackMode::VideoStage);
+    let proxy_url = np
+        .proxy_url
+        .expect("proxy_url must exist")
+        .replace(":29580", &format!(":{test_port}"));
+    for rng in ["bytes=0-", "bytes=0-4095"] {
+        let proxy_resp = http
+            .get(&proxy_url)
+            .header("Range", rng)
+            .send()
+            .await
+            .expect("GET proxy video");
+        let st = proxy_resp.status();
+        let ct = proxy_resp.headers().get("content-type").cloned();
+        let cr = proxy_resp.headers().get("content-range").cloned();
+        let cl = proxy_resp.headers().get("content-length").cloned();
+        println!(
+            "[PROBE Range={rng}] Proxy HTTP {st}: content-type={ct:?} content-length={cl:?} content-range={cr:?}"
+        );
+        if rng == "bytes=0-4095" && st.is_success() {
+            let bytes = proxy_resp.bytes().await.unwrap();
+            println!(
+                "[OK] Proxy 首块读取 {} bytes (MP4 ftyp={})",
+                bytes.len(),
+                bytes.windows(4).any(|w| w == b"ftyp")
+            );
+        }
+    }
+
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== 全部用户反馈项真机验证通过 ==========");

@@ -230,17 +230,40 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
                     </div>
                     <div className="mt-2 flex flex-wrap gap-1.5">
                       <button
-                        onClick={() => fireflyApi.enqueueMedia(item, "audio_only", false)}
+                        onClick={() =>
+                          fireflyApi.enqueueMedia(
+                            item,
+                            isVideo && snapshot.config.global_video_enabled ? "video_stage" : "audio_only",
+                            false,
+                          )
+                        }
                         className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-slate-200 hover:border-amber-300/35 hover:text-amber-200"
                       >
-                        <Plus className="h-3 w-3" /> 加入队列
+                        <Plus className="h-3 w-3" /> {isVideo ? "加入视频队列" : "加入队列"}
                       </button>
-                      <button
-                        onClick={() => fireflyApi.enqueueMedia(item, "audio_only", true)}
-                        className="inline-flex items-center gap-1 rounded-lg bg-amber-400/20 border border-amber-300/30 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/30"
-                      >
-                        <Play className="h-3 w-3" /> 播音频
-                      </button>
+                      {isVideo ? (
+                        <>
+                          <button
+                            onClick={() => fireflyApi.enqueueMedia(item, "video_stage", true)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-sky-400/40 bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30"
+                          >
+                            <Film className="h-3 w-3" /> 播放视频(出画面)
+                          </button>
+                          <button
+                            onClick={() => fireflyApi.enqueueMedia(item, "audio_only", true)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-amber-300/30 bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/25"
+                          >
+                            <Play className="h-3 w-3" /> 仅播音频
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          onClick={() => fireflyApi.enqueueMedia(item, "audio_only", true)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-300/30 bg-amber-400/20 px-2.5 py-1 text-[11px] font-medium text-amber-200 hover:bg-amber-400/30"
+                        >
+                          <Play className="h-3 w-3" /> 立即播放
+                        </button>
+                      )}
                       <button
                         onClick={() => fireflyApi.addMediaToPlaylist(snapshot.active_playlist_id, item)}
                         className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-slate-300 hover:border-emerald-400/35 hover:text-emerald-200"
@@ -248,14 +271,6 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
                       >
                         <BookmarkPlus className="h-3 w-3" /> 收藏
                       </button>
-                      {isVideo && (
-                        <button
-                          onClick={() => fireflyApi.enqueueMedia(item, "video_stage", true)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-sky-400/35 bg-sky-500/20 px-2.5 py-1 text-[11px] font-medium text-sky-200 hover:bg-sky-500/30"
-                        >
-                          <Film className="h-3 w-3" /> 点视频出画面
-                        </button>
-                      )}
                     </div>
                   </div>
                 </div>
