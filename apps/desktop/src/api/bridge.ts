@@ -376,12 +376,24 @@ export const fireflyApi = {
     guardLevel: number,
     text: string,
     scPriceCny?: number | null,
+    extra?: {
+      uid?: string | null;
+      isAnchor?: boolean;
+      medalName?: string | null;
+      medalLevel?: number | null;
+      medalLighted?: boolean;
+    },
   ): Promise<void> {
     if (isTauriRuntime()) {
       return invoke("inject_mock_danmaku", {
         username,
+        uid: extra?.uid ?? null,
+        isAnchor: extra?.isAnchor ?? false,
         isAdmin,
         guardLevel,
+        medalName: extra?.medalName ?? null,
+        medalLevel: extra?.medalLevel ?? null,
+        medalLighted: extra?.medalLighted ?? null,
         text,
         scPriceCny: scPriceCny ?? null,
       });
@@ -390,8 +402,13 @@ export const fireflyApi = {
       method: "POST",
       body: JSON.stringify({
         username,
+        uid: extra?.uid ?? null,
+        is_anchor: extra?.isAnchor ?? false,
         is_admin: isAdmin,
         guard_level: guardLevel,
+        medal_name: extra?.medalName ?? null,
+        medal_level: extra?.medalLevel ?? null,
+        medal_lighted: extra?.medalLighted ?? null,
         text,
         sc_price_cny: scPriceCny ?? null,
       }),

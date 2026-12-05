@@ -29,8 +29,10 @@ pub fn evaluate_volume_command_with_privilege(
         return VolumeDecision::Ignored;
     }
 
-    let permitted =
-        is_privileged || (cfg.allow_admin && user.is_admin) || (cfg.allow_guard && user.is_guard());
+    let permitted = is_privileged
+        || user.is_host_or_anchor()
+        || (cfg.allow_admin && user.is_admin)
+        || (cfg.allow_guard && user.is_guard());
     if !permitted {
         return VolumeDecision::Ignored;
     }
@@ -111,6 +113,7 @@ mod tests {
         let admin = LiveUser {
             uid: "1".into(),
             name: "房管A".into(),
+            is_anchor: false,
             is_admin: true,
             guard_level: 0,
             medal: None,
@@ -118,6 +121,7 @@ mod tests {
         let viewer = LiveUser {
             uid: "2".into(),
             name: "普通观众".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,

@@ -199,6 +199,7 @@ async fn live_verify_user_feedback_batch() {
     let user = LiveUser {
         uid: "test_ci_1".into(),
         name: "测试大小写".into(),
+        is_anchor: false,
         is_admin: true,
         guard_level: 3,
         medal: None,

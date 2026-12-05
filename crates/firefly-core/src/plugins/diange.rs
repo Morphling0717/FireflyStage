@@ -119,6 +119,9 @@ pub fn parse_request_command_with_privilege(
 
 /// Validate viewer permission against DiangeConfig.
 pub fn check_permission(cfg: &DiangeConfig, user: &LiveUser) -> Result<(), String> {
+    if user.is_host_or_anchor() {
+        return Ok(());
+    }
     let mut allowed = cfg.allow_everyone;
     if cfg.allow_guard && user.is_guard() {
         allowed = true;
@@ -132,6 +135,8 @@ pub fn check_permission(cfg: &DiangeConfig, user: &LiveUser) -> Result<(), Strin
                 allowed = true;
             }
         }
+    } else if cfg.medal_min_level > 0 && user.has_lighted_fan_medal("", cfg.medal_min_level) {
+        allowed = true;
     }
     if allowed {
         Ok(())
@@ -203,7 +208,7 @@ pub fn check_pre_search_limits_with_sc(
 
     let user_key = user_tracking_key(user);
 
-    if cfg.user_max > 0 && !user.is_admin {
+    if cfg.user_max > 0 && !user.is_admin && !user.is_host_or_anchor() {
         let count = queue
             .iter()
             .filter(|q| !q.is_idle && user_tracking_key(&q.requester) == user_key)
@@ -213,7 +218,7 @@ pub fn check_pre_search_limits_with_sc(
         }
     }
 
-    if cfg.cooldown_secs > 0 && !user.is_admin {
+    if cfg.cooldown_secs > 0 && !user.is_admin && !user.is_host_or_anchor() {
         if let Some(&last_ts) = cooldowns.get(&user_key) {
             let elapsed = now_secs - last_ts;
             if elapsed < cfg.cooldown_secs as i64 {
@@ -306,18 +311,43 @@ pub fn compute_priority_full(
     is_privileged: bool,
     sc_price_cny: Option<u64>,
 ) -> RequestPriority {
-    if user.uid == "host" || is_privileged {
-        RequestPriority::Host
-    } else if is_qualifying_sc(cfg, sc_price_cny) {
-        RequestPriority::Gift
-    } else if cfg.guard_priority_insert && user.is_guard() {
-        RequestPriority::Guard
-    } else {
-        RequestPriority::Normal
+    // 1. 开发者 (disclosed privileged UID when enabled)
+    if is_privileged {
+        return RequestPriority::Developer;
     }
+    // 2. 主播 (desktop host or live room owner)
+    if user.is_host_or_anchor() {
+        return RequestPriority::Host;
+    }
+    // 3. SC 醒目留言付费插队
+    if is_qualifying_sc(cfg, sc_price_cny) {
+        return RequestPriority::Gift;
+    }
+    // When identity tier priority insert is disabled, all non-SC viewer requests stay FIFO
+    if !cfg.guard_priority_insert {
+        return RequestPriority::Normal;
+    }
+    // 4. 房管
+    if user.is_admin {
+        return RequestPriority::Admin;
+    }
+    // 5. 总督 > 6. 提督 > 7. 舰长 (Bilibili guard_level: 1=总督, 2=提督, 3=舰长)
+    match user.guard_level {
+        1 => return RequestPriority::Governor,
+        2 => return RequestPriority::Admiral,
+        3 => return RequestPriority::Captain,
+        _ => {}
+    }
+    // 8. 粉丝团灯牌粉丝（本直播间已点亮粉丝牌，或匹配主播配置的粉丝牌）
+    if user.has_lighted_fan_medal(&cfg.medal_name, cfg.medal_min_level) {
+        return RequestPriority::Medal;
+    }
+    // 9. 无粉丝牌用户
+    RequestPriority::Normal
 }
 
-/// Insert a queue item preserving priority bands (`Host > Gift(SC) > Guard > Normal`).
+/// Insert a queue item preserving full tiered priority bands:
+/// `Developer > Host > Gift(SC) > Admin > Governor > Admiral > Captain > Medal > Normal`.
 /// Within the `Gift(SC)` band, higher SC amounts jump ahead of lower SC amounts when `sc_sort_by_price` is true;
 /// equal priority & equal SC amount stay strictly FIFO.
 pub fn insert_with_priority(queue: &mut Vec<QueueItem>, item: QueueItem) -> usize {
@@ -456,6 +486,7 @@ mod tests {
         let u_a = LiveUser {
             uid: "0".into(),
             name: "张***".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -463,6 +494,7 @@ mod tests {
         let u_b = LiveUser {
             uid: "0".into(),
             name: "李***".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -499,8 +531,8 @@ mod tests {
 
         insert_with_priority(&mut queue, make_item("normal1", RequestPriority::Normal));
         insert_with_priority(&mut queue, make_item("normal2", RequestPriority::Normal));
-        insert_with_priority(&mut queue, make_item("guard1", RequestPriority::Guard));
-        insert_with_priority(&mut queue, make_item("guard2", RequestPriority::Guard));
+        insert_with_priority(&mut queue, make_item("guard1", RequestPriority::Captain));
+        insert_with_priority(&mut queue, make_item("guard2", RequestPriority::Captain));
 
         let titles: Vec<&str> = queue.iter().map(|i| i.media.title.as_str()).collect();
         assert_eq!(titles, vec!["guard1", "guard2", "normal1", "normal2"]);
@@ -512,6 +544,7 @@ mod tests {
         let normal_user = LiveUser {
             uid: "100".into(),
             name: "普通观众".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -548,7 +581,7 @@ mod tests {
 
         let mut queue = Vec::new();
         insert_with_priority_and_sc(&mut queue, make("normal", RequestPriority::Normal, None), true);
-        insert_with_priority_and_sc(&mut queue, make("guard", RequestPriority::Guard, None), true);
+        insert_with_priority_and_sc(&mut queue, make("guard", RequestPriority::Captain, None), true);
         insert_with_priority_and_sc(&mut queue, make("sc30_a", RequestPriority::Gift, Some(30)), true);
         insert_with_priority_and_sc(&mut queue, make("sc100", RequestPriority::Gift, Some(100)), true);
         insert_with_priority_and_sc(&mut queue, make("sc30_b", RequestPriority::Gift, Some(30)), true);
@@ -556,5 +589,168 @@ mod tests {
 
         let titles: Vec<&str> = queue.iter().map(|i| i.media.title.as_str()).collect();
         assert_eq!(titles, vec!["host", "sc100", "sc30_a", "sc30_b", "guard", "normal"]);
+    }
+
+    #[test]
+    fn full_eight_tier_priority_hierarchy_and_legacy_guard_alias() {
+        use firefly_liveroom::FanMedal;
+
+        // Legacy persisted `"guard"` JSON must deserialize seamlessly as `Captain`
+        let legacy: RequestPriority = serde_json::from_str("\"guard\"").unwrap();
+        assert_eq!(legacy, RequestPriority::Captain);
+
+        let cfg = DiangeConfig::default();
+
+        let dev_user = LiveUser {
+            uid: "8628183".into(),
+            name: "开发者".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        let anchor_user = LiveUser {
+            uid: "10".into(),
+            name: "主播".into(),
+            is_anchor: true,
+            is_admin: true,
+            guard_level: 0,
+            medal: None,
+        };
+        let admin_user = LiveUser {
+            uid: "11".into(),
+            name: "房管".into(),
+            is_anchor: false,
+            is_admin: true,
+            guard_level: 3, // Even if also a captain, Admin tier wins
+            medal: Some(FanMedal::current_room("萤火", 20)),
+        };
+        let gov_user = LiveUser {
+            uid: "12".into(),
+            name: "总督".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 1,
+            medal: Some(FanMedal::current_room("萤火", 25)),
+        };
+        let adm_user = LiveUser {
+            uid: "13".into(),
+            name: "提督".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 2,
+            medal: Some(FanMedal::current_room("萤火", 18)),
+        };
+        let cap_user = LiveUser {
+            uid: "14".into(),
+            name: "舰长".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 3,
+            medal: Some(FanMedal::current_room("萤火", 12)),
+        };
+        let medal_user = LiveUser {
+            uid: "15".into(),
+            name: "灯牌粉".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: Some(FanMedal::current_room("萤火", 6)),
+        };
+        let grey_medal_user = LiveUser {
+            uid: "16".into(),
+            name: "灰牌粉".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: Some(FanMedal {
+                name: "萤火".into(),
+                level: 10,
+                is_lighted: false,
+                is_current_room: true,
+                room_id: Some(100),
+                anchor_uid: Some(10),
+            }),
+        };
+        let other_room_medal_user = LiveUser {
+            uid: "17".into(),
+            name: "别家粉".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: Some(FanMedal {
+                name: "别家牌".into(),
+                level: 25,
+                is_lighted: true,
+                is_current_room: false,
+                room_id: Some(999),
+                anchor_uid: Some(999),
+            }),
+        };
+        let normal_user = LiveUser {
+            uid: "18".into(),
+            name: "无牌观众".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+
+        assert_eq!(compute_priority_full(&cfg, &dev_user, true, None), RequestPriority::Developer);
+        assert_eq!(compute_priority_full(&cfg, &anchor_user, false, None), RequestPriority::Host);
+        assert_eq!(compute_priority_full(&cfg, &admin_user, false, None), RequestPriority::Admin);
+        assert_eq!(compute_priority_full(&cfg, &gov_user, false, None), RequestPriority::Governor);
+        assert_eq!(compute_priority_full(&cfg, &adm_user, false, None), RequestPriority::Admiral);
+        assert_eq!(compute_priority_full(&cfg, &cap_user, false, None), RequestPriority::Captain);
+        assert_eq!(compute_priority_full(&cfg, &medal_user, false, None), RequestPriority::Medal);
+        assert_eq!(compute_priority_full(&cfg, &grey_medal_user, false, None), RequestPriority::Normal);
+        assert_eq!(compute_priority_full(&cfg, &other_room_medal_user, false, None), RequestPriority::Normal);
+        assert_eq!(compute_priority_full(&cfg, &normal_user, false, None), RequestPriority::Normal);
+
+        // Insert in reverse order (lowest -> highest) and verify strict ordering + FIFO on ties
+        let make_for = |title: &str, user: &LiveUser, priv_flag: bool, sc: Option<u64>| {
+            let prio = compute_priority_full(&cfg, user, priv_flag, sc);
+            let mut q = QueueItem::new(
+                MediaInfo {
+                    title: title.into(),
+                    artist: "A".into(),
+                    artists: vec!["A".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(180),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new("netease", title),
+                },
+                user.clone(),
+                PlaybackMode::AudioOnly,
+                prio,
+                false,
+            );
+            q.sc_price_cny = sc;
+            q
+        };
+
+        let mut queue = Vec::new();
+        insert_with_priority_and_sc(&mut queue, make_for("无牌1", &normal_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("灰牌", &grey_medal_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("别家牌", &other_room_medal_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("灯牌1", &medal_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("灯牌2", &medal_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("舰长", &cap_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("提督", &adm_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("总督", &gov_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("房管", &admin_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("SC50", &normal_user, false, Some(50)), true);
+        insert_with_priority_and_sc(&mut queue, make_for("主播", &anchor_user, false, None), true);
+        insert_with_priority_and_sc(&mut queue, make_for("开发者", &dev_user, true, None), true);
+
+        let titles: Vec<&str> = queue.iter().map(|i| i.media.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "开发者", "主播", "SC50", "房管", "总督", "提督", "舰长", "灯牌1", "灯牌2",
+                "无牌1", "灰牌", "别家牌"
+            ]
+        );
     }
 }

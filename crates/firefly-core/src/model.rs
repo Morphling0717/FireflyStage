@@ -16,11 +16,42 @@ pub enum PlaybackMode {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum RequestPriority {
+    /// 无粉丝牌用户
     #[default]
     Normal = 0,
-    Guard = 10,
-    Gift = 20,
-    Host = 30,
+    /// 粉丝团灯牌粉丝（本直播间已点亮粉丝牌）
+    Medal = 10,
+    /// 舰长（兼容旧版序列化值 `"guard"`）
+    #[serde(alias = "guard")]
+    Captain = 20,
+    /// 提督
+    Admiral = 30,
+    /// 总督
+    Governor = 40,
+    /// 房管
+    Admin = 50,
+    /// SC 醒目留言付费插队
+    Gift = 60,
+    /// 主播
+    Host = 70,
+    /// 开发者
+    Developer = 80,
+}
+
+impl RequestPriority {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Developer => "开发者",
+            Self::Host => "主播",
+            Self::Gift => "SC 插队",
+            Self::Admin => "房管",
+            Self::Governor => "总督",
+            Self::Admiral => "提督",
+            Self::Captain => "舰长",
+            Self::Medal => "灯牌粉丝",
+            Self::Normal => "普通观众",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

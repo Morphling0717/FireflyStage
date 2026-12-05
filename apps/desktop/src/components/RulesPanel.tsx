@@ -229,7 +229,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
             {[
               {
-                label: "舰长/大航海点播自动插队",
+                label: "启用点歌优先权分级插队（房管/总督/提督/舰长/灯牌自动排位）",
                 checked: cfg.diange.guard_priority_insert,
                 onChange: (v: boolean) =>
                   patchConfig({ ...cfg, diange: { ...cfg.diange, guard_priority_insert: v } }),
@@ -303,6 +303,49 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ))}
           </div>
 
+          {/* 8-Tier Priority Hierarchy Overview */}
+          <div className="space-y-2.5 rounded-2xl border border-violet-400/25 bg-gradient-to-br from-violet-500/[0.08] via-sky-500/[0.04] to-transparent p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-violet-100">
+                👑 点歌优先权分级梯队
+              </div>
+              <span
+                className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                  cfg.diange.guard_priority_insert
+                    ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200"
+                    : "border-white/10 bg-white/5 text-slate-400"
+                }`}
+              >
+                {cfg.diange.guard_priority_insert ? "分级插队已生效" : "分级插队已关闭（观众均按先后顺序）"}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              {[
+                { label: "开发者", cls: "border-violet-300/50 bg-violet-500/25 text-violet-100" },
+                { label: "主播", cls: "border-amber-300/50 bg-amber-500/25 text-amber-100" },
+                ...(cfg.diange.sc_priority_insert !== false
+                  ? [{ label: `SC ¥${cfg.diange.sc_min_price_cny ?? 30}+`, cls: "border-amber-300/55 bg-orange-500/25 text-amber-100" }]
+                  : []),
+                { label: "房管", cls: "border-sky-400/45 bg-sky-500/20 text-sky-100" },
+                { label: "总督", cls: "border-rose-400/50 bg-rose-500/25 text-rose-100" },
+                { label: "提督", cls: "border-fuchsia-400/45 bg-fuchsia-500/20 text-fuchsia-100" },
+                { label: "舰长", cls: "border-pink-400/40 bg-pink-500/20 text-pink-200" },
+                { label: "粉丝团灯牌粉丝", cls: "border-emerald-400/40 bg-emerald-500/20 text-emerald-200" },
+                { label: "无粉丝牌用户", cls: "border-white/15 bg-white/5 text-slate-300" },
+              ].map((tier, idx, arr) => (
+                <React.Fragment key={tier.label}>
+                  <span className={`rounded-lg border px-2 py-0.5 font-medium ${tier.cls}`}>
+                    {tier.label}
+                  </span>
+                  {idx < arr.length - 1 && <span className="font-bold text-slate-500">＞</span>}
+                </React.Fragment>
+              ))}
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              高优先级自动排在低优先级之前，同等级内严格按先来后到排队；「粉丝团灯牌粉丝」自动识别本直播间已点亮的粉丝牌（佩戴其他主播牌子或灰牌视作无粉丝牌）。
+            </p>
+          </div>
+
           {/* SC SuperChat Priority Jump Section */}
           <div className="space-y-3 rounded-2xl border border-amber-400/25 bg-gradient-to-br from-amber-500/[0.08] via-orange-500/[0.04] to-transparent p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -310,7 +353,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
                   <span>✨ SC 醒目留言点歌插队</span>
                   <span className="rounded-full border border-amber-300/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
-                    优先级高于舰长与普通观众
+                    高于房管/大航海/粉丝团（低于开发者与主播）
                   </span>
                 </div>
                 <p className="mt-0.5 text-[11px] text-slate-400">

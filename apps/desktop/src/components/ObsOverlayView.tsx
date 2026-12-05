@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Disc3, Film, Music2, User } from "lucide-react";
 import {
   formatTime,
+  getPriorityBadge,
   providerBadge,
   resolveLyricsWidget,
   resolveVideoWidget,
@@ -655,14 +656,21 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                         {nowPlaying.item.requester.name}
                       </span>
                     )}
-                    {nowPlaying.item.priority === "gift" && (
-                      <span
-                        className="inline-flex items-center gap-1 rounded-full border border-amber-300/60 bg-amber-500/30 px-2.5 py-0.5 font-semibold text-amber-100"
-                        style={{ fontSize: vFs(11) }}
-                      >
-                        {nowPlaying.item.sc_price_cny ? `SC ¥${nowPlaying.item.sc_price_cny}` : "SC 插队"}
-                      </span>
-                    )}
+                    {(() => {
+                      const prioBadge = getPriorityBadge(
+                        nowPlaying.item.priority,
+                        nowPlaying.item.sc_price_cny,
+                      );
+                      if (!prioBadge) return null;
+                      return (
+                        <span
+                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 ${prioBadge.className}`}
+                          style={{ fontSize: vFs(11) }}
+                        >
+                          {prioBadge.shortLabel}
+                        </span>
+                      );
+                    })()}
                   </div>
                   <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: vFs(18) }}>
                     {nowPlaying.item.media.title}
@@ -986,22 +994,21 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     <Film className="h-3 w-3" /> 独立视频源播放中
                   </span>
                 )}
-                {nowPlaying.item.priority === "gift" && (
-                  <span
-                    className="shrink-0 rounded-md border border-amber-300/55 bg-gradient-to-r from-amber-500/35 to-orange-500/30 px-2 py-0.5 font-semibold text-amber-100"
-                    style={{ fontSize: fs(11) }}
-                  >
-                    {nowPlaying.item.sc_price_cny ? `SC ¥${nowPlaying.item.sc_price_cny} 插队` : "SC 插队"}
-                  </span>
-                )}
-                {nowPlaying.item.requester.guard_level > 0 && (
-                  <span
-                    className="shrink-0 rounded-md border border-pink-400/35 bg-pink-500/20 px-2 py-0.5 font-medium text-pink-200"
-                    style={{ fontSize: fs(11) }}
-                  >
-                    舰长
-                  </span>
-                )}
+                {(() => {
+                  const prioBadge = getPriorityBadge(
+                    nowPlaying.item.priority,
+                    nowPlaying.item.sc_price_cny,
+                  );
+                  if (!prioBadge) return null;
+                  return (
+                    <span
+                      className={`shrink-0 rounded-md border px-2 py-0.5 ${prioBadge.className}`}
+                      style={{ fontSize: fs(11) }}
+                    >
+                      {prioBadge.label}
+                    </span>
+                  );
+                })()}
                 {overlay.show_requester && (
                   <span className="truncate text-slate-300" style={{ fontSize: fs(12) }}>
                     点播：{nowPlaying.item.requester.name}
@@ -1099,14 +1106,18 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               {item.playback_mode === "video_stage" && (
                 <Film className="h-4 w-4 shrink-0 text-sky-400" />
               )}
-              {item.priority === "gift" && (
-                <span
-                  className="shrink-0 rounded border border-amber-300/55 bg-amber-500/25 px-1.5 py-0.5 font-mono font-semibold text-amber-100"
-                  style={{ fontSize: fs(10) }}
-                >
-                  {item.sc_price_cny ? `SC ¥${item.sc_price_cny}` : "SC"}
-                </span>
-              )}
+              {(() => {
+                const prioBadge = getPriorityBadge(item.priority, item.sc_price_cny);
+                if (!prioBadge) return null;
+                return (
+                  <span
+                    className={`shrink-0 rounded border px-1.5 py-0.5 ${prioBadge.className}`}
+                    style={{ fontSize: fs(10) }}
+                  >
+                    {prioBadge.shortLabel}
+                  </span>
+                );
+              })()}
               <span className="truncate font-medium text-white">{item.media.title}</span>
               <span
                 className="ml-auto max-w-[120px] shrink-0 truncate text-slate-300/85"

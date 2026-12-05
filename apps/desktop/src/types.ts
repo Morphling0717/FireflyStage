@@ -1,6 +1,106 @@
 export type MediaKind = "audio" | "video";
 export type PlaybackMode = "audio_only" | "video_stage";
-export type RequestPriority = "normal" | "guard" | "gift" | "host";
+export type RequestPriority =
+  | "normal"
+  | "medal"
+  | "captain"
+  | "guard"
+  | "admiral"
+  | "governor"
+  | "admin"
+  | "gift"
+  | "host"
+  | "developer";
+
+export interface PriorityBadgeMeta {
+  label: string;
+  shortLabel: string;
+  className: string;
+}
+
+export function getPriorityBadge(
+  priority: RequestPriority | string | undefined,
+  scPriceCny?: number | null,
+): PriorityBadgeMeta | null {
+  switch (priority) {
+    case "developer":
+      return {
+        label: "开发者优先",
+        shortLabel: "开发者",
+        className:
+          "border-violet-300/55 bg-gradient-to-r from-violet-500/35 to-fuchsia-500/30 font-semibold text-violet-100",
+      };
+    case "host":
+      return {
+        label: "主播优先",
+        shortLabel: "主播",
+        className: "border-amber-300/50 bg-amber-500/25 font-semibold text-amber-100",
+      };
+    case "gift":
+      return {
+        label: scPriceCny ? `SC ¥${scPriceCny} 插队` : "SC 插队",
+        shortLabel: scPriceCny ? `SC ¥${scPriceCny}` : "SC",
+        className:
+          "border-amber-300/55 bg-gradient-to-r from-amber-500/35 to-orange-500/30 font-semibold text-amber-100",
+      };
+    case "admin":
+      return {
+        label: "房管优先",
+        shortLabel: "房管",
+        className: "border-sky-400/45 bg-sky-500/25 font-medium text-sky-100",
+      };
+    case "governor":
+      return {
+        label: "总督优先",
+        shortLabel: "总督",
+        className:
+          "border-rose-400/55 bg-gradient-to-r from-rose-500/35 to-amber-500/25 font-semibold text-rose-100",
+      };
+    case "admiral":
+      return {
+        label: "提督优先",
+        shortLabel: "提督",
+        className: "border-fuchsia-400/45 bg-fuchsia-500/25 font-medium text-fuchsia-100",
+      };
+    case "captain":
+    case "guard":
+      return {
+        label: "舰长优先",
+        shortLabel: "舰长",
+        className: "border-pink-400/40 bg-pink-500/20 font-medium text-pink-200",
+      };
+    case "medal":
+      return {
+        label: "灯牌优先",
+        shortLabel: "灯牌",
+        className: "border-emerald-400/40 bg-emerald-500/20 font-medium text-emerald-200",
+      };
+    default:
+      return null;
+  }
+}
+
+export function getGuardBadge(guardLevel: number): { label: string; className: string } | null {
+  if (guardLevel === 1) {
+    return {
+      label: "总督",
+      className: "border-rose-400/50 bg-rose-500/25 text-rose-100",
+    };
+  }
+  if (guardLevel === 2) {
+    return {
+      label: "提督",
+      className: "border-fuchsia-400/45 bg-fuchsia-500/25 text-fuchsia-100",
+    };
+  }
+  if (guardLevel === 3) {
+    return {
+      label: "舰长",
+      className: "border-pink-400/40 bg-pink-500/20 text-pink-200",
+    };
+  }
+  return null;
+}
 export type PlayerStatus = "idle" | "loading" | "playing" | "paused" | "error";
 export type ConnectionState = "disconnected" | "connecting" | "connected" | "reconnecting";
 export type BlacklistKind = "keyword" | "title" | "user_uid" | "bvid";
@@ -135,11 +235,16 @@ export interface LyricContext {
 export interface FanMedal {
   name: string;
   level: number;
+  is_lighted?: boolean;
+  is_current_room?: boolean;
+  room_id?: number | null;
+  anchor_uid?: number | null;
 }
 
 export interface LiveUser {
   uid: string;
   name: string;
+  is_anchor?: boolean;
   is_admin: boolean;
   guard_level: number;
   medal?: FanMedal | null;

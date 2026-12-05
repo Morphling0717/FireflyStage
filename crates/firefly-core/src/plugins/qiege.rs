@@ -48,6 +48,12 @@ pub fn evaluate_skip_command_with_privilege(
         };
     }
 
+    if user.is_host_or_anchor() {
+        return SkipDecision::SkipNow {
+            reason: format!("主播 {} 执行切歌", user.name),
+        };
+    }
+
     if cfg.allow_admin && user.is_admin {
         return SkipDecision::SkipNow {
             reason: format!("房管 {} 执行切歌", user.name),
@@ -101,6 +107,7 @@ mod tests {
         let u1 = LiveUser {
             uid: "1".into(),
             name: "观众A".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -108,6 +115,7 @@ mod tests {
         let u2 = LiveUser {
             uid: "2".into(),
             name: "观众B".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -115,6 +123,7 @@ mod tests {
         let u3 = LiveUser {
             uid: "3".into(),
             name: "观众C".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,

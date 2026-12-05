@@ -38,6 +38,8 @@ import {
   extractBilibiliVideoUrl,
   formatTime,
   getAutoPlayMode,
+  getGuardBadge,
+  getPriorityBadge,
   providerBadge,
   type AudioDeviceInfo,
   type AutoPlayMode,
@@ -93,7 +95,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
 }) => {
   const [listTab, setListTab] = useState<"queue" | "idle" | "history">("queue");
   const [mockUser, setMockUser] = useState("萤火测试观众");
-  const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin" | "sc">("normal");
+  const [mockRole, setMockRole] = useState<
+    "normal" | "medal" | "captain" | "admiral" | "governor" | "admin" | "anchor" | "developer" | "sc"
+  >("normal");
   const [mockScPrice, setMockScPrice] = useState(50);
   const [mockText, setMockText] = useState("点歌 夜曲");
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
@@ -254,12 +258,38 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
         : mockRole === "sc"
         ? Math.max(1, Number(mockScPrice) || 30)
         : null;
+    const isAnchor = mockRole === "anchor";
+    const isAdmin = mockRole === "admin" || isAnchor;
+    const guardLevel =
+      mockRole === "governor"
+        ? 1
+        : mockRole === "admiral"
+        ? 2
+        : mockRole === "captain"
+        ? 3
+        : 0;
+    const uid = mockRole === "developer" ? "8628183" : undefined;
+    const medalName =
+      mockRole === "medal"
+        ? snapshot.config.diange.medal_name.trim() || "粉丝团"
+        : undefined;
+    const medalLevel =
+      mockRole === "medal"
+        ? Math.max(1, snapshot.config.diange.medal_min_level || 12)
+        : undefined;
     await fireflyApi.injectMockDanmaku(
       mockUser || "测试观众",
-      mockRole === "admin",
-      mockRole === "guard" ? 3 : 0,
+      isAdmin,
+      guardLevel,
       text,
       scPrice,
+      {
+        uid,
+        isAnchor,
+        medalName,
+        medalLevel,
+        medalLighted: mockRole === "medal" ? true : undefined,
+      },
     );
   };
 
@@ -373,16 +403,15 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 暂存待看
               </span>
             )}
-            {item.priority === "gift" && (
-              <span className="shrink-0 rounded border border-amber-300/50 bg-gradient-to-r from-amber-500/30 to-orange-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
-                {item.sc_price_cny ? `SC ¥${item.sc_price_cny} 插队` : "SC 插队"}
-              </span>
-            )}
-            {item.priority === "guard" && (
-              <span className="shrink-0 rounded border border-pink-400/30 bg-pink-500/20 px-1.5 py-0.5 text-[10px] text-pink-200">
-                舰长插队
-              </span>
-            )}
+            {(() => {
+              const prioBadge = getPriorityBadge(item.priority, item.sc_price_cny);
+              if (!prioBadge) return null;
+              return (
+                <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${prioBadge.className}`}>
+                  {prioBadge.label}
+                </span>
+              );
+            })()}
           </div>
           <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-400">
             <span className="truncate">{item.media.artist || "未知"}</span>
@@ -722,11 +751,15 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300">
                       点播：{np.item.requester.name}
                     </span>
-                    {np.item.priority === "gift" && (
-                      <span className="rounded-md border border-amber-300/50 bg-gradient-to-r from-amber-500/30 to-orange-500/25 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
-                        {np.item.sc_price_cny ? `SC ¥${np.item.sc_price_cny} 插队` : "SC 插队"}
-                      </span>
-                    )}
+                    {(() => {
+                      const prioBadge = getPriorityBadge(np.item.priority, np.item.sc_price_cny);
+                      if (!prioBadge) return null;
+                      return (
+                        <span className={`rounded-md border px-2 py-0.5 text-[11px] ${prioBadge.className}`}>
+                          {prioBadge.label}
+                        </span>
+                      );
+                    })()}
                     {np.effective_mode === "video_stage" ? (
                       <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/15 px-2 py-0.5 text-[11px] text-sky-200">
                         <Film className="h-3 w-3" /> OBS 独立视频源输出中
@@ -1333,27 +1366,61 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 未开播时也可以直接用下方模拟器测试点歌/点视频！
               </div>
             ) : (
-              [...snapshot.recent_danmaku].reverse().map((dm, idx) => (
-                <div key={`${dm.timestamp_ms}-${idx}`} className="text-xs leading-relaxed">
-                  {dm.sc_price_cny != null && dm.sc_price_cny > 0 && (
-                    <span className="mr-1 rounded border border-amber-300/45 bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
-                      SC ¥{dm.sc_price_cny}
-                    </span>
-                  )}
-                  {dm.user.guard_level > 0 && (
-                    <span className="mr-1 rounded bg-pink-500/25 px-1.5 py-0.5 text-[10px] text-pink-200">
-                      舰长
-                    </span>
-                  )}
-                  {dm.user.medal && (
-                    <span className="mr-1 rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] text-amber-200">
-                      {dm.user.medal.name} {dm.user.medal.level}
-                    </span>
-                  )}
-                  <span className="font-medium text-sky-300">{dm.user.name}：</span>
-                  <span className="text-slate-100">{dm.text}</span>
-                </div>
-              ))
+              [...snapshot.recent_danmaku].reverse().map((dm, idx) => {
+                const isDev = (snapshot.config.privileged_uids ?? []).includes(dm.user.uid);
+                const guardBadge = getGuardBadge(dm.user.guard_level);
+                return (
+                  <div key={`${dm.timestamp_ms}-${idx}`} className="text-xs leading-relaxed">
+                    {isDev && (
+                      <span className="mr-1 rounded border border-violet-300/50 bg-violet-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-violet-100">
+                        开发者
+                      </span>
+                    )}
+                    {dm.user.is_anchor && (
+                      <span className="mr-1 rounded border border-amber-300/50 bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
+                        主播
+                      </span>
+                    )}
+                    {!dm.user.is_anchor && dm.user.is_admin && (
+                      <span className="mr-1 rounded border border-sky-400/40 bg-sky-500/25 px-1.5 py-0.5 text-[10px] text-sky-100">
+                        房管
+                      </span>
+                    )}
+                    {dm.sc_price_cny != null && dm.sc_price_cny > 0 && (
+                      <span className="mr-1 rounded border border-amber-300/45 bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                        SC ¥{dm.sc_price_cny}
+                      </span>
+                    )}
+                    {guardBadge && (
+                      <span className={`mr-1 rounded border px-1.5 py-0.5 text-[10px] ${guardBadge.className}`}>
+                        {guardBadge.label}
+                      </span>
+                    )}
+                    {dm.user.medal && (
+                      <span
+                        className={`mr-1 rounded px-1.5 py-0.5 text-[10px] ${
+                          dm.user.medal.is_lighted === false
+                            ? "bg-slate-600/30 text-slate-400"
+                            : dm.user.medal.is_current_room === false
+                            ? "bg-slate-700/40 text-slate-300"
+                            : "bg-emerald-400/18 text-emerald-200"
+                        }`}
+                        title={
+                          dm.user.medal.is_lighted === false
+                            ? "未点亮灰牌（不享灯牌优先权）"
+                            : dm.user.medal.is_current_room === false
+                            ? "其他主播粉丝牌（不享本房灯牌优先权）"
+                            : "本直播间已点亮灯牌"
+                        }
+                      >
+                        {dm.user.medal.name} {dm.user.medal.level}
+                      </span>
+                    )}
+                    <span className="font-medium text-sky-300">{dm.user.name}：</span>
+                    <span className="text-slate-100">{dm.text}</span>
+                  </div>
+                );
+              })
             )}
           </div>
 
@@ -1390,25 +1457,35 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 placeholder="模拟昵称"
                 className="w-24 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
               />
-              <button
-                onClick={() =>
-                  setMockRole((r) =>
-                    r === "normal" ? "guard" : r === "guard" ? "admin" : r === "admin" ? "sc" : "normal",
+              <select
+                value={mockRole}
+                onChange={(e) =>
+                  setMockRole(
+                    e.target.value as
+                      | "normal"
+                      | "medal"
+                      | "captain"
+                      | "admiral"
+                      | "governor"
+                      | "admin"
+                      | "anchor"
+                      | "developer"
+                      | "sc",
                   )
                 }
-                className={`shrink-0 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
-                  mockRole === "sc"
-                    ? "border-amber-300/60 bg-gradient-to-r from-amber-500/30 to-orange-500/25 font-semibold text-amber-100"
-                    : mockRole === "guard"
-                    ? "border-pink-400/40 bg-pink-500/20 text-pink-200"
-                    : mockRole === "admin"
-                    ? "border-sky-400/40 bg-sky-500/20 text-sky-200"
-                    : "border-white/10 bg-black/35 text-slate-400"
-                }`}
-                title="点击切换模拟身份：普通 → 舰长 → 房管 → SC 醒目留言"
+                className="shrink-0 rounded-xl border border-white/15 bg-[#0d111e] px-2 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/45"
+                title="选择模拟弹幕用户的优先权身份等级"
               >
-                {mockRole === "sc" ? "SC" : mockRole === "guard" ? "舰长" : mockRole === "admin" ? "房管" : "普通"}
-              </button>
+                <option value="normal">无粉丝牌</option>
+                <option value="medal">灯牌粉丝</option>
+                <option value="captain">舰长</option>
+                <option value="admiral">提督</option>
+                <option value="governor">总督</option>
+                <option value="admin">房管</option>
+                <option value="sc">SC 留言</option>
+                <option value="anchor">主播</option>
+                <option value="developer">开发者</option>
+              </select>
               {mockRole === "sc" && (
                 <div className="flex shrink-0 items-center rounded-xl border border-amber-300/40 bg-black/40 px-2 py-1 text-xs text-amber-200">
                   <span className="mr-0.5 font-mono text-[11px]">¥</span>

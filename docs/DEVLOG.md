@@ -361,3 +361,16 @@
    - 将「后台审片窗」右上角的状态徽标升级为一键切换按钮（`🔇 OBS 出声（没声点此切本窗）` ↔ `🔊 本窗口出声（点此切 OBS）`），主播无需翻找设置即可 1 秒切到桌面出声或切回 OBS 独立混音器。
 3. **OBS CEF 静音自动回退恢复** (`apps/desktop/src/components/ObsOverlayView.tsx`)：
    - 在 `<video>` `onPlaying` 中补充自动解除静音恢复逻辑，防止瞬时自动播放拦截后一直保持静音。
+
+
+### Milestone 13: 点歌优先权八级分级体系（开发者＞主播＞房管＞总督＞提督＞舰长＞粉丝团灯牌粉丝＞无粉丝牌用户）
+1. **直播间身份与本房灯牌精准识别** (`crates/firefly-liveroom/src/lib.rs`, `bilibili.rs`, `openblive.rs`)：
+   - `LiveUser` 新增 `is_anchor` 区分「主播本人」与「房管」，`FanMedal` 新增 `is_lighted` / `is_current_room` / `room_id` / `anchor_uid`（全部 `#[serde(default)]` 无损向后兼容）。
+   - B 站直连 WSS（`DANMU_MSG` `info[3]` + `extra_user.medal` 与 `SUPER_CHAT_MESSAGE`）与官方 OpenBLive（`/v2/app/start` `anchor_info` + `LIVE_OPEN_PLATFORM_*`）均自动识别本直播间主播身份与**本直播间且已点亮**的粉丝团灯牌（佩戴其他主播粉丝牌或未点亮灰牌自动视作无本房粉丝牌，避免跨房牌子蹭插队）。
+2. **八级优先权枚举 + SC 付费插队完整梯队** (`crates/firefly-core/src/model.rs`, `plugins/diange.rs`, `lib.rs`)：
+   - 升级 `RequestPriority` 完整有序梯队：`Developer (开发者) > Host (主播) > Gift (SC 付费插队) > Admin (房管) > Governor (总督) > Admiral (提督) > Captain (舰长, serde alias = "guard" 兼容旧数据库队列) > Medal (粉丝团灯牌粉丝) > Normal (无粉丝牌用户)`。
+   - 多身份重叠自动取最高优先权；同优先权内严格 FIFO 先来后到；主播端手动加队列（`enqueue_manual`）同步遵循 `Host` 优先级排位；主播本人弹幕在 `diange` / `qiege` / `yinliang` 与超长跳过逻辑中均享有主播权限。
+3. **总控台、规则页、9 身份测试台与 OBS 叠加层全套可视化** (`types.ts`, `RulesPanel.tsx`, `StageDashboard.tsx`, `ObsOverlayView.tsx`)：
+   - 「规则与引擎」新增「点歌优先权分级梯队」可视化卡片与总开关；
+   - 队列行、正在播放区、实时弹幕流（精确区分总督/提督/舰长及点亮/灰牌/别家牌）与 OBS 点歌板/视频 HUD 统一展示对应分级彩色徽标；
+   - 扩展 `inject_mock_danmaku` 并在「指令测试台」提供 9 身份下拉选择器（无粉丝牌 / 灯牌粉丝 / 舰长 / 提督 / 总督 / 房管 / SC 留言 / 主播 / 开发者），无需开播即可离线实测全部梯队排位。

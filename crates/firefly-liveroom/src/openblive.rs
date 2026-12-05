@@ -128,22 +128,39 @@ async fn signed_post(
 
 /// Parse Bilibili Open Platform (`LIVE_OPEN_PLATFORM_*`) JSON command into `LiveRoomEvent`.
 pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -> Option<LiveRoomEvent> {
+    parse_openblive_command_with_anchor(fallback_room_id, 0, "", val)
+}
+
+/// Parse Bilibili Open Platform JSON command with optional anchor identity to detect room owners.
+pub fn parse_openblive_command_with_anchor(
+    fallback_room_id: u64,
+    anchor_uid: u64,
+    anchor_open_id: &str,
+    val: &serde_json::Value,
+) -> Option<LiveRoomEvent> {
     let cmd = val["cmd"].as_str()?;
     let data = &val["data"];
     let room_id = data["room_id"].as_u64().unwrap_or(fallback_room_id);
+    let check_anchor = |uid_str: &str, raw_uid: Option<u64>| -> bool {
+        (!anchor_open_id.is_empty() && uid_str == anchor_open_id)
+            || (anchor_uid > 0 && raw_uid == Some(anchor_uid))
+    };
 
     match cmd {
         "LIVE_OPEN_PLATFORM_DM" => {
             let text = data["msg"].as_str()?.to_string();
+            let raw_uid = data["uid"].as_u64();
             let uid = data["open_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .or_else(|| data["uid"].as_u64().map(|n| n.to_string()))
+                .or_else(|| raw_uid.map(|n| n.to_string()))
                 .unwrap_or_default();
             let name = data["uname"].as_str().unwrap_or("观众").to_string();
+            let is_anchor = check_anchor(&uid, raw_uid);
             let is_admin = data["is_admin"].as_u64().unwrap_or(0) == 1
-                || data["is_admin"].as_bool().unwrap_or(false);
+                || data["is_admin"].as_bool().unwrap_or(false)
+                || is_anchor;
             let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
             let medal_name = data["fans_medal_name"].as_str().unwrap_or_default();
             let medal_level = data["fans_medal_level"].as_u64().unwrap_or(0) as u32;
@@ -152,6 +169,10 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 Some(FanMedal {
                     name: medal_name.to_string(),
                     level: medal_level,
+                    is_lighted: true,
+                    is_current_room: true,
+                    room_id: (room_id > 0).then_some(room_id),
+                    anchor_uid: (anchor_uid > 0).then_some(anchor_uid),
                 })
             } else {
                 None
@@ -167,6 +188,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 user: LiveUser {
                     uid,
                     name,
+                    is_anchor,
                     is_admin,
                     guard_level,
                     medal,
@@ -176,11 +198,12 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
             }))
         }
         "LIVE_OPEN_PLATFORM_SEND_GIFT" => {
+            let raw_uid = data["uid"].as_u64();
             let uid = data["open_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .or_else(|| data["uid"].as_u64().map(|n| n.to_string()))
+                .or_else(|| raw_uid.map(|n| n.to_string()))
                 .unwrap_or_default();
             let name = data["uname"].as_str().unwrap_or("观众").to_string();
             let gift_name = data["gift_name"].as_str().unwrap_or("礼物").to_string();
@@ -188,6 +211,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
             let price = data["price"].as_u64().unwrap_or(0);
             let is_paid = data["paid"].as_bool().unwrap_or(price > 0);
             let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
+            let is_anchor = check_anchor(&uid, raw_uid);
             let ts = data["timestamp"]
                 .as_i64()
                 .map(|s| s * 1000)
@@ -198,7 +222,8 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 user: LiveUser {
                     uid,
                     name,
-                    is_admin: false,
+                    is_anchor,
+                    is_admin: is_anchor,
                     guard_level,
                     medal: None,
                 },
@@ -211,11 +236,12 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
         }
         "LIVE_OPEN_PLATFORM_GUARD" => {
             let user_info = &data["user_info"];
+            let raw_uid = user_info["uid"].as_u64();
             let uid = user_info["open_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .or_else(|| user_info["uid"].as_u64().map(|n| n.to_string()))
+                .or_else(|| raw_uid.map(|n| n.to_string()))
                 .unwrap_or_default();
             let name = user_info["uname"].as_str().unwrap_or("大航海").to_string();
             let guard_level = data["guard_level"].as_u64().unwrap_or(3) as u8;
@@ -225,6 +251,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 _ => "舰长",
             }
             .to_string();
+            let is_anchor = check_anchor(&uid, raw_uid);
             let ts = data["timestamp"]
                 .as_i64()
                 .map(|s| s * 1000)
@@ -235,7 +262,8 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 user: LiveUser {
                     uid,
                     name,
-                    is_admin: false,
+                    is_anchor,
+                    is_admin: is_anchor,
                     guard_level,
                     medal: None,
                 },
@@ -245,11 +273,12 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
             }))
         }
         "LIVE_OPEN_PLATFORM_SUPER_CHAT" => {
+            let raw_uid = data["uid"].as_u64();
             let uid = data["open_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string())
-                .or_else(|| data["uid"].as_u64().map(|n| n.to_string()))
+                .or_else(|| raw_uid.map(|n| n.to_string()))
                 .unwrap_or_default();
             let name = data["uname"].as_str().unwrap_or("SC观众").to_string();
             let message = data["message"].as_str().unwrap_or_default().to_string();
@@ -258,6 +287,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 .or_else(|| data["rmb"].as_f64().map(|v| v.round().max(0.0) as u64))
                 .unwrap_or(0);
             let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
+            let is_anchor = check_anchor(&uid, raw_uid);
             let medal_name = data["fans_medal_name"].as_str().unwrap_or_default();
             let medal_level = data["fans_medal_level"].as_u64().unwrap_or(0) as u32;
             let medal_wearing = data["fans_medal_wearing_status"].as_bool().unwrap_or(true);
@@ -265,6 +295,10 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 Some(FanMedal {
                     name: medal_name.to_string(),
                     level: medal_level,
+                    is_lighted: true,
+                    is_current_room: true,
+                    room_id: (room_id > 0).then_some(room_id),
+                    anchor_uid: (anchor_uid > 0).then_some(anchor_uid),
                 })
             } else {
                 None
@@ -279,7 +313,8 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 user: LiveUser {
                     uid,
                     name,
-                    is_admin: false,
+                    is_anchor,
+                    is_admin: is_anchor,
                     guard_level,
                     medal,
                 },
@@ -297,6 +332,8 @@ struct OpenBLiveStartSession {
     wss_links: Vec<String>,
     auth_body: String,
     room_id: u64,
+    anchor_uid: u64,
+    anchor_open_id: String,
     anchor_name: String,
 }
 
@@ -334,6 +371,11 @@ async fn start_app_session(
         })
         .unwrap_or_default();
     let room_id = data["anchor_info"]["room_id"].as_u64().unwrap_or(0);
+    let anchor_uid = data["anchor_info"]["uid"].as_u64().unwrap_or(0);
+    let anchor_open_id = data["anchor_info"]["open_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let anchor_name = data["anchor_info"]["uname"]
         .as_str()
         .unwrap_or_default()
@@ -348,6 +390,8 @@ async fn start_app_session(
         wss_links,
         auth_body,
         room_id,
+        anchor_uid,
+        anchor_open_id,
         anchor_name,
     })
 }
@@ -509,7 +553,12 @@ pub fn spawn_openblive_room_task(
                                 for pkt in decode_packets(&bin) {
                                     match pkt {
                                         DecodedPacket::JsonCommand(json) => {
-                                            if let Some(ev) = parse_openblive_command(sess.room_id, &json) {
+                                            if let Some(ev) = parse_openblive_command_with_anchor(
+                                                sess.room_id,
+                                                sess.anchor_uid,
+                                                &sess.anchor_open_id,
+                                                &json,
+                                            ) {
                                                 let _ = tx.send(ev);
                                             }
                                         }

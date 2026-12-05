@@ -64,8 +64,20 @@ struct RoomConnectBody {
 #[derive(Debug, Deserialize)]
 struct MockDanmakuBody {
     username: String,
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    is_anchor: bool,
+    #[serde(default)]
     is_admin: bool,
+    #[serde(default)]
     guard_level: u8,
+    #[serde(default)]
+    medal_name: Option<String>,
+    #[serde(default)]
+    medal_level: Option<u32>,
+    #[serde(default)]
+    medal_lighted: Option<bool>,
     text: String,
     #[serde(default)]
     sc_price_cny: Option<u64>,
@@ -898,10 +910,15 @@ async fn api_mock_danmaku(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<MockDanmakuBody>,
 ) -> impl IntoResponse {
-    engine.inject_mock_danmaku_with_sc(
+    engine.inject_mock_danmaku_full(
         body.username,
+        body.uid,
+        body.is_anchor,
         body.is_admin,
         body.guard_level,
+        body.medal_name,
+        body.medal_level,
+        body.medal_lighted,
         body.text,
         body.sc_price_cny,
     );

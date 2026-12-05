@@ -16,8 +16,8 @@ use config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use dashmap::DashMap;
 use event::{EngineEvent, EventBus};
 use firefly_liveroom::{
-    ConnectionState, DanmakuMessage, LiveRoomEvent, LiveRoomManager, LiveUser, RoomConnectionKind,
-    RoomStatusInfo, SavedRoomProfile,
+    ConnectionState, DanmakuMessage, FanMedal, LiveRoomEvent, LiveRoomManager, LiveUser,
+    RoomConnectionKind, RoomStatusInfo, SavedRoomProfile,
 };
 use firefly_miaosic::{
     LyricContext, LyricLine, Lyrics, MediaInfo, MediaKind, MediaRegistry, MediaUrl,
@@ -334,7 +334,7 @@ impl FireflyEngine {
                                         PlaybackMode::AudioOnly => max_audio,
                                     };
                                     let is_viewer = !np.item.is_idle
-                                        && np.item.requester.uid != "host"
+                                        && !np.item.requester.is_host_or_anchor()
                                         && !requester_is_priv;
                                     if skip_on_play
                                         && is_viewer
@@ -661,7 +661,7 @@ impl FireflyEngine {
 
             let mut reason = None;
             let is_viewer = !np.item.is_idle
-                && np.item.requester.uid != "host"
+                && !np.item.requester.is_host_or_anchor()
                 && !requester_is_priv;
             let limit = match np.effective_mode {
                 PlaybackMode::VideoStage => max_video,
@@ -709,9 +709,6 @@ impl FireflyEngine {
         let mut effective_user = dm.user.clone();
         if is_privileged {
             effective_user.is_admin = true;
-            if effective_user.guard_level == 0 {
-                effective_user.guard_level = 1;
-            }
         }
 
         // 0. Check danmaku volume control (`音量调大` / `音量调小` / `音量 60`)
@@ -985,7 +982,15 @@ impl FireflyEngine {
             let promoted_existing = if qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
                 st.queue
                     .iter()
-                    .position(|q| q.media.meta.id() == target_id)
+                    .position(|q| {
+                        q.media.meta.id() == target_id
+                            && (q.priority < prio
+                                || (q.priority == RequestPriority::Gift
+                                    && prio == RequestPriority::Gift
+                                    && sc_sort_by_price
+                                    && qualifying_sc_price.unwrap_or(0)
+                                        > q.sc_price_cny.unwrap_or(0)))
+                    })
                     .map(|idx| {
                         let mut existing = st.queue.remove(idx);
                         existing.priority = prio;
@@ -1070,27 +1075,60 @@ impl FireflyEngine {
             };
             (label, detail)
         } else {
-            let label = if manual_only {
-                "已加入点歌单"
-            } else if deferred_video {
-                "视频已暂存待看"
-            } else if desired_mode == PlaybackMode::VideoStage {
-                "视频点播"
+            let prio_tag = if item.priority > RequestPriority::Normal {
+                Some(item.priority.label())
             } else {
-                "点歌成功"
+                None
+            };
+            let label = if manual_only {
+                match prio_tag {
+                    Some(tag) => format!("{tag}优先加入点歌单"),
+                    None => "已加入点歌单".to_string(),
+                }
+            } else if deferred_video {
+                match prio_tag {
+                    Some(tag) => format!("{tag}视频暂存待看"),
+                    None => "视频已暂存待看".to_string(),
+                }
+            } else if desired_mode == PlaybackMode::VideoStage {
+                match prio_tag {
+                    Some(tag) => format!("{tag}优先视频点播"),
+                    None => "视频点播".to_string(),
+                }
+            } else {
+                match prio_tag {
+                    Some(tag) => format!("{tag}优先点歌"),
+                    None => "点歌成功".to_string(),
+                }
+            };
+            let rank_suffix = if should_play_immediately {
+                String::new()
+            } else if prio_tag.is_some() {
+                format!("（排第 {} 位）", inserted_pos + 1)
+            } else {
+                String::new()
             };
             let detail = if manual_only {
                 if media.meta.provider == "bilibili-video" {
-                    format!("{} 点播了《{}》（点击可直跳 B 站）", dm.user.name, media.title)
+                    format!(
+                        "{} 点播了《{}》{rank_suffix}（点击可直跳 B 站）",
+                        dm.user.name, media.title
+                    )
                 } else {
-                    format!("{} 点播了《{}》（点击可复制歌名）", dm.user.name, media.title)
+                    format!(
+                        "{} 点播了《{}》{rank_suffix}（点击可复制歌名）",
+                        dm.user.name, media.title
+                    )
                 }
             } else if deferred_video {
-                format!("{} 点播了视频《{}》（已略过自动播放，保留在点歌台待点击）", dm.user.name, media.title)
+                format!(
+                    "{} 点播了视频《{}》{rank_suffix}（已略过自动播放，保留在点歌台待点击）",
+                    dm.user.name, media.title
+                )
             } else {
-                format!("{} 点播了《{}》", dm.user.name, media.title)
+                format!("{} 点播了《{}》{rank_suffix}", dm.user.name, media.title)
             };
-            (label.to_string(), detail)
+            (label, detail)
         };
         self.emit_toast("success", mode_label, toast_detail);
 
@@ -1176,7 +1214,8 @@ impl FireflyEngine {
             if play_now || (st.status == PlayerStatus::Idle && !defer_auto) {
                 true
             } else {
-                st.queue.push(item.clone());
+                let sc_sort = st.config.diange.sc_sort_by_price;
+                diange::insert_with_priority_and_sc(&mut st.queue, item.clone(), sc_sort);
                 false
             }
         };
@@ -2646,12 +2685,57 @@ impl FireflyEngine {
         text: String,
         sc_price_cny: Option<u64>,
     ) {
-        let user = LiveUser {
-            uid: format!("mock_{username}"),
-            name: username,
+        self.inject_mock_danmaku_full(
+            username,
+            None,
+            false,
             is_admin,
             guard_level,
-            medal: None,
+            None,
+            None,
+            None,
+            text,
+            sc_price_cny,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_mock_danmaku_full(
+        &self,
+        username: String,
+        uid: Option<String>,
+        is_anchor: bool,
+        is_admin: bool,
+        guard_level: u8,
+        medal_name: Option<String>,
+        medal_level: Option<u32>,
+        medal_lighted: Option<bool>,
+        text: String,
+        sc_price_cny: Option<u64>,
+    ) {
+        let resolved_uid = uid
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("mock_{username}"));
+        let room_id = self.state.read().room_id;
+        let medal = medal_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|name| FanMedal {
+                name,
+                level: medal_level.unwrap_or(10).max(1),
+                is_lighted: medal_lighted.unwrap_or(true),
+                is_current_room: true,
+                room_id,
+                anchor_uid: None,
+            });
+        let user = LiveUser {
+            uid: resolved_uid,
+            name: username,
+            is_anchor,
+            is_admin: is_admin || is_anchor,
+            guard_level,
+            medal,
         };
         if let Some(price) = sc_price_cny {
             self.liveroom.lock().inject_mock_super_chat(user, text, price);
@@ -3006,6 +3090,7 @@ mod tests {
         let make_user = |uid: &str, name: &str| LiveUser {
             uid: uid.into(),
             name: name.into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -3041,7 +3126,7 @@ mod tests {
             },
             make_user("222", "舰长观众"),
             PlaybackMode::AudioOnly,
-            RequestPriority::Guard,
+            RequestPriority::Captain,
             false,
         );
         {
@@ -3062,7 +3147,7 @@ mod tests {
             .await;
         assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
 
-        // 2. Privileged UID 8628183 requests song -> bypasses allow_everyone=false & cuts straight to index 0 (Host priority!)
+        // 2. Privileged UID 8628183 requests song -> bypasses allow_everyone=false & cuts straight to index 0 (Developer priority!)
         engine
             .handle_danmaku(DanmakuMessage {
                 room_id: 1,
@@ -3075,9 +3160,8 @@ mod tests {
         let q = engine.snapshot().queue;
         assert_eq!(q.len(), 3);
         assert_eq!(q[0].media.title, "特权插队测试曲");
-        assert_eq!(q[0].priority, RequestPriority::Host);
+        assert_eq!(q[0].priority, RequestPriority::Developer);
         assert!(q[0].requester.is_admin);
-        assert_eq!(q[0].requester.guard_level, 1);
 
         // 3. Privileged UID 8628183 executes immediate skip (`切歌`) even with vote_skip_threshold=5
         let mut voters = HashSet::new();
@@ -3360,6 +3444,7 @@ mod tests {
         let guard_user = LiveUser {
             uid: "2001".into(),
             name: "舰长一号".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 3,
             medal: None,
@@ -3367,6 +3452,7 @@ mod tests {
         let normal_user = LiveUser {
             uid: "2002".into(),
             name: "普通老板".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
@@ -3383,7 +3469,7 @@ mod tests {
             })
             .await;
         assert_eq!(engine.snapshot().queue.len(), 1);
-        assert_eq!(engine.snapshot().queue[0].priority, RequestPriority::Guard);
+        assert_eq!(engine.snapshot().queue[0].priority, RequestPriority::Captain);
 
         // 2. Normal user without SC is blocked (allow_everyone = false)
         engine
@@ -3441,7 +3527,7 @@ mod tests {
             vec![
                 ("SC一百曲", RequestPriority::Gift, Some(100)),
                 ("SC三十曲", RequestPriority::Gift, Some(30)),
-                ("舰长曲目", RequestPriority::Guard, None),
+                ("舰长曲目", RequestPriority::Captain, None),
             ]
         );
 
@@ -3453,6 +3539,7 @@ mod tests {
                 user: LiveUser {
                     uid: "2003".into(),
                     name: "顶榜老板".into(),
+                    is_anchor: false,
                     is_admin: false,
                     guard_level: 0,
                     medal: None,
@@ -3473,6 +3560,181 @@ mod tests {
                 ("舰长曲目", RequestPriority::Gift, Some(200)),
                 ("SC一百曲", RequestPriority::Gift, Some(100)),
                 ("SC三十曲", RequestPriority::Gift, Some(30)),
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn engine_enforces_full_eight_tier_priority_ladder_plus_sc() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_8tier_priority_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+        let send = |user: LiveUser, title: &str, sc: Option<u64>, ts: i64| {
+            let eng = Arc::clone(&engine);
+            let txt = format!("点歌 {title}");
+            async move {
+                eng.handle_danmaku(DanmakuMessage {
+                    room_id: 10086,
+                    text: txt,
+                    user,
+                    timestamp_ms: ts,
+                    sc_price_cny: sc,
+                })
+                .await;
+            }
+        };
+
+        // Feed in strict reverse order (lowest -> highest) to verify every boundary!
+        send(
+            LiveUser {
+                uid: "u1".into(),
+                name: "无牌".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 0,
+                medal: None,
+            },
+            "无牌曲",
+            None,
+            1,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u2".into(),
+                name: "灯牌粉丝".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 0,
+                medal: Some(FanMedal::current_room("萤火", 8)),
+            },
+            "灯牌曲",
+            None,
+            2,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u3".into(),
+                name: "舰长".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 3,
+                medal: None,
+            },
+            "舰长曲",
+            None,
+            3,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u4".into(),
+                name: "提督".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 2,
+                medal: None,
+            },
+            "提督曲",
+            None,
+            4,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u5".into(),
+                name: "总督".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 1,
+                medal: None,
+            },
+            "总督曲",
+            None,
+            5,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u6".into(),
+                name: "房管".into(),
+                is_anchor: false,
+                is_admin: true,
+                guard_level: 0,
+                medal: None,
+            },
+            "房管曲",
+            None,
+            6,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u7".into(),
+                name: "SC老板".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 0,
+                medal: None,
+            },
+            "SC曲",
+            Some(50),
+            7,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "u8".into(),
+                name: "主播本人".into(),
+                is_anchor: true,
+                is_admin: true,
+                guard_level: 0,
+                medal: None,
+            },
+            "主播曲",
+            None,
+            8,
+        )
+        .await;
+        send(
+            LiveUser {
+                uid: "8628183".into(),
+                name: "开发者".into(),
+                is_anchor: false,
+                is_admin: false,
+                guard_level: 0,
+                medal: None,
+            },
+            "开发者曲",
+            None,
+            9,
+        )
+        .await;
+
+        let q = engine.snapshot().queue;
+        let actual: Vec<(&str, RequestPriority)> = q
+            .iter()
+            .map(|i| (i.media.title.as_str(), i.priority))
+            .collect();
+        assert_eq!(
+            actual,
+            vec![
+                ("开发者曲", RequestPriority::Developer),
+                ("主播曲", RequestPriority::Host),
+                ("SC曲", RequestPriority::Gift),
+                ("房管曲", RequestPriority::Admin),
+                ("总督曲", RequestPriority::Governor),
+                ("提督曲", RequestPriority::Admiral),
+                ("舰长曲", RequestPriority::Captain),
+                ("灯牌曲", RequestPriority::Medal),
+                ("无牌曲", RequestPriority::Normal),
             ]
         );
 

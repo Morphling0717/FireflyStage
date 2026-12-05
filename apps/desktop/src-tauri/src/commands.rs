@@ -252,17 +252,32 @@ pub fn remove_room_profile(state: State<'_, AppState>, slot_id: String) {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub fn inject_mock_danmaku(
     state: State<'_, AppState>,
     username: String,
+    uid: Option<String>,
+    is_anchor: Option<bool>,
     is_admin: bool,
     guard_level: u8,
+    medal_name: Option<String>,
+    medal_level: Option<u32>,
+    medal_lighted: Option<bool>,
     text: String,
     sc_price_cny: Option<u64>,
 ) {
-    state
-        .engine
-        .inject_mock_danmaku_with_sc(username, is_admin, guard_level, text, sc_price_cny);
+    state.engine.inject_mock_danmaku_full(
+        username,
+        uid,
+        is_anchor.unwrap_or(false),
+        is_admin,
+        guard_level,
+        medal_name,
+        medal_level,
+        medal_lighted,
+        text,
+        sc_price_cny,
+    );
 }
 
 #[tauri::command]

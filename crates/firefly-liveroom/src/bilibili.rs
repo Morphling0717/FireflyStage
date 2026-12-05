@@ -289,6 +289,11 @@ pub fn parse_bilibili_command_with_anchor(
         let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
         let is_admin = is_room_mod || is_anchor;
 
+        let extra_medal = extra_user.and_then(|u| u.get("medal"));
+        let parse_bool_or_u64 = |v: &serde_json::Value| -> Option<bool> {
+            v.as_bool().or_else(|| v.as_u64().map(|n| n != 0))
+        };
+
         let medal = info
             .get(3)
             .and_then(|v| v.as_array())
@@ -297,9 +302,44 @@ pub fn parse_bilibili_command_with_anchor(
                     let level = arr[0].as_u64().unwrap_or(0) as u32;
                     let medal_name = arr[1].as_str().unwrap_or_default().to_string();
                     if !medal_name.is_empty() {
+                        let medal_room_id = arr
+                            .get(3)
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0)
+                            .or_else(|| {
+                                extra_medal
+                                    .and_then(|m| m.get("room_id"))
+                                    .and_then(|v| v.as_u64())
+                                    .filter(|&n| n > 0)
+                            });
+                        let medal_anchor_uid = arr
+                            .get(12)
+                            .and_then(|v| v.as_u64())
+                            .filter(|&n| n > 0)
+                            .or_else(|| {
+                                extra_medal
+                                    .and_then(|m| m.get("ruid"))
+                                    .and_then(|v| v.as_u64())
+                                    .filter(|&n| n > 0)
+                            });
+                        let is_lighted = arr
+                            .get(11)
+                            .and_then(parse_bool_or_u64)
+                            .or_else(|| {
+                                extra_medal
+                                    .and_then(|m| m.get("is_light"))
+                                    .and_then(parse_bool_or_u64)
+                            })
+                            .unwrap_or(true);
+                        let is_current_room = (room_id > 0 && medal_room_id == Some(room_id))
+                            || (anchor_uid > 0 && medal_anchor_uid == Some(anchor_uid));
                         Some(FanMedal {
                             name: medal_name,
                             level,
+                            is_lighted,
+                            is_current_room,
+                            room_id: medal_room_id,
+                            anchor_uid: medal_anchor_uid,
                         })
                     } else {
                         None
@@ -309,13 +349,31 @@ pub fn parse_bilibili_command_with_anchor(
                 }
             })
             .or_else(|| {
-                let m = extra_user.and_then(|u| u.get("medal"))?;
+                let m = extra_medal?;
                 let medal_name = m.get("name")?.as_str()?.to_string();
                 let level = m.get("level").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
                 if !medal_name.is_empty() {
+                    let medal_room_id = m
+                        .get("room_id")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0);
+                    let medal_anchor_uid = m
+                        .get("ruid")
+                        .and_then(|v| v.as_u64())
+                        .filter(|&n| n > 0);
+                    let is_lighted = m
+                        .get("is_light")
+                        .and_then(parse_bool_or_u64)
+                        .unwrap_or(true);
+                    let is_current_room = (room_id > 0 && medal_room_id == Some(room_id))
+                        || (anchor_uid > 0 && medal_anchor_uid == Some(anchor_uid));
                     Some(FanMedal {
                         name: medal_name,
                         level,
+                        is_lighted,
+                        is_current_room,
+                        room_id: medal_room_id,
+                        anchor_uid: medal_anchor_uid,
                     })
                 } else {
                     None
@@ -340,6 +398,7 @@ pub fn parse_bilibili_command_with_anchor(
             user: LiveUser {
                 uid,
                 name,
+                is_anchor,
                 is_admin,
                 guard_level,
                 medal,
@@ -351,7 +410,8 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "SEND_GIFT" {
         let data = &val["data"];
-        let uid = data["uid"].as_u64().unwrap_or(0).to_string();
+        let uid_num = data["uid"].as_u64().unwrap_or(0);
+        let uid = uid_num.to_string();
         let name = data["uname"].as_str().unwrap_or("观众").to_string();
         let gift_name = data["giftName"].as_str().unwrap_or("礼物").to_string();
         let num = data["num"].as_u64().unwrap_or(1) as u32;
@@ -359,13 +419,15 @@ pub fn parse_bilibili_command_with_anchor(
         let coin_type = data["coin_type"].as_str().unwrap_or("silver");
         let is_paid = coin_type == "gold";
         let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
+        let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
 
         return Some(LiveRoomEvent::Gift(GiftEvent {
             room_id,
             user: LiveUser {
                 uid,
                 name,
-                is_admin: false,
+                is_anchor,
+                is_admin: is_anchor,
                 guard_level,
                 medal: None,
             },
@@ -379,17 +441,20 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "GUARD_BUY" {
         let data = &val["data"];
-        let uid = data["uid"].as_u64().unwrap_or(0).to_string();
+        let uid_num = data["uid"].as_u64().unwrap_or(0);
+        let uid = uid_num.to_string();
         let name = data["username"].as_str().unwrap_or("大航海").to_string();
         let guard_level = data["guard_level"].as_u64().unwrap_or(3) as u8;
         let gift_name = data["gift_name"].as_str().unwrap_or("舰长").to_string();
+        let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
 
         return Some(LiveRoomEvent::GuardBuy(GuardEvent {
             room_id,
             user: LiveUser {
                 uid,
                 name,
-                is_admin: false,
+                is_anchor,
+                is_admin: is_anchor,
                 guard_level,
                 medal: None,
             },
@@ -401,6 +466,10 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "SUPER_CHAT_MESSAGE" {
         let data = &val["data"];
+        let uid_num = data["uid"]
+            .as_u64()
+            .or_else(|| data["uid"].as_str().and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(0);
         let uid = data["uid"]
             .as_u64()
             .map(|n| n.to_string())
@@ -419,13 +488,30 @@ pub fn parse_bilibili_command_with_anchor(
             .as_u64()
             .or_else(|| data["medal_info"]["guard_level"].as_u64())
             .unwrap_or(0) as u8;
-        let is_admin = data["user_info"]["manager"].as_u64().unwrap_or(0) == 1;
+        let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
+        let is_admin = data["user_info"]["manager"].as_u64().unwrap_or(0) == 1 || is_anchor;
         let medal_name = data["medal_info"]["medal_name"].as_str().unwrap_or_default();
         let medal_level = data["medal_info"]["medal_level"].as_u64().unwrap_or(0) as u32;
+        let medal_room_id = data["medal_info"]["anchor_roomid"]
+            .as_u64()
+            .filter(|&n| n > 0);
+        let medal_anchor_uid = data["medal_info"]["target_id"]
+            .as_u64()
+            .filter(|&n| n > 0);
+        let is_lighted = data["medal_info"]["is_lighted"]
+            .as_bool()
+            .or_else(|| data["medal_info"]["is_lighted"].as_u64().map(|n| n != 0))
+            .unwrap_or(true);
+        let is_current_room = (room_id > 0 && medal_room_id == Some(room_id))
+            || (anchor_uid > 0 && medal_anchor_uid == Some(anchor_uid));
         let medal = if !medal_name.is_empty() && medal_level > 0 {
             Some(FanMedal {
                 name: medal_name.to_string(),
                 level: medal_level,
+                is_lighted,
+                is_current_room,
+                room_id: medal_room_id,
+                anchor_uid: medal_anchor_uid,
             })
         } else {
             None
@@ -436,6 +522,7 @@ pub fn parse_bilibili_command_with_anchor(
             user: LiveUser {
                 uid,
                 name,
+                is_anchor,
                 is_admin,
                 guard_level,
                 medal,
@@ -753,8 +840,70 @@ mod tests {
         });
         match parse_bilibili_command_with_anchor(22747736, 406986743, &owner_dm).unwrap() {
             LiveRoomEvent::Danmaku(dm) => {
+                assert!(dm.user.is_anchor, "room owner should be recognized as anchor");
                 assert!(dm.user.is_admin, "room owner should be recognized as admin");
                 assert_eq!(dm.user.uid, "406986743");
+            }
+            other => panic!("expected danmaku, got {other:?}"),
+        }
+
+        // Lighted current-room medal vs unlit grey medal vs other streamer's medal
+        let lighted_room_dm = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [],
+                "点歌 晴天",
+                [10001, "点亮粉", 0, 0, 0, 10000, 1, ""],
+                [12, "萤火", "主播", 22747736, 0, "", 0, 0, 0, 0, 0, 1, 406986743],
+                [], [], 0, 0
+            ]
+        });
+        match parse_bilibili_command_with_anchor(22747736, 406986743, &lighted_room_dm).unwrap() {
+            LiveRoomEvent::Danmaku(dm) => {
+                let m = dm.user.medal.as_ref().unwrap();
+                assert!(m.is_current_room);
+                assert!(m.is_lighted);
+                assert!(dm.user.has_lighted_fan_medal("", 0));
+            }
+            other => panic!("expected danmaku, got {other:?}"),
+        }
+
+        let grey_room_dm = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [],
+                "点歌 晴天",
+                [10002, "灰牌粉", 0, 0, 0, 10000, 1, ""],
+                [12, "萤火", "主播", 22747736, 0, "", 0, 0, 0, 0, 0, 0, 406986743],
+                [], [], 0, 0
+            ]
+        });
+        match parse_bilibili_command_with_anchor(22747736, 406986743, &grey_room_dm).unwrap() {
+            LiveRoomEvent::Danmaku(dm) => {
+                let m = dm.user.medal.as_ref().unwrap();
+                assert!(m.is_current_room);
+                assert!(!m.is_lighted);
+                assert!(!dm.user.has_lighted_fan_medal("", 0));
+            }
+            other => panic!("expected danmaku, got {other:?}"),
+        }
+
+        let other_room_dm = serde_json::json!({
+            "cmd": "DANMU_MSG",
+            "info": [
+                [],
+                "点歌 晴天",
+                [10003, "别家粉", 0, 0, 0, 10000, 1, ""],
+                [25, "别家牌子", "别的主播", 999999, 0, "", 0, 0, 0, 0, 0, 1, 888888],
+                [], [], 0, 0
+            ]
+        });
+        match parse_bilibili_command_with_anchor(22747736, 406986743, &other_room_dm).unwrap() {
+            LiveRoomEvent::Danmaku(dm) => {
+                let m = dm.user.medal.as_ref().unwrap();
+                assert!(!m.is_current_room);
+                assert!(m.is_lighted);
+                assert!(!dm.user.has_lighted_fan_medal("", 0));
             }
             other => panic!("expected danmaku, got {other:?}"),
         }

@@ -7,18 +7,52 @@ use std::collections::HashMap;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
+fn default_medal_lighted() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FanMedal {
     pub name: String,
     pub level: u32,
+    /// Whether the fan medal is currently lighted (灯牌点亮). Defaults to `true` for backwards compat.
+    #[serde(default = "default_medal_lighted")]
+    pub is_lighted: bool,
+    /// Whether this medal belongs to the currently connected live room (vs another streamer's medal).
+    #[serde(default)]
+    pub is_current_room: bool,
+    /// Optional room ID that this medal belongs to.
+    #[serde(default)]
+    pub room_id: Option<u64>,
+    /// Optional anchor UID that this medal belongs to.
+    #[serde(default)]
+    pub anchor_uid: Option<u64>,
+}
+
+impl FanMedal {
+    /// Convenience constructor for a lighted medal belonging to the current live room.
+    pub fn current_room(name: impl Into<String>, level: u32) -> Self {
+        Self {
+            name: name.into(),
+            level,
+            is_lighted: true,
+            is_current_room: true,
+            room_id: None,
+            anchor_uid: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LiveUser {
     pub uid: String,
     pub name: String,
+    /// Whether this user is the live room owner / streamer (主播).
+    #[serde(default)]
+    pub is_anchor: bool,
+    /// Whether this user is a room moderator (房管) or streamer.
     pub is_admin: bool,
-    /// Bilibili guard level: 0 = none, 1 = 总督, 2 = 提督, 3 = 舰长
+    /// Bilibili guard level in this room: 0 = none, 1 = 总督, 2 = 提督, 3 = 舰长
     pub guard_level: u8,
     pub medal: Option<FanMedal>,
 }
@@ -28,8 +62,9 @@ impl LiveUser {
         Self {
             uid: "host".into(),
             name: "主播".into(),
+            is_anchor: true,
             is_admin: true,
-            guard_level: 1,
+            guard_level: 0,
             medal: None,
         }
     }
@@ -38,14 +73,36 @@ impl LiveUser {
         Self {
             uid: "system".into(),
             name: "空闲歌单".into(),
+            is_anchor: false,
             is_admin: false,
             guard_level: 0,
             medal: None,
         }
     }
 
+    pub fn is_host_or_anchor(&self) -> bool {
+        self.is_anchor || self.uid == "host"
+    }
+
     pub fn is_guard(&self) -> bool {
-        self.guard_level > 0
+        matches!(self.guard_level, 1..=3)
+    }
+
+    /// Returns true when the user wears a lighted fan medal belonging to this live room
+    /// (or matching the host-configured `medal_name` if explicitly specified).
+    pub fn has_lighted_fan_medal(&self, configured_medal_name: &str, min_level: u32) -> bool {
+        let Some(medal) = &self.medal else {
+            return false;
+        };
+        if medal.name.trim().is_empty() || !medal.is_lighted {
+            return false;
+        }
+        let cfg_name = configured_medal_name.trim();
+        if !cfg_name.is_empty() {
+            medal.name == cfg_name && medal.level >= min_level
+        } else {
+            medal.is_current_room && medal.level >= min_level.max(1)
+        }
     }
 }
 
