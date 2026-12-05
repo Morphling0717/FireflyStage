@@ -375,9 +375,16 @@ export const fireflyApi = {
     isAdmin: boolean,
     guardLevel: number,
     text: string,
+    scPriceCny?: number | null,
   ): Promise<void> {
     if (isTauriRuntime()) {
-      return invoke("inject_mock_danmaku", { username, isAdmin, guardLevel, text });
+      return invoke("inject_mock_danmaku", {
+        username,
+        isAdmin,
+        guardLevel,
+        text,
+        scPriceCny: scPriceCny ?? null,
+      });
     }
     await apiJson("/api/room/mock_danmaku", {
       method: "POST",
@@ -386,6 +393,7 @@ export const fireflyApi = {
         is_admin: isAdmin,
         guard_level: guardLevel,
         text,
+        sc_price_cny: scPriceCny ?? null,
       }),
     });
   },

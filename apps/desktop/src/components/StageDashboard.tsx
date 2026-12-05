@@ -93,7 +93,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
 }) => {
   const [listTab, setListTab] = useState<"queue" | "idle" | "history">("queue");
   const [mockUser, setMockUser] = useState("萤火测试观众");
-  const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin">("normal");
+  const [mockRole, setMockRole] = useState<"normal" | "guard" | "admin" | "sc">("normal");
+  const [mockScPrice, setMockScPrice] = useState(50);
   const [mockText, setMockText] = useState("点歌 夜曲");
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [newPlName, setNewPlName] = useState("");
@@ -244,14 +245,21 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
       ? Math.min(100, Math.max(0, (shownPos / np.duration_secs) * 100))
       : 0;
 
-  const sendMock = async (textOverride?: string) => {
+  const sendMock = async (textOverride?: string, forceScPrice?: number | null) => {
     const text = (textOverride ?? mockText).trim();
     if (!text) return;
+    const scPrice =
+      forceScPrice !== undefined
+        ? forceScPrice
+        : mockRole === "sc"
+        ? Math.max(1, Number(mockScPrice) || 30)
+        : null;
     await fireflyApi.injectMockDanmaku(
       mockUser || "测试观众",
       mockRole === "admin",
       mockRole === "guard" ? 3 : 0,
       text,
+      scPrice,
     );
   };
 
@@ -363,6 +371,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             {isDeferredVideo && (
               <span className="shrink-0 rounded border border-sky-400/40 bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
                 暂存待看
+              </span>
+            )}
+            {item.priority === "gift" && (
+              <span className="shrink-0 rounded border border-amber-300/50 bg-gradient-to-r from-amber-500/30 to-orange-500/25 px-1.5 py-0.5 text-[10px] font-semibold text-amber-100">
+                {item.sc_price_cny ? `SC ¥${item.sc_price_cny} 插队` : "SC 插队"}
               </span>
             )}
             {item.priority === "guard" && (
@@ -709,6 +722,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     <span className="rounded-md border border-white/10 bg-white/5 px-2 py-0.5 text-[11px] text-slate-300">
                       点播：{np.item.requester.name}
                     </span>
+                    {np.item.priority === "gift" && (
+                      <span className="rounded-md border border-amber-300/50 bg-gradient-to-r from-amber-500/30 to-orange-500/25 px-2 py-0.5 text-[11px] font-semibold text-amber-100">
+                        {np.item.sc_price_cny ? `SC ¥${np.item.sc_price_cny} 插队` : "SC 插队"}
+                      </span>
+                    )}
                     {np.effective_mode === "video_stage" ? (
                       <span className="inline-flex items-center gap-1 rounded-md border border-sky-400/40 bg-sky-400/15 px-2 py-0.5 text-[11px] text-sky-200">
                         <Film className="h-3 w-3" /> OBS 独立视频源输出中
@@ -1300,6 +1318,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             ) : (
               [...snapshot.recent_danmaku].reverse().map((dm, idx) => (
                 <div key={`${dm.timestamp_ms}-${idx}`} className="text-xs leading-relaxed">
+                  {dm.sc_price_cny != null && dm.sc_price_cny > 0 && (
+                    <span className="mr-1 rounded border border-amber-300/45 bg-amber-500/25 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-100">
+                      SC ¥{dm.sc_price_cny}
+                    </span>
+                  )}
                   {dm.user.guard_level > 0 && (
                     <span className="mr-1 rounded bg-pink-500/25 px-1.5 py-0.5 text-[10px] text-pink-200">
                       舰长
@@ -1332,6 +1355,16 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   {preset}
                 </button>
               ))}
+              <button
+                onClick={() => {
+                  setMockText("点歌 晴天");
+                  sendMock("点歌 晴天", Math.max(30, mockScPrice || 50));
+                }}
+                className="rounded-lg border border-amber-300/45 bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                title="模拟发送一条达标 SC 点歌插队"
+              >
+                SC ¥{Math.max(30, mockScPrice || 50)} 点歌插队
+              </button>
             </div>
             <div className="flex items-center gap-2">
               <input
@@ -1342,18 +1375,36 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
               />
               <button
                 onClick={() =>
-                  setMockRole((r) => (r === "normal" ? "guard" : r === "guard" ? "admin" : "normal"))
+                  setMockRole((r) =>
+                    r === "normal" ? "guard" : r === "guard" ? "admin" : r === "admin" ? "sc" : "normal",
+                  )
                 }
                 className={`shrink-0 rounded-xl border px-2.5 py-1.5 text-xs transition-colors ${
-                  mockRole === "guard"
+                  mockRole === "sc"
+                    ? "border-amber-300/60 bg-gradient-to-r from-amber-500/30 to-orange-500/25 font-semibold text-amber-100"
+                    : mockRole === "guard"
                     ? "border-pink-400/40 bg-pink-500/20 text-pink-200"
                     : mockRole === "admin"
-                    ? "border-amber-400/40 bg-amber-500/20 text-amber-200"
+                    ? "border-sky-400/40 bg-sky-500/20 text-sky-200"
                     : "border-white/10 bg-black/35 text-slate-400"
                 }`}
+                title="点击切换模拟身份：普通 → 舰长 → 房管 → SC 醒目留言"
               >
-                {mockRole === "guard" ? "舰长" : mockRole === "admin" ? "房管" : "普通"}
+                {mockRole === "sc" ? "SC" : mockRole === "guard" ? "舰长" : mockRole === "admin" ? "房管" : "普通"}
               </button>
+              {mockRole === "sc" && (
+                <div className="flex shrink-0 items-center rounded-xl border border-amber-300/40 bg-black/40 px-2 py-1 text-xs text-amber-200">
+                  <span className="mr-0.5 font-mono text-[11px]">¥</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10000}
+                    value={mockScPrice}
+                    onChange={(e) => setMockScPrice(Math.max(1, Number(e.target.value) || 30))}
+                    className="w-11 bg-transparent font-mono text-xs text-amber-100 outline-none"
+                  />
+                </div>
+              )}
               <input
                 value={mockText}
                 onChange={(e) => setMockText(e.target.value)}

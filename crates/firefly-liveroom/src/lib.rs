@@ -55,6 +55,9 @@ pub struct DanmakuMessage {
     pub text: String,
     pub user: LiveUser,
     pub timestamp_ms: i64,
+    /// Present when this message originated from a SuperChat (醒目留言), carrying RMB amount.
+    #[serde(default)]
+    pub sc_price_cny: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -330,6 +333,19 @@ impl LiveRoomManager {
             room_id,
             text: text.into(),
             user,
+            timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            sc_price_cny: None,
+        }));
+    }
+
+    /// Inject a simulated SuperChat (醒目留言) event through the exact live SC pipeline.
+    pub fn inject_mock_super_chat(&self, user: LiveUser, message: impl Into<String>, price_cny: u64) {
+        let room_id = self.current_room_id().unwrap_or(0);
+        let _ = self.tx.send(LiveRoomEvent::SuperChat(SuperChatEvent {
+            room_id,
+            user,
+            message: message.into(),
+            price_cny,
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
         }));
     }

@@ -303,6 +303,132 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ))}
           </div>
 
+          {/* SC SuperChat Priority Jump Section */}
+          <div className="space-y-3 rounded-2xl border border-amber-400/25 bg-gradient-to-br from-amber-500/[0.08] via-orange-500/[0.04] to-transparent p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="flex items-center gap-2 text-xs font-semibold text-amber-200">
+                  <span>✨ SC 醒目留言点歌插队</span>
+                  <span className="rounded-full border border-amber-300/35 bg-amber-400/15 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                    优先级高于舰长与普通观众
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-400">
+                  观众发送达到门槛金额的 SC（含「点歌 / 点视频 / 点W歌」等指令）自动插队置顶；若该曲已在队列中则自动为老板提权置顶。
+                </p>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-amber-300/30 bg-black/30 px-3 py-1.5 text-xs font-medium text-amber-100">
+                <input
+                  type="checkbox"
+                  checked={cfg.diange.sc_priority_insert !== false}
+                  onChange={(e) =>
+                    patchConfig({
+                      ...cfg,
+                      diange: { ...cfg.diange, sc_priority_insert: e.target.checked },
+                    })
+                  }
+                  className="accent-amber-400"
+                />
+                开启 SC 点歌插队
+              </label>
+            </div>
+
+            {cfg.diange.sc_priority_insert !== false && (
+              <>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs text-slate-300">SC 插队最低金额 (¥)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      value={cfg.diange.sc_min_price_cny ?? 30}
+                      onChange={(e) =>
+                        patchConfig({
+                          ...cfg,
+                          diange: {
+                            ...cfg.diange,
+                            sc_min_price_cny: Math.max(0, Number(e.target.value) || 0),
+                          },
+                        })
+                      }
+                      className="w-24 rounded-xl border border-amber-300/30 bg-black/40 px-3 py-1.5 font-mono text-xs text-amber-200 outline-none focus:border-amber-300"
+                    />
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {[30, 50, 100, 200].map((amt) => (
+                      <button
+                        key={amt}
+                        type="button"
+                        onClick={() =>
+                          patchConfig({
+                            ...cfg,
+                            diange: { ...cfg.diange, sc_min_price_cny: amt },
+                          })
+                        }
+                        className={`rounded-lg border px-2 py-1 font-mono text-[11px] transition-colors ${
+                          (cfg.diange.sc_min_price_cny ?? 30) === amt
+                            ? "border-amber-300/60 bg-amber-400/25 text-amber-100"
+                            : "border-white/10 bg-white/5 text-slate-300 hover:border-amber-300/35"
+                        }`}
+                      >
+                        ¥{amt}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-slate-200">
+                    <span>跳过权限 / 冷却 / 单人上限</span>
+                    <input
+                      type="checkbox"
+                      checked={cfg.diange.sc_bypass_limits !== false}
+                      onChange={(e) =>
+                        patchConfig({
+                          ...cfg,
+                          diange: { ...cfg.diange, sc_bypass_limits: e.target.checked },
+                        })
+                      }
+                      className="accent-amber-400"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-slate-200">
+                    <span>多条 SC 按金额高到低排</span>
+                    <input
+                      type="checkbox"
+                      checked={cfg.diange.sc_sort_by_price !== false}
+                      onChange={(e) =>
+                        patchConfig({
+                          ...cfg,
+                          diange: { ...cfg.diange, sc_sort_by_price: e.target.checked },
+                        })
+                      }
+                      className="accent-amber-400"
+                    />
+                  </label>
+                  <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-slate-200">
+                    <span>SC 立即切当前歌直接播</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(cfg.diange.sc_skip_current_playing)}
+                      onChange={(e) =>
+                        patchConfig({
+                          ...cfg,
+                          diange: { ...cfg.diange, sc_skip_current_playing: e.target.checked },
+                        })
+                      }
+                      className="accent-amber-400"
+                    />
+                  </label>
+                </div>
+                <p className="text-[11px] text-amber-200/75">
+                  小技巧：关闭「允许所有观众点歌」与「允许大航海点歌」并保留「跳过权限」，即可一键切换为「仅限 SC 点歌」模式；黑名单与时长上限仍会保障直播安全。
+                </p>
+              </>
+            )}
+          </div>
+
           {/* Fan Medal Gate */}
           <div className="grid grid-cols-1 gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5 sm:grid-cols-2">
             <div>

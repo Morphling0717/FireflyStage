@@ -150,6 +150,7 @@ export interface DanmakuMessage {
   text: string;
   user: LiveUser;
   timestamp_ms: number;
+  sc_price_cny?: number | null;
 }
 
 export interface QueueItem {
@@ -160,6 +161,7 @@ export interface QueueItem {
   priority: RequestPriority;
   requested_at_ms: number;
   is_idle: boolean;
+  sc_price_cny?: number | null;
 }
 
 export interface BlacklistEntry {
@@ -205,6 +207,11 @@ export interface DiangeConfig {
   user_max: number;
   cooldown_secs: number;
   guard_priority_insert: boolean;
+  sc_priority_insert?: boolean;
+  sc_min_price_cny?: number;
+  sc_bypass_limits?: boolean;
+  sc_sort_by_price?: boolean;
+  sc_skip_current_playing?: boolean;
   skip_idle_on_request: boolean;
   dedupe_in_queue: boolean;
   max_audio_duration_secs: number;

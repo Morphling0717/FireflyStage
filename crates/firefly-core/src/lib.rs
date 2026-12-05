@@ -507,12 +507,13 @@ impl FireflyEngine {
                             format!("SC ¥{} · {}", sc.price_cny, sc.user.name),
                             sc.message.clone(),
                         );
-                        // Also allow SC messages to trigger song/video requests!
+                        // Route SC into unified danmaku pipeline preserving `sc_price_cny` for priority jump & UI badges!
                         let dm = DanmakuMessage {
                             room_id: sc.room_id,
                             text: sc.message,
                             user: sc.user,
                             timestamp_ms: sc.timestamp_ms,
+                            sc_price_cny: Some(sc.price_cny),
                         };
                         let eng = Arc::clone(&engine);
                         tokio::spawn(async move {
@@ -785,13 +786,29 @@ impl FireflyEngine {
             tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, "Privileged UID submitted media request");
         }
 
+        let sc_price_cny = dm.sc_price_cny;
+        let (qualifying_sc_price, sc_bypass_limits) = {
+            let st = self.state.read();
+            let qual = if diange::is_qualifying_sc(&st.config.diange, sc_price_cny) {
+                sc_price_cny
+            } else {
+                None
+            };
+            (qual, qual.is_some() && st.config.diange.sc_bypass_limits)
+        };
+
         let now_secs = chrono::Utc::now().timestamp();
         let pre_check = if is_privileged {
             Ok(())
         } else {
             let st = self.state.read();
-            diange::check_permission(&st.config.diange, &effective_user).and_then(|_| {
-                diange::check_pre_search_limits(
+            let perm_ok = if sc_bypass_limits {
+                Ok(())
+            } else {
+                diange::check_permission(&st.config.diange, &effective_user)
+            };
+            perm_ok.and_then(|_| {
+                diange::check_pre_search_limits_with_sc(
                     &st.config.diange,
                     &effective_user,
                     &cmd.keyword,
@@ -799,6 +816,7 @@ impl FireflyEngine {
                     &st.blacklist,
                     &st.cooldowns,
                     now_secs,
+                    sc_bypass_limits,
                 )
             })
         };
@@ -915,7 +933,7 @@ impl FireflyEngine {
             PlaybackMode::AudioOnly
         };
 
-        // Post-search checks (title/BV blacklist, dedupe, max duration; bypassed for privileged UIDs)
+        // Post-search checks (title/BV blacklist, dedupe with SC promotion, max duration; bypassed for privileged UIDs)
         let post_check = if is_privileged {
             Ok(())
         } else {
@@ -924,13 +942,14 @@ impl FireflyEngine {
                 .now_playing
                 .as_ref()
                 .map(|np| np.item.media.meta.id());
-            diange::check_post_search_rules(
+            diange::check_post_search_rules_with_sc(
                 &st.config.diange,
                 &media,
                 desired_mode,
                 &st.queue,
                 now_id.as_deref(),
                 &st.blacklist,
+                qualifying_sc_price,
             )
         };
 
@@ -939,26 +958,57 @@ impl FireflyEngine {
             return;
         }
 
-        let (item, should_play_immediately) = {
+        let (item, should_play_immediately, inserted_pos, was_sc_promoted) = {
             let mut st = self.state.write();
-            if !is_privileged {
+            if !is_privileged && !sc_bypass_limits {
                 st.cooldowns
                     .insert(diange::user_tracking_key(&effective_user), now_secs);
             }
-            let prio = diange::compute_priority_with_privilege(
+            let prio = diange::compute_priority_full(
                 &st.config.diange,
                 &effective_user,
                 is_privileged,
+                sc_price_cny,
             );
-            let item = QueueItem::new(media.clone(), effective_user.clone(), desired_mode, prio, false);
+            let sc_sort_by_price = st.config.diange.sc_sort_by_price;
+            let sc_skip_current = qualifying_sc_price.is_some()
+                && st.config.diange.sc_skip_current_playing;
 
             let effective_mode = st.config.diange.effective_auto_play_mode();
             let defer_this_item = effective_mode == AutoPlayMode::ManualAll
                 || (effective_mode == AutoPlayMode::AudioOnlyAuto
                     && media.media_kind == MediaKind::Video);
 
+            // If this qualifying SC requests a track already sitting lower in the queue,
+            // upgrade & promote that existing track cleanly instead of duplicating or rejecting!
+            let target_id = media.meta.id();
+            let promoted_existing = if qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
+                st.queue
+                    .iter()
+                    .position(|q| q.media.meta.id() == target_id)
+                    .map(|idx| {
+                        let mut existing = st.queue.remove(idx);
+                        existing.priority = prio;
+                        existing.sc_price_cny = qualifying_sc_price;
+                        existing.requester = effective_user.clone();
+                        existing.playback_mode = desired_mode;
+                        existing
+                    })
+            } else {
+                None
+            };
+            let was_promoted = promoted_existing.is_some();
+
+            let mut item = promoted_existing.unwrap_or_else(|| {
+                QueueItem::new(media.clone(), effective_user.clone(), desired_mode, prio, false)
+            });
+            if qualifying_sc_price.is_some() {
+                item.sc_price_cny = qualifying_sc_price;
+            }
+
             let is_idle_now = !defer_this_item
-                && (st.status == PlayerStatus::Idle
+                && (sc_skip_current
+                    || st.status == PlayerStatus::Idle
                     || (st.config.diange.skip_idle_on_request
                         && st
                             .now_playing
@@ -967,33 +1017,80 @@ impl FireflyEngine {
                             .unwrap_or(false)));
 
             if is_idle_now {
-                (item, true)
+                (item, true, 0usize, was_promoted)
             } else {
-                diange::insert_with_priority(&mut st.queue, item.clone());
-                (item, false)
+                let pos = diange::insert_with_priority_and_sc(
+                    &mut st.queue,
+                    item.clone(),
+                    sc_sort_by_price,
+                );
+                (item, false, pos, was_promoted)
             }
         };
 
         let deferred_video = defer_videos && media.media_kind == MediaKind::Video;
-        let mode_label = if manual_only {
-            "已加入点歌单"
-        } else if deferred_video {
-            "视频已暂存待看"
-        } else if desired_mode == PlaybackMode::VideoStage {
-            "视频点播"
-        } else {
-            "点歌成功"
-        };
-        let toast_detail = if manual_only {
-            if media.meta.provider == "bilibili-video" {
-                format!("{} 点播了《{}》（点击可直跳 B 站）", dm.user.name, media.title)
+        let (mode_label, toast_detail) = if let Some(price) = qualifying_sc_price {
+            let label = if should_play_immediately && !manual_only && !deferred_video {
+                format!("SC ¥{price} 插队开播")
+            } else if was_sc_promoted {
+                format!("SC ¥{price} 插队置顶")
             } else {
-                format!("{} 点播了《{}》（点击可复制歌名）", dm.user.name, media.title)
-            }
-        } else if deferred_video {
-            format!("{} 点播了视频《{}》（已略过自动播放，保留在点歌台待点击）", dm.user.name, media.title)
+                format!("SC ¥{price} 插队成功")
+            };
+            let detail = if should_play_immediately {
+                format!("{} 使用 ¥{price} SC 插队点播《{}》，立即开播", dm.user.name, media.title)
+            } else if was_sc_promoted {
+                format!(
+                    "《{}》已在队列中，已为 {} (SC ¥{price}) 提升至第 {} 位",
+                    media.title,
+                    dm.user.name,
+                    inserted_pos + 1
+                )
+            } else if manual_only {
+                format!(
+                    "{} 使用 ¥{price} SC 插队点播《{}》（当前排第 {} 位）",
+                    dm.user.name,
+                    media.title,
+                    inserted_pos + 1
+                )
+            } else if deferred_video {
+                format!(
+                    "{} 使用 ¥{price} SC 插队点播视频《{}》（已置顶暂存待看，第 {} 位）",
+                    dm.user.name,
+                    media.title,
+                    inserted_pos + 1
+                )
+            } else {
+                format!(
+                    "{} 使用 ¥{price} SC 插队点播《{}》（当前排第 {} 位）",
+                    dm.user.name,
+                    media.title,
+                    inserted_pos + 1
+                )
+            };
+            (label, detail)
         } else {
-            format!("{} 点播了《{}》", dm.user.name, media.title)
+            let label = if manual_only {
+                "已加入点歌单"
+            } else if deferred_video {
+                "视频已暂存待看"
+            } else if desired_mode == PlaybackMode::VideoStage {
+                "视频点播"
+            } else {
+                "点歌成功"
+            };
+            let detail = if manual_only {
+                if media.meta.provider == "bilibili-video" {
+                    format!("{} 点播了《{}》（点击可直跳 B 站）", dm.user.name, media.title)
+                } else {
+                    format!("{} 点播了《{}》（点击可复制歌名）", dm.user.name, media.title)
+                }
+            } else if deferred_video {
+                format!("{} 点播了视频《{}》（已略过自动播放，保留在点歌台待点击）", dm.user.name, media.title)
+            } else {
+                format!("{} 点播了《{}》", dm.user.name, media.title)
+            };
+            (label.to_string(), detail)
         };
         self.emit_toast("success", mode_label, toast_detail);
 
@@ -2538,6 +2635,17 @@ impl FireflyEngine {
         guard_level: u8,
         text: String,
     ) {
+        self.inject_mock_danmaku_with_sc(username, is_admin, guard_level, text, None);
+    }
+
+    pub fn inject_mock_danmaku_with_sc(
+        &self,
+        username: String,
+        is_admin: bool,
+        guard_level: u8,
+        text: String,
+        sc_price_cny: Option<u64>,
+    ) {
         let user = LiveUser {
             uid: format!("mock_{username}"),
             name: username,
@@ -2545,7 +2653,11 @@ impl FireflyEngine {
             guard_level,
             medal: None,
         };
-        self.liveroom.lock().inject_mock_danmaku(user, text);
+        if let Some(price) = sc_price_cny {
+            self.liveroom.lock().inject_mock_super_chat(user, text, price);
+        } else {
+            self.liveroom.lock().inject_mock_danmaku(user, text);
+        }
     }
 
     // ---- Video stage feedback from OBS Overlay / Desktop player ----
@@ -2945,6 +3057,7 @@ mod tests {
                 text: "音量 55%".into(),
                 user: make_user("8628183", "测试号"),
                 timestamp_ms: 1,
+                sc_price_cny: None,
             })
             .await;
         assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
@@ -2956,6 +3069,7 @@ mod tests {
                 text: "点歌 特权插队测试曲".into(),
                 user: make_user("8628183", "测试号"),
                 timestamp_ms: 2,
+                sc_price_cny: None,
             })
             .await;
         let q = engine.snapshot().queue;
@@ -2989,6 +3103,7 @@ mod tests {
                 text: "音量 95%".into(),
                 user: make_user("999999", "普通观众"),
                 timestamp_ms: 3,
+                sc_price_cny: None,
             })
             .await;
         assert!((engine.snapshot().config.volume - 0.55).abs() < 1e-4);
@@ -3004,6 +3119,7 @@ mod tests {
                 text: "音量 90%".into(),
                 user: make_user("8628183", "测试号"),
                 timestamp_ms: 4,
+                sc_price_cny: None,
             })
             .await;
         // Volume must stay 0.55 after revocation!
@@ -3213,6 +3329,152 @@ mod tests {
         assert!(saw_seek, "VideoSeek event must be broadcast");
         assert!(saw_rate, "VideoPlaybackRateChanged event must be broadcast");
         assert!(!engine.list_system_fonts().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sc_request_jumps_queue_bypasses_limits_and_promotes_existing_track() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_sc_jump_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        // Use ManualAll so keyword requests stay deterministic offline without hitting external network APIs
+        engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+
+        // Lock room down to guard-only + tight limits (cooldown=60, user_max=1, sc_min_price_cny=30)
+        {
+            let mut cfg = engine.snapshot().config;
+            cfg.diange.allow_everyone = false;
+            cfg.diange.allow_guard = true;
+            cfg.diange.cooldown_secs = 60;
+            cfg.diange.user_max = 1;
+            cfg.diange.sc_priority_insert = true;
+            cfg.diange.sc_min_price_cny = 30;
+            cfg.diange.sc_bypass_limits = true;
+            cfg.diange.sc_sort_by_price = true;
+            engine.update_config(cfg).expect("update sc config");
+        }
+
+        let guard_user = LiveUser {
+            uid: "2001".into(),
+            name: "舰长一号".into(),
+            is_admin: false,
+            guard_level: 3,
+            medal: None,
+        };
+        let normal_user = LiveUser {
+            uid: "2002".into(),
+            name: "普通老板".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+
+        // 1. Guard queues song A
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 舰长曲目".into(),
+                user: guard_user.clone(),
+                timestamp_ms: 1000,
+                sc_price_cny: None,
+            })
+            .await;
+        assert_eq!(engine.snapshot().queue.len(), 1);
+        assert_eq!(engine.snapshot().queue[0].priority, RequestPriority::Guard);
+
+        // 2. Normal user without SC is blocked (allow_everyone = false)
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 被拦截的歌".into(),
+                user: normal_user.clone(),
+                timestamp_ms: 2000,
+                sc_price_cny: None,
+            })
+            .await;
+        assert_eq!(engine.snapshot().queue.len(), 1);
+
+        // 3. Normal user sends ¥20 SC (< ¥30 threshold) -> still blocked by allow_everyone = false
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 未达标SC曲".into(),
+                user: normal_user.clone(),
+                timestamp_ms: 3000,
+                sc_price_cny: Some(20),
+            })
+            .await;
+        assert_eq!(engine.snapshot().queue.len(), 1);
+
+        // 4. Normal user sends ¥30 SC -> bypasses permission AND jumps ahead of Guard!
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 SC三十曲".into(),
+                user: normal_user.clone(),
+                timestamp_ms: 4000,
+                sc_price_cny: Some(30),
+            })
+            .await;
+
+        // 5. Same normal user immediately sends ¥100 SC -> bypasses cooldown & user_max AND jumps ahead of ¥30 SC!
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 SC一百曲".into(),
+                user: normal_user.clone(),
+                timestamp_ms: 5000,
+                sc_price_cny: Some(100),
+            })
+            .await;
+
+        let q = engine.snapshot().queue;
+        let order: Vec<(&str, RequestPriority, Option<u64>)> = q
+            .iter()
+            .map(|i| (i.media.title.as_str(), i.priority, i.sc_price_cny))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                ("SC一百曲", RequestPriority::Gift, Some(100)),
+                ("SC三十曲", RequestPriority::Gift, Some(30)),
+                ("舰长曲目", RequestPriority::Guard, None),
+            ]
+        );
+
+        // 6. Another user sends ¥200 SC for ALREADY-QUEUED "舰长曲目" -> promotes it to #1 without duplicating!
+        engine
+            .handle_danmaku(DanmakuMessage {
+                room_id: 1,
+                text: "点歌 舰长曲目".into(),
+                user: LiveUser {
+                    uid: "2003".into(),
+                    name: "顶榜老板".into(),
+                    is_admin: false,
+                    guard_level: 0,
+                    medal: None,
+                },
+                timestamp_ms: 6000,
+                sc_price_cny: Some(200),
+            })
+            .await;
+
+        let q2 = engine.snapshot().queue;
+        let order2: Vec<(&str, RequestPriority, Option<u64>)> = q2
+            .iter()
+            .map(|i| (i.media.title.as_str(), i.priority, i.sc_price_cny))
+            .collect();
+        assert_eq!(
+            order2,
+            vec![
+                ("舰长曲目", RequestPriority::Gift, Some(200)),
+                ("SC一百曲", RequestPriority::Gift, Some(100)),
+                ("SC三十曲", RequestPriority::Gift, Some(30)),
+            ]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

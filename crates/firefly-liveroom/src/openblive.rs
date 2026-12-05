@@ -172,6 +172,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                     medal,
                 },
                 timestamp_ms: ts,
+                sc_price_cny: None,
             }))
         }
         "LIVE_OPEN_PLATFORM_SEND_GIFT" => {
@@ -252,8 +253,22 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                 .unwrap_or_default();
             let name = data["uname"].as_str().unwrap_or("SC观众").to_string();
             let message = data["message"].as_str().unwrap_or_default().to_string();
-            let price_cny = data["rmb"].as_u64().unwrap_or(0);
+            let price_cny = data["rmb"]
+                .as_u64()
+                .or_else(|| data["rmb"].as_f64().map(|v| v.round().max(0.0) as u64))
+                .unwrap_or(0);
             let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
+            let medal_name = data["fans_medal_name"].as_str().unwrap_or_default();
+            let medal_level = data["fans_medal_level"].as_u64().unwrap_or(0) as u32;
+            let medal_wearing = data["fans_medal_wearing_status"].as_bool().unwrap_or(true);
+            let medal = if medal_wearing && !medal_name.is_empty() && medal_level > 0 {
+                Some(FanMedal {
+                    name: medal_name.to_string(),
+                    level: medal_level,
+                })
+            } else {
+                None
+            };
             let ts = data["timestamp"]
                 .as_i64()
                 .map(|s| s * 1000)
@@ -266,7 +281,7 @@ pub fn parse_openblive_command(fallback_room_id: u64, val: &serde_json::Value) -
                     name,
                     is_admin: false,
                     guard_level,
-                    medal: None,
+                    medal,
                 },
                 message,
                 price_cny,

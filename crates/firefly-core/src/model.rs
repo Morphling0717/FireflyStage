@@ -32,6 +32,9 @@ pub struct QueueItem {
     pub priority: RequestPriority,
     pub requested_at_ms: i64,
     pub is_idle: bool,
+    /// SuperChat amount in CNY when requested / promoted via SC priority jump.
+    #[serde(default)]
+    pub sc_price_cny: Option<u64>,
 }
 
 impl QueueItem {
@@ -50,6 +53,7 @@ impl QueueItem {
             priority,
             requested_at_ms: chrono::Utc::now().timestamp_millis(),
             is_idle,
+            sc_price_cny: None,
         }
     }
 }

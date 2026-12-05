@@ -345,6 +345,7 @@ pub fn parse_bilibili_command_with_anchor(
                 medal,
             },
             timestamp_ms: chrono::Utc::now().timestamp_millis(),
+            sc_price_cny: None,
         }));
     }
 
@@ -400,23 +401,44 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "SUPER_CHAT_MESSAGE" {
         let data = &val["data"];
-        let uid = data["uid"].as_u64().unwrap_or(0).to_string();
+        let uid = data["uid"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| data["uid"].as_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| "0".to_string());
         let name = data["user_info"]["uname"]
             .as_str()
             .unwrap_or("SC观众")
             .to_string();
         let message = data["message"].as_str().unwrap_or_default().to_string();
-        let price_cny = data["price"].as_u64().unwrap_or(0);
-        let guard_level = data["user_info"]["guard_level"].as_u64().unwrap_or(0) as u8;
+        let price_cny = data["price"]
+            .as_u64()
+            .or_else(|| data["price"].as_f64().map(|v| v.round().max(0.0) as u64))
+            .unwrap_or(0);
+        let guard_level = data["user_info"]["guard_level"]
+            .as_u64()
+            .or_else(|| data["medal_info"]["guard_level"].as_u64())
+            .unwrap_or(0) as u8;
+        let is_admin = data["user_info"]["manager"].as_u64().unwrap_or(0) == 1;
+        let medal_name = data["medal_info"]["medal_name"].as_str().unwrap_or_default();
+        let medal_level = data["medal_info"]["medal_level"].as_u64().unwrap_or(0) as u32;
+        let medal = if !medal_name.is_empty() && medal_level > 0 {
+            Some(FanMedal {
+                name: medal_name.to_string(),
+                level: medal_level,
+            })
+        } else {
+            None
+        };
 
         return Some(LiveRoomEvent::SuperChat(SuperChatEvent {
             room_id,
             user: LiveUser {
                 uid,
                 name,
-                is_admin: false,
+                is_admin,
                 guard_level,
-                medal: None,
+                medal,
             },
             message,
             price_cny,

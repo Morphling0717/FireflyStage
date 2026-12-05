@@ -67,6 +67,8 @@ struct MockDanmakuBody {
     is_admin: bool,
     guard_level: u8,
     text: String,
+    #[serde(default)]
+    sc_price_cny: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -896,7 +898,13 @@ async fn api_mock_danmaku(
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<MockDanmakuBody>,
 ) -> impl IntoResponse {
-    engine.inject_mock_danmaku(body.username, body.is_admin, body.guard_level, body.text);
+    engine.inject_mock_danmaku_with_sc(
+        body.username,
+        body.is_admin,
+        body.guard_level,
+        body.text,
+        body.sc_price_cny,
+    );
     StatusCode::NO_CONTENT
 }
 

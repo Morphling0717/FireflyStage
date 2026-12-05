@@ -153,6 +153,21 @@ pub struct DiangeConfig {
     pub user_max: usize,
     pub cooldown_secs: u64,
     pub guard_priority_insert: bool,
+    /// Enable SuperChat (SC 醒目留言) song/video request priority jump
+    #[serde(default = "default_true")]
+    pub sc_priority_insert: bool,
+    /// Minimum SC amount in CNY required to qualify for priority jump (default ¥30)
+    #[serde(default = "default_sc_min_price")]
+    pub sc_min_price_cny: u64,
+    /// Allow qualifying SCs to bypass viewer permission, per-user limit, cooldown, and queue cap
+    #[serde(default = "default_true")]
+    pub sc_bypass_limits: bool,
+    /// Rank multiple queued SCs by higher CNY amount first (FIFO on equal amounts)
+    #[serde(default = "default_true")]
+    pub sc_sort_by_price: bool,
+    /// Immediately cut the currently playing song and start playing a qualifying SC request
+    #[serde(default)]
+    pub sc_skip_current_playing: bool,
     pub skip_idle_on_request: bool,
     pub dedupe_in_queue: bool,
     /// Max allowed audio duration in seconds (0 = unlimited)
@@ -200,6 +215,10 @@ pub fn default_privileged_uids() -> Vec<String> {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_sc_min_price() -> u64 {
+    30
 }
 
 fn default_playlist_id() -> String {
@@ -295,6 +314,11 @@ impl Default for DiangeConfig {
             user_max: 5,
             cooldown_secs: 15,
             guard_priority_insert: true,
+            sc_priority_insert: true,
+            sc_min_price_cny: 30,
+            sc_bypass_limits: true,
+            sc_sort_by_price: true,
+            sc_skip_current_playing: false,
             skip_idle_on_request: true,
             dedupe_in_queue: true,
             max_audio_duration_secs: 600,

@@ -88,6 +88,11 @@ export function buildCommandMarqueeItems(diange?: DiangeConfig, qiege?: QiegeCon
     items.push(`${cmd} <${label}>`);
   }
 
+  if (diange.sc_priority_insert !== false) {
+    const minPrice = diange.sc_min_price_cny ?? 30;
+    items.push(minPrice > 0 ? `SC ≥¥${minPrice} 点歌插队` : "SC 点歌插队");
+  }
+
   if (qiege?.enabled) {
     const skipCmd = firstCmd(qiege.commands);
     if (skipCmd) {
@@ -642,6 +647,14 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                         {nowPlaying.item.requester.name}
                       </span>
                     )}
+                    {nowPlaying.item.priority === "gift" && (
+                      <span
+                        className="inline-flex items-center gap-1 rounded-full border border-amber-300/60 bg-amber-500/30 px-2.5 py-0.5 font-semibold text-amber-100"
+                        style={{ fontSize: vFs(11) }}
+                      >
+                        {nowPlaying.item.sc_price_cny ? `SC ¥${nowPlaying.item.sc_price_cny}` : "SC 插队"}
+                      </span>
+                    )}
                   </div>
                   <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: vFs(18) }}>
                     {nowPlaying.item.media.title}
@@ -965,6 +978,14 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     <Film className="h-3 w-3" /> 独立视频源播放中
                   </span>
                 )}
+                {nowPlaying.item.priority === "gift" && (
+                  <span
+                    className="shrink-0 rounded-md border border-amber-300/55 bg-gradient-to-r from-amber-500/35 to-orange-500/30 px-2 py-0.5 font-semibold text-amber-100"
+                    style={{ fontSize: fs(11) }}
+                  >
+                    {nowPlaying.item.sc_price_cny ? `SC ¥${nowPlaying.item.sc_price_cny} 插队` : "SC 插队"}
+                  </span>
+                )}
                 {nowPlaying.item.requester.guard_level > 0 && (
                   <span
                     className="shrink-0 rounded-md border border-pink-400/35 bg-pink-500/20 px-2 py-0.5 font-medium text-pink-200"
@@ -1069,6 +1090,14 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               </span>
               {item.playback_mode === "video_stage" && (
                 <Film className="h-4 w-4 shrink-0 text-sky-400" />
+              )}
+              {item.priority === "gift" && (
+                <span
+                  className="shrink-0 rounded border border-amber-300/55 bg-amber-500/25 px-1.5 py-0.5 font-mono font-semibold text-amber-100"
+                  style={{ fontSize: fs(10) }}
+                >
+                  {item.sc_price_cny ? `SC ¥${item.sc_price_cny}` : "SC"}
+                </span>
               )}
               <span className="truncate font-medium text-white">{item.media.title}</span>
               <span

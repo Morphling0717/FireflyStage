@@ -140,6 +140,14 @@ pub fn check_permission(cfg: &DiangeConfig, user: &LiveUser) -> Result<(), Strin
     }
 }
 
+/// Returns `true` when this request came from a SuperChat meeting the configured priority jump threshold.
+pub fn is_qualifying_sc(cfg: &DiangeConfig, sc_price_cny: Option<u64>) -> bool {
+    cfg.sc_priority_insert
+        && sc_price_cny
+            .map(|price| price >= cfg.sc_min_price_cny)
+            .unwrap_or(false)
+}
+
 /// Validate queue limits, per-user limits, cooldown, and pre-search blacklist.
 pub fn check_pre_search_limits(
     cfg: &DiangeConfig,
@@ -150,17 +158,45 @@ pub fn check_pre_search_limits(
     cooldowns: &HashMap<String, i64>,
     now_secs: i64,
 ) -> Result<(), String> {
-    // User UID blacklist
+    check_pre_search_limits_with_sc(
+        cfg,
+        user,
+        keyword,
+        queue,
+        blacklist,
+        cooldowns,
+        now_secs,
+        false,
+    )
+}
+
+/// Validate pre-search limits; qualifying SCs with `sc_bypass_limits` still respect blacklists
+/// while bypassing soft queue caps, per-user limits, and cooldowns.
+#[allow(clippy::too_many_arguments)]
+pub fn check_pre_search_limits_with_sc(
+    cfg: &DiangeConfig,
+    user: &LiveUser,
+    keyword: &str,
+    queue: &[QueueItem],
+    blacklist: &[BlacklistEntry],
+    cooldowns: &HashMap<String, i64>,
+    now_secs: i64,
+    bypass_soft_limits: bool,
+) -> Result<(), String> {
+    // User UID blacklist (always enforced)
     if is_user_blacklisted(blacklist, &user.uid) {
         return Err(format!("用户 {} 在点歌黑名单中", user.name));
     }
 
-    // Keyword blacklist
+    // Keyword blacklist (always enforced)
     if let Some(reason) = match_keyword_blacklist(blacklist, keyword) {
         return Err(format!("点歌关键词命中黑名单: {reason}"));
     }
 
-    // Bypass cooldown/limits for room admins if needed? Still enforce QueueMax safety cap.
+    if bypass_soft_limits {
+        return Ok(());
+    }
+
     if queue.len() >= cfg.queue_max {
         return Err(format!("点歌队列已满（上限 {} 首）", cfg.queue_max));
     }
@@ -190,7 +226,8 @@ pub fn check_pre_search_limits(
     Ok(())
 }
 
-/// Post-search validation: title/BV blacklist, dedupe, and max duration guard.
+/// Post-search validation: title/BV blacklist, dedupe (optionally allowing SC to promote an already-queued item),
+/// and max duration guard.
 pub fn check_post_search_rules(
     cfg: &DiangeConfig,
     media: &MediaInfo,
@@ -199,16 +236,39 @@ pub fn check_post_search_rules(
     now_playing_id: Option<&str>,
     blacklist: &[BlacklistEntry],
 ) -> Result<(), String> {
+    check_post_search_rules_with_sc(cfg, media, mode, queue, now_playing_id, blacklist, None)
+}
+
+pub fn check_post_search_rules_with_sc(
+    cfg: &DiangeConfig,
+    media: &MediaInfo,
+    mode: PlaybackMode,
+    queue: &[QueueItem],
+    now_playing_id: Option<&str>,
+    blacklist: &[BlacklistEntry],
+    qualifying_sc_price: Option<u64>,
+) -> Result<(), String> {
     if let Some(reason) = match_media_blacklist(blacklist, media) {
         return Err(format!("曲目命中黑名单: {reason}"));
     }
 
     if cfg.dedupe_in_queue {
         let target_id = media.meta.id();
-        if now_playing_id == Some(target_id.as_str())
-            || queue.iter().any(|q| q.media.meta.id() == target_id)
-        {
-            return Err(format!("《{}》已在播放或队列中", media.title));
+        if now_playing_id == Some(target_id.as_str()) {
+            return Err(format!("《{}》正在播放中", media.title));
+        }
+        if let Some(existing) = queue.iter().find(|q| q.media.meta.id() == target_id) {
+            let can_sc_promote = qualifying_sc_price
+                .map(|price| {
+                    existing.priority < RequestPriority::Gift
+                        || (existing.priority == RequestPriority::Gift
+                            && cfg.sc_sort_by_price
+                            && price > existing.sc_price_cny.unwrap_or(0))
+                })
+                .unwrap_or(false);
+            if !can_sc_promote {
+                return Err(format!("《{}》已在播放或队列中", media.title));
+            }
         }
     }
 
@@ -229,7 +289,7 @@ pub fn check_post_search_rules(
 }
 
 pub fn compute_priority(cfg: &DiangeConfig, user: &LiveUser) -> RequestPriority {
-    compute_priority_with_privilege(cfg, user, false)
+    compute_priority_full(cfg, user, false, None)
 }
 
 pub fn compute_priority_with_privilege(
@@ -237,8 +297,19 @@ pub fn compute_priority_with_privilege(
     user: &LiveUser,
     is_privileged: bool,
 ) -> RequestPriority {
+    compute_priority_full(cfg, user, is_privileged, None)
+}
+
+pub fn compute_priority_full(
+    cfg: &DiangeConfig,
+    user: &LiveUser,
+    is_privileged: bool,
+    sc_price_cny: Option<u64>,
+) -> RequestPriority {
     if user.uid == "host" || is_privileged {
         RequestPriority::Host
+    } else if is_qualifying_sc(cfg, sc_price_cny) {
+        RequestPriority::Gift
     } else if cfg.guard_priority_insert && user.is_guard() {
         RequestPriority::Guard
     } else {
@@ -246,15 +317,37 @@ pub fn compute_priority_with_privilege(
     }
 }
 
-/// Insert a queue item preserving priority bands (Host > Gift > Guard > Normal) in FIFO order within each band.
+/// Insert a queue item preserving priority bands (`Host > Gift(SC) > Guard > Normal`).
+/// Within the `Gift(SC)` band, higher SC amounts jump ahead of lower SC amounts when `sc_sort_by_price` is true;
+/// equal priority & equal SC amount stay strictly FIFO.
 pub fn insert_with_priority(queue: &mut Vec<QueueItem>, item: QueueItem) -> usize {
+    insert_with_priority_and_sc(queue, item, true)
+}
+
+pub fn insert_with_priority_and_sc(
+    queue: &mut Vec<QueueItem>,
+    item: QueueItem,
+    sc_sort_by_price: bool,
+) -> usize {
     if item.priority == RequestPriority::Normal {
         queue.push(item);
         return queue.len() - 1;
     }
+    let item_price = item.sc_price_cny.unwrap_or(0);
     let pos = queue
         .iter()
-        .position(|existing| existing.priority < item.priority)
+        .position(|existing| {
+            if existing.priority < item.priority {
+                true
+            } else if existing.priority == item.priority
+                && item.priority == RequestPriority::Gift
+                && sc_sort_by_price
+            {
+                existing.sc_price_cny.unwrap_or(0) < item_price
+            } else {
+                false
+            }
+        })
         .unwrap_or(queue.len());
     queue.insert(pos, item);
     pos
@@ -411,5 +504,57 @@ mod tests {
 
         let titles: Vec<&str> = queue.iter().map(|i| i.media.title.as_str()).collect();
         assert_eq!(titles, vec!["guard1", "guard2", "normal1", "normal2"]);
+    }
+
+    #[test]
+    fn sc_priority_jumps_ahead_of_guard_and_sorts_by_price_fifo_on_ties() {
+        let cfg = DiangeConfig::default();
+        let normal_user = LiveUser {
+            uid: "100".into(),
+            name: "普通观众".into(),
+            is_admin: false,
+            guard_level: 0,
+            medal: None,
+        };
+        assert_eq!(
+            compute_priority_full(&cfg, &normal_user, false, Some(29)),
+            RequestPriority::Normal
+        );
+        assert_eq!(
+            compute_priority_full(&cfg, &normal_user, false, Some(30)),
+            RequestPriority::Gift
+        );
+
+        let make = |title: &str, prio: RequestPriority, sc: Option<u64>| {
+            let mut q = QueueItem::new(
+                MediaInfo {
+                    title: title.into(),
+                    artist: "A".into(),
+                    artists: vec!["A".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(180),
+                    media_kind: MediaKind::Audio,
+                    meta: MediaMeta::new("netease", title),
+                },
+                normal_user.clone(),
+                PlaybackMode::AudioOnly,
+                prio,
+                false,
+            );
+            q.sc_price_cny = sc;
+            q
+        };
+
+        let mut queue = Vec::new();
+        insert_with_priority_and_sc(&mut queue, make("normal", RequestPriority::Normal, None), true);
+        insert_with_priority_and_sc(&mut queue, make("guard", RequestPriority::Guard, None), true);
+        insert_with_priority_and_sc(&mut queue, make("sc30_a", RequestPriority::Gift, Some(30)), true);
+        insert_with_priority_and_sc(&mut queue, make("sc100", RequestPriority::Gift, Some(100)), true);
+        insert_with_priority_and_sc(&mut queue, make("sc30_b", RequestPriority::Gift, Some(30)), true);
+        insert_with_priority_and_sc(&mut queue, make("host", RequestPriority::Host, None), true);
+
+        let titles: Vec<&str> = queue.iter().map(|i| i.media.title.as_str()).collect();
+        assert_eq!(titles, vec!["host", "sc100", "sc30_a", "sc30_b", "guard", "normal"]);
     }
 }

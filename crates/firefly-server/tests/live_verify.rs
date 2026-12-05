@@ -209,6 +209,7 @@ async fn live_verify_user_feedback_batch() {
             text: "点W歌 夜曲".into(),
             user: user.clone(),
             timestamp_ms: 1001,
+            sc_price_cny: None,
         })
         .await;
     engine
@@ -217,6 +218,7 @@ async fn live_verify_user_feedback_batch() {
             text: "点Q歌 晴天".into(),
             user,
             timestamp_ms: 1002,
+            sc_price_cny: None,
         })
         .await;
     let q = engine.snapshot().queue;

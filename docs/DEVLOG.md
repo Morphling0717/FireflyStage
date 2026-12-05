@@ -340,3 +340,15 @@
    - **酷狗音乐** (`kugou.rs`)：新增纯 Rust KRC 解密（16 字节 XOR + zlib 解压 + `[language:base64]` JSON `type=1` 译文提取），优先拉取 KRC 原生双语并保留 LRC 兜底，酷狗从此具备毫秒级对齐双语歌词。
    - **咪咕音乐** (`migu.rs`)：新增同步拉取 `trcUrl` 中文译文轨道并与 `lrcUrl` 对齐。
 3. **全量验证**：工作区单元测试升至 46/46 全部通过；新增 `live_verify_all_platform_bilingual_lyrics` 全曲回放测试，对网易云（含 `降温` / `无 意` / `연애의 조건` / `前前前世` / `Shape of You` / `I'M A BLACKHOLE` / `下一站` / `Lemon`）、QQ、酷我、酷狗、咪咕共 19 首真实双语歌曲逐行回放校验，全部 `max_stuck <= 1` 零卡滞、零占位符泄露。
+
+
+### Milestone 11: SC 醒目留言点歌插队系统
+1. **双协议 SC 事件全链路保留金额与粉丝牌** (`crates/firefly-liveroom/src/lib.rs`, `bilibili.rs`, `openblive.rs`)：
+   - 补全 B 站直连 `SUPER_CHAT_MESSAGE` 与官方 OpenBLive `LIVE_OPEN_PLATFORM_SUPER_CHAT` 的粉丝牌、房管与浮点金额解析，在 `DanmakuMessage` 与 `QueueItem` 中新增 `sc_price_cny: Option<u64>`（`#[serde(default)]` 向后兼容），并提供 `inject_mock_super_chat` 走真实 SC 事件通道。
+2. **SC 点歌插队规则引擎与智能提权** (`crates/firefly-core/src/config.rs`, `plugins/diange.rs`, `lib.rs`)：
+   - 新增 5 项持久化配置：`sc_priority_insert`（默认开）、`sc_min_price_cny`（默认 ¥30）、`sc_bypass_limits`（跳过权限/冷却/单人上限/软队列上限，保留黑名单与时长安全校验，支持一键“仅限 SC 点歌”）、`sc_sort_by_price`（多条 SC 按金额从高到低排序、同金额先进先出）、`sc_skip_current_playing`（可选 SC 立即切掉当前歌曲直接开播）。
+   - SC 优先级位于 `RequestPriority::Gift`（高于舰长 `Guard` 与普通观众 `Normal`，仅次于主播手动置顶 `Host`）；若 SC 点的曲目已在队列后排，自动将其提权并插队置顶而不触发重复点歌拦截。
+3. **规则面板、指令测试台与 OBS 叠加层全套可视化** (`RulesPanel.tsx`, `StageDashboard.tsx`, `ObsOverlayView.tsx`)：
+   - 「规则与指令」新增「SC 醒目留言点歌插队」专属配置区与 `¥30/¥50/¥100/¥200` 快捷门槛按钮；
+   - 「实时弹幕与指令测试台」新增 SC 身份切换、金额输入框与一键「SC 点歌插队」模拟按钮，队列/正在播放/弹幕流均显示金色 `SC ¥XX` 徽标；
+   - OBS 点歌板、队列项、独立视频 HUD 显示 `SC ¥XX` 标识，底部指令走马灯自动追加 `SC ≥¥XX 点歌插队` 提示。

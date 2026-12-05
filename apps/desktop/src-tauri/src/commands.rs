@@ -258,10 +258,11 @@ pub fn inject_mock_danmaku(
     is_admin: bool,
     guard_level: u8,
     text: String,
+    sc_price_cny: Option<u64>,
 ) {
     state
         .engine
-        .inject_mock_danmaku(username, is_admin, guard_level, text);
+        .inject_mock_danmaku_with_sc(username, is_admin, guard_level, text, sc_price_cny);
 }
 
 #[tauri::command]
