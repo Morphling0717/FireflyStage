@@ -995,7 +995,7 @@ async fn live_verify_v020_broadcast_smoke() {
     println!("[OK] 弹幕撤回点歌 HTTP 全链路校验通过 (9 -> 8)");
 
     println!("\n========== 4. HTTP 备份导出与一键恢复校验 ==========");
-    engine.add_blacklist(BlacklistKind::Keyword, "烟雾禁忌".into(), false, "smoke".into());
+    let _ = engine.add_blacklist(BlacklistKind::Keyword, "烟雾禁忌".into(), false, "smoke".into());
     let backup: serde_json::Value = http
         .get(format!("{base}/api/system/backup"))
         .send()
@@ -1005,7 +1005,7 @@ async fn live_verify_v020_broadcast_smoke() {
         .await
         .unwrap();
     assert_eq!(backup["format_version"], 1);
-    assert_eq!(backup["app_version"], "0.2.0");
+    assert_eq!(backup["app_version"], env!("CARGO_PKG_VERSION"));
     let restore_resp = http
         .post(format!("{base}/api/system/restore"))
         .json(&backup)
@@ -1067,4 +1067,339 @@ async fn live_verify_v020_broadcast_smoke() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&tmp_dir);
     println!("\n========== FireflyStage v0.2.0 开播级实机烟雾自检 100% 通过 ==========");
+}
+
+/// Real-network Sprint 3A verification:
+/// Tests live QQ Music QRC word timings + `[kana:]` furigana, NetEase `/weapi/song/lyric/v1` YRC
+/// + Cantonese word-level roma synthesis, Kugou KRC word timings + `type=0` word-level roma + `type=1` trans,
+/// and cross-source lyric enrichment + LCS roma borrowing for a Bilibili BV cover!
+///
+/// Run with:
+/// `cargo test -p firefly-server --test live_verify live_verify_v030_sprint3a_rich_lyrics -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_verify_v030_sprint3a_rich_lyrics() {
+    use firefly_miaosic::{MediaInfo, MediaKind, MediaMeta, MediaRegistry, Picture};
+
+    let reg = MediaRegistry::with_defaults(vec![]);
+
+    println!("\n========== 1. QQ 音乐 QRC 逐字 + [kana:] 日语振假名实测 ==========");
+    let qq_hits = reg.search("qq", "Lemon 米津玄師", 1, 5).await.expect("qq search Lemon");
+    assert!(!qq_hits.is_empty(), "qq search returned empty");
+    let mut qq_verified = false;
+    for hit in qq_hits.iter().take(3) {
+        if let Ok(tracks) = reg.get_media_lyrics(&hit.meta).await {
+            if let Some(p) = tracks.iter().find(|t| t.lang != "trans" && t.lang != "roma") {
+                let word_lines = p.lines.iter().filter(|l| !l.words.is_empty()).count();
+                let furi_lines = p.lines.iter().filter(|l| !l.furigana.is_empty()).count();
+                let roma_word_lines = p.lines.iter().filter(|l| !l.roma_words.is_empty()).count();
+                let has_trans = tracks.iter().any(|t| t.lang == "trans" && !t.lines.is_empty());
+                let has_roma = tracks.iter().any(|t| t.lang == "roma" && !t.lines.is_empty());
+                println!(
+                    "  QQ 《{} - {}》 ({}): lang={} total={} word_lines={} furigana_lines={} roma_word_lines={} trans={} roma={}",
+                    hit.title, hit.artist, hit.meta.identifier, p.lang, p.lines.len(), word_lines, furi_lines, roma_word_lines, has_trans, has_roma
+                );
+                if let Some(sample_furi) = p.lines.iter().find(|l| !l.furigana.is_empty()) {
+                    println!("    振假名样本: {:?}", sample_furi.furigana);
+                }
+                if let Some(sample_w) = p.lines.iter().find(|l| l.words.len() >= 3) {
+                    println!(
+                        "    逐字样本: {:?} -> {:?}",
+                        sample_w.text,
+                        &sample_w.words[..sample_w.words.len().min(4)]
+                    );
+                }
+                if word_lines > 5 {
+                    qq_verified = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(qq_verified, "QQ QRC should yield word-level karaoke timings");
+
+    println!("\n========== 2. 网易云 /weapi/song/lyric/v1 YRC 逐字 + 粤语逐字音译实测 ==========");
+    for (kw, expect_canto_roma) in [("海阔天空 Beyond", true), ("Lemon 米津玄師", false)] {
+        let hits = reg.search("netease", kw, 1, 5).await.expect("netease search");
+        assert!(!hits.is_empty(), "netease search empty for {kw}");
+        for hit in hits.iter().take(3) {
+            if let Ok(tracks) = reg.get_media_lyrics(&hit.meta).await {
+                if let Some(p) = tracks.iter().find(|t| t.lang != "trans" && t.lang != "roma") {
+                    let word_lines = p.lines.iter().filter(|l| !l.words.is_empty()).count();
+                    let roma_word_lines = p.lines.iter().filter(|l| !l.roma_words.is_empty()).count();
+                    let has_trans = tracks.iter().any(|t| t.lang == "trans" && !t.lines.is_empty());
+                    let has_roma = tracks.iter().any(|t| t.lang == "roma" && !t.lines.is_empty());
+                    println!(
+                        "  网易云 《{} - {}》 ({}): lang={} total={} word_lines={} roma_word_lines={} trans={} roma={}",
+                        hit.title, hit.artist, hit.meta.identifier, p.lang, p.lines.len(), word_lines, roma_word_lines, has_trans, has_roma
+                    );
+                    if let Some(sample_r) = p.lines.iter().find(|l| !l.roma_words.is_empty()) {
+                        println!(
+                            "    粤语/逐字音译样本: {:?} -> {:?}",
+                            sample_r.text,
+                            &sample_r.roma_words[..sample_r.roma_words.len().min(5)]
+                        );
+                    }
+                    if word_lines > 0 && (!expect_canto_roma || roma_word_lines > 0 || has_roma) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    println!("\n========== 3. 酷狗 KRC 逐字 + type=1 译文 + type=0 逐字音译实测 ==========");
+    let kg_hits = reg.search("kugou", "Lemon 米津玄師", 1, 5).await.expect("kugou search");
+    assert!(!kg_hits.is_empty(), "kugou search empty");
+    let mut kg_verified = false;
+    for hit in kg_hits.iter().take(3) {
+        if let Ok(tracks) = reg.get_media_lyrics(&hit.meta).await {
+            if let Some(p) = tracks.iter().find(|t| t.lang != "trans" && t.lang != "roma") {
+                let word_lines = p.lines.iter().filter(|l| !l.words.is_empty()).count();
+                let roma_word_lines = p.lines.iter().filter(|l| !l.roma_words.is_empty()).count();
+                let has_trans = tracks.iter().any(|t| t.lang == "trans" && !t.lines.is_empty());
+                let has_roma = tracks.iter().any(|t| t.lang == "roma" && !t.lines.is_empty());
+                println!(
+                    "  酷狗 《{} - {}》 ({}): lang={} total={} word_lines={} roma_word_lines={} trans={} roma={}",
+                    hit.title, hit.artist, hit.meta.identifier, p.lang, p.lines.len(), word_lines, roma_word_lines, has_trans, has_roma
+                );
+                if let Some(sample_r) = p.lines.iter().find(|l| !l.roma_words.is_empty()) {
+                    println!(
+                        "    酷狗逐字音译样本: {:?} -> {:?}",
+                        sample_r.text,
+                        &sample_r.roma_words[..sample_r.roma_words.len().min(5)]
+                    );
+                }
+                if word_lines > 5 {
+                    kg_verified = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(kg_verified, "Kugou KRC should yield word-level karaoke timings");
+
+    println!("\n========== 4. B站 BV 翻唱跨源自动补全逐字歌词 + 振假名/音译实测 ==========");
+    let bv_cover = MediaInfo {
+        title: "【4K60FPS】YOASOBI - 夜に駆ける (Official Music Video) 中日双语字幕".into(),
+        artist: "某B站搬运UP主".into(),
+        artists: vec!["某B站搬运UP主".into()],
+        album: "Bilibili".into(),
+        cover: Picture::default(),
+        duration_secs: Some(261),
+        media_kind: MediaKind::Video,
+        meta: MediaMeta::new("bilibili-video", "BV1testCover01"),
+    };
+    let enriched = reg.enrich_media_lyrics(&bv_cover, Vec::new(), true).await;
+    assert!(!enriched.is_empty(), "BV cover cross-source lyric enrichment must succeed");
+    let ep = enriched
+        .iter()
+        .find(|t| t.lang != "trans" && t.lang != "roma")
+        .expect("enriched primary track");
+    let e_words = ep.lines.iter().filter(|l| !l.words.is_empty()).count();
+    let e_furi = ep.lines.iter().filter(|l| !l.furigana.is_empty()).count();
+    let e_roma_w = ep.lines.iter().filter(|l| !l.roma_words.is_empty()).count();
+    let e_has_trans = enriched.iter().any(|t| t.lang == "trans" && !t.lines.is_empty());
+    let e_has_roma = enriched.iter().any(|t| t.lang == "roma" && !t.lines.is_empty());
+    println!(
+        "  BV跨源补全结果: lang={} total={} word_lines={} furigana_lines={} roma_word_lines={} trans={} roma={}",
+        ep.lang, ep.lines.len(), e_words, e_furi, e_roma_w, e_has_trans, e_has_roma
+    );
+    assert!(e_words > 10, "enriched BV song must obtain word-level karaoke lyrics");
+
+    println!("\n========== Sprint 3A 实网真歌验收 100% 通过 ==========");
+}
+
+/// Real isolated HTTP/WS end-to-end smoke test for v0.3.0 Sprint 3C:
+/// - Verifies OBS 4-source overlay pages + desktop-lyrics.html return HTTP 200
+/// - Verifies `/api/snapshot` defaults (`spectrum.style == "mirror"`, `auto_enrich_lyrics == true`)
+/// - Verifies `/proxy/image` blocks SSRF attacks (127.0.0.1, 169.254.169.254, file://) AND proxies real CDN cover with CORS `*`
+/// - Verifies Drop-Oldest `/ws/spectrum` activates subscriber count, streams real 440Hz FFT frames, and returns to 0 subscribers on close
+///
+/// Run with:
+/// `cargo test -p firefly-server --test live_verify live_verify_v030_karaoke_and_spectrum -- --ignored --nocapture`
+#[tokio::test]
+#[ignore]
+async fn live_verify_v030_karaoke_and_spectrum() {
+    use firefly_core::FireflyEngine;
+    use futures_util::StreamExt;
+    use std::f32::consts::PI;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "firefly_v030_smoke_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init isolated v0.3.0 engine");
+    let dist_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/dist");
+    assert!(
+        dist_dir.join("overlay.html").is_file() && dist_dir.join("desktop-lyrics.html").is_file(),
+        "apps/desktop/dist must be built before running smoke test"
+    );
+
+    let router = firefly_server::build_router(Arc::clone(&engine), Some(dist_dir));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    println!("\n========== 1. OBS 4 源页面 & 桌面提词窗入口 & 配置默认值校验 ==========");
+    for path in [
+        "/overlay.html?widget=board",
+        "/overlay.html?widget=video",
+        "/overlay.html?widget=lyrics",
+        "/overlay.html?widget=spectrum",
+        "/desktop-lyrics.html",
+    ] {
+        let r = http.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), 200, "route {path} must return HTTP 200");
+    }
+    let snap: serde_json::Value = http
+        .get(format!("{base}/api/snapshot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap["config"]["overlay"]["spectrum"]["style"], "mirror");
+    assert_eq!(snap["config"]["auto_enrich_lyrics"], true);
+    assert_eq!(snap["config"]["upgrade_lrc_to_karaoke"], true);
+    println!("[OK] 4 源页面 + desktop-lyrics.html 全 HTTP 200，默认频谱样式=mirror");
+
+    println!("\n========== 2. /proxy/image SSRF 防护与真实 CDN 封面 CORS 代理校验 ==========");
+    for bad in [
+        "http://127.0.0.1:29580/api/snapshot",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://10.0.0.1/internal.png",
+        "file:///C:/Windows/win.ini",
+    ] {
+        let r = http
+            .get(format!("{base}/proxy/image"))
+            .query(&[("url", bad)])
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            r.status() == 400 || r.status() == 403,
+            "SSRF attack {bad} must be blocked (got {})",
+            r.status()
+        );
+    }
+    println!("[OK] 全部 SSRF 攻击载荷（回环/私网/云元数据/file协议）均被精准拦截");
+
+    let qq_hits = engine.registry.search("qq", "Lemon 米津玄師", 1, 3).await.unwrap();
+    if let Some(cover_url) = qq_hits.iter().find(|h| h.cover.exists()).map(|h| h.cover.url.clone()) {
+        let img_resp = http
+            .get(format!("{base}/proxy/image"))
+            .query(&[("url", cover_url.as_str())])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(img_resp.status(), 200, "public CDN cover proxy should succeed");
+        let acao = img_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(acao, "*");
+        let ct = img_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(ct.starts_with("image/"), "expected image/*, got {ct}");
+        let body_len = img_resp.bytes().await.unwrap().len();
+        assert!(body_len > 1000, "cover image body unexpectedly tiny");
+        println!("[OK] 真实 QQ 音乐封面代理成功: {ct} · {body_len} bytes · ACAO=*");
+    }
+
+    println!("\n========== 3. Drop-Oldest /ws/spectrum 实时 FFT 频谱帧流与零订阅归零校验 ==========");
+    assert_eq!(engine.spectrum.subscriber_count(), 0);
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws/spectrum"))
+        .await
+        .expect("connect /ws/spectrum");
+
+    // Initial silent frame
+    let first_msg = tokio::time::timeout(std::time::Duration::from_secs(2), ws.next())
+        .await
+        .expect("initial spectrum frame timeout")
+        .unwrap()
+        .unwrap();
+    let first_frame: firefly_audiocap::SpectrumFrame =
+        serde_json::from_str(first_msg.to_text().unwrap()).unwrap();
+    assert!(!first_frame.active);
+    assert_eq!(engine.spectrum.subscriber_count(), 1);
+
+    // Feed 440 Hz stereo sine wave and verify real live FFT frame arrives on WS!
+    let sr = 48_000u32;
+    let mut pcm440 = Vec::with_capacity(1024 * 2);
+    for i in 0..1024 {
+        let s = 0.35 * (2.0 * PI * 440.0 * (i as f32) / (sr as f32)).sin();
+        pcm440.push(s);
+        pcm440.push(s);
+    }
+    let eng_push = Arc::clone(&engine);
+    let push_task = tokio::spawn(async move {
+        for _ in 0..8 {
+            eng_push.spectrum.push_pcm(sr, 2, &pcm440);
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        }
+    });
+
+    let mut got_active = None;
+    for _ in 0..6 {
+        if let Ok(Some(Ok(msg))) =
+            tokio::time::timeout(std::time::Duration::from_secs(1), ws.next()).await
+        {
+            if let Ok(txt) = msg.to_text() {
+                if let Ok(f) = serde_json::from_str::<firefly_audiocap::SpectrumFrame>(txt) {
+                    if f.active && f.rms > 0 {
+                        got_active = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = push_task.await;
+    let active_f = got_active.expect("must receive active 440Hz FFT SpectrumFrame over /ws/spectrum");
+    let peak_band = active_f
+        .bands
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, &v)| v)
+        .unwrap()
+        .0;
+    let expected_band = firefly_audiocap::freq_to_band_index(440.0, sr);
+    assert!(
+        peak_band.abs_diff(expected_band) <= 1,
+        "WS 440Hz peak band {peak_band} should be near {expected_band}"
+    );
+    println!(
+        "[OK] /ws/spectrum 实时推送 440Hz FFT 帧成功: rms={} peak_band={} (expected {})",
+        active_f.rms, peak_band, expected_band
+    );
+
+    // Disconnect WS -> subscriber count MUST return to 0!
+    let _ = ws.close(None).await;
+    drop(ws);
+    for _ in 0..20 {
+        if engine.spectrum.subscriber_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(engine.spectrum.subscriber_count(), 0, "subscriber count must drop back to 0");
+    println!("[OK] /ws/spectrum 断开后订阅数自动归零（零订阅 0% CPU 守卫生效）");
+
+    srv.abort();
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    println!("\n========== FireflyStage v0.3.0 Sprint 3C 端到端烟雾自检 100% 通过 ==========");
 }

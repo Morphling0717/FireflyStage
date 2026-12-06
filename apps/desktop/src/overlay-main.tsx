@@ -7,7 +7,7 @@ import "./index.css";
 function parseWidgetParam(): ObsWidgetMode {
   const params = new URLSearchParams(window.location.search);
   const w = (params.get("widget") || "").trim().toLowerCase();
-  if (w === "board" || w === "video" || w === "lyrics" || w === "all") {
+  if (w === "board" || w === "video" || w === "lyrics" || w === "spectrum" || w === "all") {
     return w;
   }
   return "auto";
@@ -22,6 +22,7 @@ const ObsOverlayApp: React.FC = () => {
   } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const resyncTimerRef = useRef<number | null>(null);
+  const hasWsSnapshotRef = useRef(false);
   const widgetMode = useMemo(() => parseWidgetParam(), []);
 
   const fetchFreshSnapshot = async () => {
@@ -39,17 +40,25 @@ const ObsOverlayApp: React.FC = () => {
   useEffect(() => {
     let closed = false;
     let timer: number | null = null;
+    let openFallbackTimer: number | null = null;
 
     const connect = () => {
       if (closed) return;
+      hasWsSnapshotRef.current = false;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const host = window.location.host || "127.0.0.1:29580";
       const ws = new WebSocket(`${proto}//${host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        // Belt-and-suspenders fresh snapshot fetch in case OBS just woke from cache/sleep
-        fetchFreshSnapshot();
+        // Only fall back to HTTP snapshot if the WS initial snapshot does not arrive shortly,
+        // avoiding a race where an older HTTP response overwrites newer WS events.
+        if (openFallbackTimer) window.clearTimeout(openFallbackTimer);
+        openFallbackTimer = window.setTimeout(() => {
+          if (!closed && !hasWsSnapshotRef.current) {
+            fetchFreshSnapshot();
+          }
+        }, 400);
       };
 
       ws.onmessage = (evt) => {
@@ -57,6 +66,7 @@ const ObsOverlayApp: React.FC = () => {
           const ev = JSON.parse(evt.data) as EngineEvent;
           switch (ev.event) {
             case "snapshot":
+              hasWsSnapshotRef.current = true;
               setSnapshot(ev.data);
               break;
             case "status_changed":
@@ -73,9 +83,11 @@ const ObsOverlayApp: React.FC = () => {
                   now_playing: {
                     ...prev.now_playing,
                     position_secs: ev.data.position_secs,
+                    position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
                     duration_secs: ev.data.duration_secs,
                     lyric_now: ev.data.lyric_now,
                     lyric_trans: ev.data.lyric_trans,
+                    lyric_roma: ev.data.lyric_roma,
                   },
                 };
               });
@@ -99,6 +111,7 @@ const ObsOverlayApp: React.FC = () => {
                       now_playing: {
                         ...prev.now_playing,
                         position_secs: ev.data.position_secs,
+                        initial_seek_secs: ev.data.position_secs,
                       },
                     }
                   : prev,
@@ -131,6 +144,7 @@ const ObsOverlayApp: React.FC = () => {
     return () => {
       closed = true;
       if (timer) window.clearTimeout(timer);
+      if (openFallbackTimer) window.clearTimeout(openFallbackTimer);
       if (resyncTimerRef.current) window.clearTimeout(resyncTimerRef.current);
       wsRef.current?.close();
     };
@@ -151,6 +165,12 @@ const ObsOverlayApp: React.FC = () => {
         fetchFreshSnapshot();
       }, 350);
     }
+    return () => {
+      if (resyncTimerRef.current) {
+        window.clearTimeout(resyncTimerRef.current);
+        resyncTimerRef.current = null;
+      }
+    };
   }, [snapshot?.status, snapshot?.now_playing?.item.id, snapshot?.now_playing?.effective_mode, snapshot?.now_playing?.proxy_url, snapshot?.now_playing?.position_secs]);
 
   if (!snapshot) return null;
@@ -163,14 +183,20 @@ const ObsOverlayApp: React.FC = () => {
 
   const isVideoOnly = widgetMode === "video";
   const isLyricsOnly = widgetMode === "lyrics";
+  const isSpectrumOnly = widgetMode === "spectrum";
   const videoFillCanvas = resolveVideoWidget(snapshot.config.overlay).fill_canvas;
+  const isCombinedFullscreenVideo =
+    (widgetMode === "all" ||
+      (widgetMode === "auto" && snapshot.config.overlay.separate_video_source === false)) &&
+    snapshot.config.overlay.video_layout === "fullscreen" &&
+    snapshot.now_playing?.effective_mode === "video_stage";
 
   return (
     <div
       className={
-        isVideoOnly && videoFillCanvas
+        (isVideoOnly && videoFillCanvas) || isCombinedFullscreenVideo
           ? "h-full w-full"
-          : isLyricsOnly
+          : isLyricsOnly || isSpectrumOnly
           ? "w-full p-2"
           : "p-2"
       }
@@ -186,7 +212,11 @@ const ObsOverlayApp: React.FC = () => {
         qiege={snapshot.config.qiege}
         volume={snapshot.config.volume}
         muted={snapshot.config.muted}
+        pauseFadeEnabled={snapshot.config.pause_fade_enabled !== false}
+        pauseFadeMs={snapshot.config.pause_fade_ms ?? 450}
         videoPlaybackRate={snapshot.config.video_playback_rate ?? 1}
+        lyricOffsetMs={snapshot.config.lyric_offset_ms ?? 0}
+        serverPort={snapshot.config.server_port}
         videoSeekSignal={videoSeekSignal}
         isLiveObs={true}
         audioEnabled={snapshot.config.video_audio_output === "obs_overlay"}

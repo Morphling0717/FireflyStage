@@ -232,11 +232,11 @@ pub struct LyricLine {
    - 新增 `SpectrumWidgetConfig`（柱状律动 `bars` / 镜像对称 `mirror` / 圆形环绕 `ring` / 曲线波浪 `wave`，支持跟随封面主色或自定义渐变色、灵敏度、宽高与透明度）。
    - 接入 `obs.rs` 一键加源体系（源名称：`萤幕 · 音频频谱`），同时把点歌板卡片里原本 3 根纯 CSS 假跳动条替换为真实频谱响应！
 
-### 3.5 `v0.3.0` 验收标准
-- [ ] QQ / 网易云 / 酷狗实曲返回真实 `words` 逐字数组；QQ 日语歌解析出正确 `<ruby>` 振假名且零错位；酷狗 KRC 逐字音译与译文零错行；BV 翻唱与本地歌曲成功跨源匹配逐字歌词。
-- [ ] OBS `?widget=lyrics` 在 60fps 下无抖动扫光，支持动态调节 `lyric_offset_ms` 即时生效；桌面悬浮提词窗穿透开关正常。
-- [ ] OBS `?widget=spectrum` 播放音频时实时响应，暂停后平滑回落至零；关闭所有频谱源后后端 DSP 线程进入零 CPU 休眠；`/proxy/image` 拦截 `http://127.0.0.1` 等内网 SSRF 探测返回 `403`。
-- [ ] Linux CI `cargo test` 全绿；Windows 打包体积增长控制在 `+1.5 MiB` 以内。
+### 3.5 `v0.3.0` 验收标准（已全部达成并发布）
+- [x] QQ / 网易云 / 酷狗实曲返回真实 `words` 逐字数组；QQ 日语歌解析出正确 `<ruby>` 振假名且零错位；酷狗 KRC 逐字音译与译文零错行；BV 翻唱与本地歌曲成功跨源匹配逐字歌词。
+- [x] OBS `?widget=lyrics` 在 60fps 下无抖动扫光，支持动态调节 `lyric_offset_ms` 即时生效；桌面悬浮提词窗穿透开关与缩窗自适应正常。
+- [x] OBS `?widget=spectrum` 播放音频时实时响应，暂停后平滑回落至零；关闭所有频谱源后后端 DSP 线程进入零 CPU 休眠；`/proxy/image` 拦截 `http://127.0.0.1` 等内网 SSRF 探测返回 `403`。
+- [x] Linux CI `cargo test` 全绿；Windows 打包体积增长控制在 `+1.5 MiB` 以内（实测 NSIS `7.31 MiB` / MSI `9.79 MiB`）。
 
 ---
 

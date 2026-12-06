@@ -49,9 +49,26 @@ pub fn evaluate_volume_command_with_privilege(
         .map(|s| s.trim_start_matches(|c: char| c.is_whitespace() || c == ':' || c == '：').trim())
         .unwrap_or_default();
 
-    let min_v = cfg.min_volume.clamp(0.0, 1.0);
-    let max_v = cfg.max_volume.clamp(min_v, 1.0);
-    let step = cfg.step.clamp(0.01, 0.5);
+    let min_v = if cfg.min_volume.is_finite() {
+        cfg.min_volume.clamp(0.0, 1.0)
+    } else {
+        0.05
+    };
+    let max_v = if cfg.max_volume.is_finite() {
+        cfg.max_volume.clamp(min_v, 1.0)
+    } else {
+        1.0_f32.max(min_v)
+    };
+    let step = if cfg.step.is_finite() {
+        cfg.step.clamp(0.01, 0.5)
+    } else {
+        0.1
+    };
+    let cur_v = if current_volume.is_finite() {
+        current_volume.clamp(0.0, 1.0)
+    } else {
+        0.75
+    };
     let actor = if is_privileged {
         format!("开发者调试账号 {} (UID:{})", user.name, user.uid)
     } else {
@@ -63,7 +80,7 @@ pub fn evaluate_volume_command_with_privilege(
         .split('|')
         .any(|c| c.trim().eq_ignore_ascii_case(head))
     {
-        let next = (current_volume + step).clamp(min_v, max_v);
+        let next = (cur_v + step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
             reason: format!("{actor} 将音量调大至 {}%", (next * 100.0).round() as i32),
@@ -75,7 +92,7 @@ pub fn evaluate_volume_command_with_privilege(
         .split('|')
         .any(|c| c.trim().eq_ignore_ascii_case(head))
     {
-        let next = (current_volume - step).clamp(min_v, max_v);
+        let next = (cur_v - step).clamp(min_v, max_v);
         return VolumeDecision::SetVolume {
             new_volume: next,
             reason: format!("{actor} 将音量调小至 {}%", (next * 100.0).round() as i32),
@@ -90,12 +107,14 @@ pub fn evaluate_volume_command_with_privilege(
     {
         let cleaned = arg.trim_end_matches('%');
         if let Ok(val) = cleaned.parse::<f32>() {
-            let normalized = if val > 1.0 { val / 100.0 } else { val };
-            let next = normalized.clamp(min_v, max_v);
-            return VolumeDecision::SetVolume {
-                new_volume: next,
-                reason: format!("{actor} 将音量设为 {}%", (next * 100.0).round() as i32),
-            };
+            if val.is_finite() && val >= 0.0 {
+                let normalized = if val > 1.0 { val / 100.0 } else { val };
+                let next = normalized.clamp(min_v, max_v);
+                return VolumeDecision::SetVolume {
+                    new_volume: next,
+                    reason: format!("{actor} 将音量设为 {}%", (next * 100.0).round() as i32),
+                };
+            }
         }
     }
 
@@ -152,6 +171,26 @@ mod tests {
                 assert!((new_volume - cfg.max_volume).abs() < 1e-4);
             }
             _ => panic!("expected clamped SetVolume"),
+        }
+
+        // Non-finite and negative danmaku arguments MUST be rejected cleanly
+        for bad in ["音量 NaN", "音量 inf", "音量 -inf", "音量 infinity", "音量 -50"] {
+            assert_eq!(
+                evaluate_volume_command(&cfg, bad, &admin, 0.5),
+                VolumeDecision::Ignored,
+                "malicious volume danmaku must be ignored: {bad}"
+            );
+        }
+
+        // Corrupted NaN config bounds must never emit NaN
+        cfg.min_volume = f32::NAN;
+        cfg.max_volume = f32::INFINITY;
+        cfg.step = f32::NAN;
+        match evaluate_volume_command(&cfg, "音量调大", &admin, f32::NAN) {
+            VolumeDecision::SetVolume { new_volume, .. } => {
+                assert!(new_volume.is_finite() && (0.0..=1.0).contains(&new_volume));
+            }
+            _ => panic!("expected sanitized SetVolume"),
         }
     }
 }

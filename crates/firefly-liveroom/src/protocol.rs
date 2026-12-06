@@ -73,6 +73,9 @@ pub fn decode_packets(raw: &[u8]) -> Vec<DecodedPacket> {
     out
 }
 
+/// Safety ceiling on decompressed Zlib / Brotli payload per packet (4 MiB) to prevent OOM bombs.
+const MAX_DECOMPRESSED_PACKET_BYTES: u64 = 4 * 1024 * 1024;
+
 fn decode_recursive(mut slice: &[u8], out: &mut Vec<DecodedPacket>, depth: u8) {
     if depth > 4 {
         return;
@@ -102,7 +105,7 @@ fn decode_recursive(mut slice: &[u8], out: &mut Vec<DecodedPacket>, depth: u8) {
                 let code = serde_json::from_slice::<serde_json::Value>(body)
                     .ok()
                     .and_then(|v| v["code"].as_i64())
-                    .unwrap_or(0);
+                    .unwrap_or(-1);
                 out.push(DecodedPacket::AuthReply { code });
             }
             5 => match proto_ver {
@@ -112,16 +115,26 @@ fn decode_recursive(mut slice: &[u8], out: &mut Vec<DecodedPacket>, depth: u8) {
                     }
                 }
                 2 => {
-                    let mut dec = ZlibDecoder::new(body);
+                    let dec = ZlibDecoder::new(body);
                     let mut decompressed = Vec::new();
-                    if dec.read_to_end(&mut decompressed).is_ok() {
+                    if dec
+                        .take(MAX_DECOMPRESSED_PACKET_BYTES + 1)
+                        .read_to_end(&mut decompressed)
+                        .is_ok()
+                        && (decompressed.len() as u64) <= MAX_DECOMPRESSED_PACKET_BYTES
+                    {
                         decode_recursive(&decompressed, out, depth + 1);
                     }
                 }
                 3 => {
-                    let mut dec = brotli::Decompressor::new(body, 4096);
+                    let dec = brotli::Decompressor::new(body, 4096);
                     let mut decompressed = Vec::new();
-                    if dec.read_to_end(&mut decompressed).is_ok() {
+                    if dec
+                        .take(MAX_DECOMPRESSED_PACKET_BYTES + 1)
+                        .read_to_end(&mut decompressed)
+                        .is_ok()
+                        && (decompressed.len() as u64) <= MAX_DECOMPRESSED_PACKET_BYTES
+                    {
                         decode_recursive(&decompressed, out, depth + 1);
                     }
                 }
@@ -196,6 +209,30 @@ mod tests {
         match &decoded[0] {
             DecodedPacket::JsonCommand(val) => assert_eq!(val["cmd"], "SEND_GIFT"),
             other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_zlib_decompression_bomb_and_malformed_auth_reply() {
+        // 5 MiB of zeros compresses into ~5 KiB via zlib — must be rejected at the 4 MiB ceiling
+        let huge_payload = vec![0u8; 5 * 1024 * 1024];
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&huge_payload).unwrap();
+        let bomb_bytes = enc.finish().unwrap();
+        let outer = encode_packet(ProtoVer::Zlib, OpCode::Message, 1, &bomb_bytes);
+        let decoded = decode_packets(&outer);
+        assert!(
+            decoded.is_empty(),
+            "decompression bomb > 4 MiB must be dropped cleanly"
+        );
+
+        // Malformed AuthReply body must decode as failure (-1), never 0
+        let bad_auth = encode_packet(ProtoVer::PlainJson, OpCode::AuthReply, 1, b"not-json");
+        let decoded_auth = decode_packets(&bad_auth);
+        assert_eq!(decoded_auth.len(), 1);
+        match decoded_auth[0] {
+            DecodedPacket::AuthReply { code } => assert_eq!(code, -1),
+            ref other => panic!("expected AuthReply, got {other:?}"),
         }
     }
 }

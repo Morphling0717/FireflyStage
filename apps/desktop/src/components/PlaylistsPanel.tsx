@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarSync,
   Check,
@@ -60,10 +60,21 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     text: string;
   } | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+  const pendingSelectIdRef = useRef<string | null>(null);
 
-  // Keep selectedId pointing to a valid playlist if playlists change (e.g. deletion or new import)
+  // Keep selectedId & importTarget pointing to valid playlists if playlists change,
+  // while preserving a newly created/imported/synced playlist until the next snapshot arrives!
   useEffect(() => {
     if (playlists.length === 0) return;
+    if (pendingSelectIdRef.current) {
+      if (playlists.some((p) => p.id === pendingSelectIdRef.current)) {
+        setSelectedId(pendingSelectIdRef.current);
+        pendingSelectIdRef.current = null;
+        return;
+      }
+      // Wait for upcoming snapshot containing the newly created playlist instead of reverting immediately
+      return;
+    }
     if (!playlists.some((p) => p.id === selectedId)) {
       const fallback =
         playlists.find((p) => p.id === snapshot.active_playlist_id)?.id ??
@@ -71,6 +82,12 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
       setSelectedId(fallback);
     }
   }, [playlists, selectedId, snapshot.active_playlist_id]);
+
+  useEffect(() => {
+    if (importTarget !== "__new__" && !playlists.some((p) => p.id === importTarget)) {
+      setImportTarget("__new__");
+    }
+  }, [playlists, importTarget]);
 
   // Fetch provider auth status so we can show NetEase Daily Recommend login guidance
   useEffect(() => {
@@ -130,10 +147,13 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
       const fresh = await fireflyApi.getSnapshot();
       const created = fresh.saved_playlists.find((p) => !beforeIds.has(p.id));
       if (created) {
+        pendingSelectIdRef.current = created.id;
         setSelectedId(created.id);
       } else if (uri.includes("discover/recommend/taste")) {
+        pendingSelectIdRef.current = "netease_daily_recommend";
         setSelectedId("netease_daily_recommend");
       } else if (target) {
+        pendingSelectIdRef.current = target;
         setSelectedId(target);
       }
     } catch (e) {
@@ -148,6 +168,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     setStatusBanner(null);
     try {
       const count = await fireflyApi.syncNetEaseDaily();
+      pendingSelectIdRef.current = "netease_daily_recommend";
       setSelectedId("netease_daily_recommend");
       showBanner(
         "ok",
@@ -180,6 +201,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     try {
       const pl = await fireflyApi.createPlaylist(name);
       setNewPlaylistName("");
+      pendingSelectIdRef.current = pl.id;
       setSelectedId(pl.id);
       showBanner("ok", `已创建新歌单「${pl.name}」`);
     } catch (e) {
@@ -247,7 +269,8 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       {/* Top Header: Import & NetEase Daily Recommend & Playback Policy */}
       <div className="glass-panel rounded-3xl p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
@@ -409,9 +432,9 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
       </div>
 
       {/* Main Split: Left Saved Playlists List + Right Track Explorer */}
-      <div className="grid min-h-[480px] flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Left: Saved Playlists Sidebar */}
-        <div className="glass-panel flex h-[540px] flex-col overflow-hidden rounded-3xl p-4 lg:col-span-4">
+        <div className="glass-panel flex h-[480px] min-w-0 flex-col overflow-hidden rounded-3xl p-4 xl:col-span-4 xl:h-[540px]">
           <div className="mb-3 flex items-center justify-between px-1">
             <span className="text-sm font-semibold text-white">
               我的歌单列表 ({playlists.length})
@@ -528,7 +551,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
         </div>
 
         {/* Right: Selected Playlist Detail & Track List */}
-        <div className="glass-panel flex h-[540px] flex-col overflow-hidden rounded-3xl p-5 lg:col-span-8">
+        <div className="glass-panel flex h-[520px] min-w-0 flex-col overflow-hidden rounded-3xl p-5 xl:col-span-8 xl:h-[540px]">
           {selectedPlaylist ? (
             <>
               {/* Playlist Header */}
@@ -776,6 +799,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
             </div>
           )}
         </div>
+      </div>
       </div>
     </div>
   );

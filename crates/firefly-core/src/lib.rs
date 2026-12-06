@@ -101,10 +101,24 @@ fn quality_to_video_label(q: Quality) -> &'static str {
 
 const MAX_CONSECUTIVE_PLAY_ERRORS: u32 = 3;
 
+/// Accepting-style float sanitizer: rejects NaN/Infinity/negative values cleanly before JSON serialization.
+#[inline]
+fn finite_non_neg(v: f64, max: f64) -> f64 {
+    if v >= 0.0 && v <= max {
+        v
+    } else if v > max && v.is_finite() {
+        max
+    } else {
+        0.0
+    }
+}
+
 struct EngineState {
     config: AppConfig,
     status: PlayerStatus,
     now_playing: Option<NowPlaying>,
+    /// Monotonic instant when `now_playing.position_secs` was last sampled (cleared while paused/idle).
+    position_sample_instant: Option<std::time::Instant>,
     queue: Vec<QueueItem>,
     saved_playlists: Vec<SavedPlaylist>,
     idle_cursor: usize,
@@ -112,6 +126,12 @@ struct EngineState {
     duration_skip_triggered: bool,
     /// Monotonic counter incremented on every `play_item` / `stop` to prevent stale async fetches from overwriting newer tracks.
     play_generation: u64,
+    /// Monotonic counter for `set_video_quality` so slower older fetches never overwrite a newer selection.
+    video_quality_gen: u64,
+    /// Set when the user pauses during `PlayerStatus::Loading` so playback starts paused cleanly.
+    pending_pause_on_start: bool,
+    /// Track ID for which `report_video_ended` has already been processed (idempotency guard).
+    video_ended_for_track: Option<String>,
     /// Consecutive playback errors counter; trips circuit breaker at `MAX_CONSECUTIVE_PLAY_ERRORS`.
     consecutive_play_errors: u32,
     /// Concurrent in-flight danmaku searches reserved before async lookup so spam bursts cannot bypass cooldown/limits.
@@ -179,6 +199,7 @@ pub struct FireflyEngine {
     pub registry: Arc<MediaRegistry>,
     pub proxy_store: Arc<MediaProxyStore>,
     pub events: EventBus,
+    pub spectrum: Arc<firefly_audiocap::SpectrumHub>,
     data_dir: PathBuf,
     storage: Arc<Storage>,
     audio: Arc<AudioController>,
@@ -235,6 +256,7 @@ impl FireflyEngine {
         let registry = Arc::new(MediaRegistry::with_defaults(local_dirs));
         registry.restore_all_sessions(&sessions);
 
+        let spectrum = Arc::new(firefly_audiocap::SpectrumHub::new());
         let (audio_ev_tx, audio_ev_rx) = tokio_mpsc::unbounded_channel();
         let audio = Arc::new(AudioController::spawn(
             base_dir.join("cache"),
@@ -243,6 +265,7 @@ impl FireflyEngine {
             config.mpv_path.clone(),
             config.mpv_extra_args.clone(),
             config.loudness,
+            Arc::clone(&spectrum),
             audio_ev_tx,
         ));
 
@@ -268,6 +291,7 @@ impl FireflyEngine {
             registry,
             proxy_store: Arc::new(MediaProxyStore::default()),
             events: EventBus::new(2048),
+            spectrum,
             data_dir: base_dir,
             storage,
             audio,
@@ -277,12 +301,16 @@ impl FireflyEngine {
                 config,
                 status: PlayerStatus::Idle,
                 now_playing: None,
+                position_sample_instant: None,
                 queue,
                 saved_playlists,
                 idle_cursor: 0,
                 last_idle_index: None,
                 duration_skip_triggered: false,
                 play_generation: 0,
+                video_quality_gen: 0,
+                pending_pause_on_start: false,
+                video_ended_for_track: None,
                 consecutive_play_errors: 0,
                 in_flight_total: 0,
                 in_flight_by_user: HashMap::new(),
@@ -375,6 +403,8 @@ impl FireflyEngine {
                     } => {
                         let mut changed = None;
                         let mut exceeded_reason = None;
+                        let mut became_playing = false;
+                        let mut should_pause_backend = false;
                         {
                             let mut st = engine.state.write();
                             let skip_on_play = st.config.diange.skip_on_play_exceed;
@@ -388,7 +418,7 @@ impl FireflyEngine {
                             if let Some(np) = st.now_playing.as_mut() {
                                 if np.item.id == track_id {
                                     if let Some(d) = duration_secs {
-                                        if d > 0.0 {
+                                        if d > 0.0 && d.is_finite() {
                                             np.duration_secs = d;
                                         }
                                     }
@@ -420,15 +450,41 @@ impl FireflyEngine {
                                 st.duration_skip_triggered = true;
                                 st.consecutive_play_errors = 0;
                             } else if changed.is_some() {
-                                st.status = PlayerStatus::Playing;
                                 st.consecutive_play_errors = 0;
+                                // Honor user pause pressed during Loading, and never let a secondary
+                                // `Started` event (e.g. mpv duration change) unpause an already paused track!
+                                if st.pending_pause_on_start || st.status == PlayerStatus::Paused {
+                                    st.pending_pause_on_start = false;
+                                    st.status = PlayerStatus::Paused;
+                                    st.position_sample_instant = None;
+                                    should_pause_backend = true;
+                                } else {
+                                    st.status = PlayerStatus::Playing;
+                                    st.position_sample_instant = Some(std::time::Instant::now());
+                                    if let Some(np_mut) = st.now_playing.as_mut() {
+                                        np_mut.position_at_ms = chrono::Utc::now().timestamp_millis();
+                                    }
+                                    became_playing = true;
+                                }
                             }
+                        }
+                        if should_pause_backend {
+                            engine.audio.pause_with_fade(0);
+                            engine.spectrum.reset_silence();
                         }
                         if let Some(reason) = exceeded_reason {
                             engine.emit_toast("warning", "超长自动切歌", reason);
-                            let _ = engine.play_next().await;
+                            let eng = Arc::clone(&engine);
+                            tokio::spawn(async move {
+                                let _ = eng.play_next_with_reason(false, false).await;
+                            });
                         } else if let Some(np) = changed {
-                            engine.events.publish(EngineEvent::StatusChanged(PlayerStatus::Playing));
+                            let status_now = if became_playing {
+                                PlayerStatus::Playing
+                            } else {
+                                PlayerStatus::Paused
+                            };
+                            engine.events.publish(EngineEvent::StatusChanged(status_now));
                             engine.events.publish(EngineEvent::NowPlayingChanged(Some(np)));
                         }
                     }
@@ -455,14 +511,16 @@ impl FireflyEngine {
                             if mode == AutoPlayMode::ManualAll {
                                 engine.stop();
                             } else {
-                                // In AudioOnlyAuto, play_next() automatically skips deferred videos
-                                // and picks the next audio song (or idle playlist / Idle)!
-                                let _ = engine.play_next().await;
+                                // Spawn off the event-drain loop so slow network/search never blocks ticks/pause!
+                                let eng = Arc::clone(&engine);
+                                tokio::spawn(async move {
+                                    let _ = eng.play_next_with_reason(false, true).await;
+                                });
                             }
                         }
                     }
                     PlayerBackendEvent::Error { track_id, message } => {
-                        let (should_skip, tripped_breaker, err_gen) = {
+                        let (should_skip, tripped_breaker, err_gen, matched) = {
                             let mut st = engine.state.write();
                             let matches = st
                                 .now_playing
@@ -470,19 +528,27 @@ impl FireflyEngine {
                                 .map(|np| np.item.id == track_id)
                                 .unwrap_or(false);
                             if !matches {
-                                (false, false, st.play_generation)
+                                (false, false, st.play_generation, false)
                             } else {
                                 st.status = PlayerStatus::Error;
+                                st.position_sample_instant = None;
                                 st.consecutive_play_errors = st.consecutive_play_errors.saturating_add(1);
                                 let tripped = st.consecutive_play_errors >= MAX_CONSECUTIVE_PLAY_ERRORS;
+                                let auto_mode = st.config.diange.effective_auto_play_mode();
+                                let can_auto_skip = auto_mode != AutoPlayMode::ManualAll
+                                    && has_next_playable_track(&st);
                                 (
-                                    st.config.play_next_on_error && !tripped,
+                                    st.config.play_next_on_error && can_auto_skip && !tripped,
                                     tripped,
                                     st.play_generation,
+                                    true,
                                 )
                             }
                         };
                         engine.emit_toast("error", "播放出错", message);
+                        if matched {
+                            engine.events.publish(EngineEvent::StatusChanged(PlayerStatus::Error));
+                        }
                         if tripped_breaker {
                             engine.emit_toast(
                                 "warning",
@@ -494,10 +560,15 @@ impl FireflyEngine {
                             );
                             engine.publish_full_snapshot();
                         } else if should_skip {
-                            tokio::time::sleep(Duration::from_millis(600)).await;
-                            if engine.is_current_generation(err_gen) {
-                                let _ = engine.play_next_internal(true).await;
-                            }
+                            let eng = Arc::clone(&engine);
+                            tokio::spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(600)).await;
+                                if eng.is_current_generation(err_gen) {
+                                    let _ = eng.play_next_with_reason(true, true).await;
+                                }
+                            });
+                        } else if matched {
+                            engine.publish_full_snapshot();
                         }
                     }
                 }
@@ -669,9 +740,23 @@ impl FireflyEngine {
             .map(|p| p.items.clone())
             .unwrap_or_default();
 
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_playing = st.now_playing.as_ref().map(|np| {
+            let mut cloned = np.clone();
+            let live_pos = live_position_secs(&st, np);
+            cloned.position_secs = live_pos;
+            cloned.position_at_ms = now_ms;
+            let (ln, lt, lr) =
+                compute_active_lyrics(&cloned.lyrics, live_pos, st.config.lyric_offset_ms);
+            cloned.lyric_now = ln;
+            cloned.lyric_trans = lt;
+            cloned.lyric_roma = lr;
+            cloned
+        });
+
         StageSnapshot {
             status: st.status,
-            now_playing: st.now_playing.clone(),
+            now_playing,
             queue: st.queue.clone(),
             idle_playlist: active_items,
             saved_playlists: st.saved_playlists.clone(),
@@ -719,11 +804,11 @@ impl FireflyEngine {
         }
     }
 
-    /// Flush queue/playback state cleanly right before exiting the desktop app.
+    /// Flush queue/playback state cleanly and terminate external audio processes right before exiting.
     pub fn prepare_shutdown(&self) {
         self.persist_queue();
         self.persist_playlists();
-        self.audio.stop();
+        self.audio.shutdown();
         self.liveroom.lock().disconnect_all();
     }
 
@@ -756,6 +841,12 @@ impl FireflyEngine {
                 .map(|np| st.config.is_privileged_uid(&np.item.requester.uid))
                 .unwrap_or(false);
 
+            let position_secs = finite_non_neg(position_secs, 86_400.0);
+            let lyric_offset_ms = st.config.lyric_offset_ms;
+            let is_paused = st.status != PlayerStatus::Playing;
+            let video_rate = st.config.video_playback_rate.clamp(0.5, 2.0);
+            let now_ms = chrono::Utc::now().timestamp_millis();
+
             let Some(np) = st.now_playing.as_mut() else {
                 return;
             };
@@ -763,14 +854,22 @@ impl FireflyEngine {
                 return;
             }
             np.position_secs = position_secs;
+            np.position_at_ms = now_ms;
             if let Some(d) = duration_override {
                 if d > 0.0 && d.is_finite() {
-                    np.duration_secs = d;
+                    np.duration_secs = finite_non_neg(d, 86_400.0);
                 }
             }
-            let (lyric_now, lyric_trans) = compute_active_lyrics(&np.lyrics, position_secs);
+            let (lyric_now, lyric_trans, lyric_roma) =
+                compute_active_lyrics(&np.lyrics, position_secs, lyric_offset_ms);
             np.lyric_now = lyric_now.clone();
             np.lyric_trans = lyric_trans.clone();
+            np.lyric_roma = lyric_roma.clone();
+            let playback_rate = if np.effective_mode == PlaybackMode::VideoStage {
+                video_rate
+            } else {
+                1.0
+            };
 
             let mut reason = None;
             let is_viewer = !np.item.is_idle
@@ -793,7 +892,21 @@ impl FireflyEngine {
                     ));
                 }
             }
-            let tick_data = (position_secs, np.duration_secs, lyric_now, lyric_trans);
+            let tick_data = (
+                position_secs,
+                finite_non_neg(np.duration_secs, 86_400.0),
+                lyric_now,
+                lyric_trans,
+                lyric_roma,
+                now_ms,
+                is_paused,
+                playback_rate,
+            );
+            if !is_paused {
+                st.position_sample_instant = Some(std::time::Instant::now());
+            } else {
+                st.position_sample_instant = None;
+            }
             if reason.is_some() {
                 st.duration_skip_triggered = true;
             }
@@ -805,6 +918,10 @@ impl FireflyEngine {
             duration_secs: tick.1,
             lyric_now: tick.2,
             lyric_trans: tick.3,
+            lyric_roma: tick.4,
+            server_ts_ms: tick.5,
+            is_paused: tick.6,
+            playback_rate: tick.7,
         });
 
         if let Some(reason) = skip_reason {
@@ -844,22 +961,29 @@ impl FireflyEngine {
             return;
         }
 
-        // 1. Check skip / vote-skip (`切歌`)
-        let skip_decision = {
+        // 1. Check skip / vote-skip (`切歌`) — only active when a track is actually playing
+        let (skip_decision, manual_all_skip) = {
             let mut st = self.state.write();
-            let current_uid = st
-                .now_playing
-                .as_ref()
-                .map(|np| np.item.requester.uid.clone());
-            let cfg = st.config.qiege.clone();
-            qiege::evaluate_skip_command_with_privilege(
-                &cfg,
-                &dm.text,
-                &effective_user,
-                current_uid.as_deref(),
-                &mut st.vote_skip_voters,
-                is_privileged,
-            )
+            if st.now_playing.is_none() {
+                (qiege::SkipDecision::Ignored, false)
+            } else {
+                let current_uid = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| np.item.requester.uid.clone());
+                let cfg = st.config.qiege.clone();
+                let is_manual_all =
+                    st.config.diange.effective_auto_play_mode() == AutoPlayMode::ManualAll;
+                let dec = qiege::evaluate_skip_command_with_privilege(
+                    &cfg,
+                    &dm.text,
+                    &effective_user,
+                    current_uid.as_deref(),
+                    &mut st.vote_skip_voters,
+                    is_privileged,
+                );
+                (dec, is_manual_all)
+            }
         };
 
         match skip_decision {
@@ -868,7 +992,12 @@ impl FireflyEngine {
                     tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, "Privileged UID skipped track");
                 }
                 self.emit_toast("info", "弹幕切歌", reason);
-                let _ = self.play_next().await;
+                if manual_all_skip {
+                    // In ManualAll mode, never pop & auto-play the host's manual queue on danmaku skip.
+                    self.stop();
+                } else {
+                    let _ = self.play_next().await;
+                }
                 return;
             }
             qiege::SkipDecision::VoteRecorded { current, threshold } => {
@@ -937,6 +1066,11 @@ impl FireflyEngine {
         // so rapid spam bursts from the same viewer cannot concurrently bypass cooldown or `user_max`.
         let reservation = {
             let mut st = self.state.write();
+            // Prune expired cooldown entries periodically so long streams never grow the map unboundedly
+            if st.cooldowns.len() > 256 {
+                let keep_window = (st.config.diange.cooldown_secs as i64).max(3600);
+                st.cooldowns.retain(|_, &mut ts| now_secs - ts < keep_window);
+            }
             let qualifying = if diange::is_qualifying_sc(&st.config.diange, sc_price_cny) {
                 sc_price_cny
             } else {
@@ -1110,14 +1244,16 @@ impl FireflyEngine {
         };
 
         // Atomically re-verify post-search rules (closing concurrent duplicate-song races!) and enqueue.
-        let enqueue_result: std::result::Result<(QueueItem, bool, usize, bool), String> = {
+        // When starting immediately, atomically reserve the `Loading` slot inside the write lock so
+        // two concurrent requests on `Idle` never overwrite each other and drop the first song!
+        let enqueue_result: std::result::Result<(QueueItem, Option<ReservedPlaySlot>, usize, bool), String> = {
             let mut st = self.state.write();
-            if !is_privileged {
+            let post_ok = if !is_privileged {
                 let now_id = st
                     .now_playing
                     .as_ref()
                     .map(|np| np.item.media.meta.id());
-                if let Err(reason) = diange::check_post_search_rules_with_sc(
+                diange::check_post_search_rules_with_sc(
                     &st.config.diange,
                     &media,
                     desired_mode,
@@ -1125,85 +1261,13 @@ impl FireflyEngine {
                     now_id.as_deref(),
                     &st.blacklist,
                     qualifying_sc_price,
-                ) {
-                    Err(reason)
-                } else {
-                    let prio = diange::compute_priority_full(
-                        &st.config.diange,
-                        &effective_user,
-                        is_privileged,
-                        sc_price_cny,
-                    );
-                    let sc_sort_by_price = st.config.diange.sc_sort_by_price;
-                    let sc_skip_current = qualifying_sc_price.is_some()
-                        && st.config.diange.sc_skip_current_playing;
+                )
+            } else {
+                Ok(())
+            };
 
-                    let effective_mode = st.config.diange.effective_auto_play_mode();
-                    let defer_this_item = effective_mode == AutoPlayMode::ManualAll
-                        || (effective_mode == AutoPlayMode::AudioOnlyAuto
-                            && media.media_kind == MediaKind::Video);
-
-                    let target_id = media.meta.id();
-                    let promoted_existing =
-                        if qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
-                            st.queue
-                                .iter()
-                                .position(|q| {
-                                    q.media.meta.id() == target_id
-                                        && (q.priority < prio
-                                            || (q.priority == RequestPriority::Gift
-                                                && prio == RequestPriority::Gift
-                                                && sc_sort_by_price
-                                                && qualifying_sc_price.unwrap_or(0)
-                                                    > q.sc_price_cny.unwrap_or(0)))
-                                })
-                                .map(|idx| {
-                                    let mut existing = st.queue.remove(idx);
-                                    existing.priority = prio;
-                                    existing.sc_price_cny = qualifying_sc_price;
-                                    existing.requester = effective_user.clone();
-                                    existing.playback_mode = desired_mode;
-                                    existing
-                                })
-                        } else {
-                            None
-                        };
-                    let was_promoted = promoted_existing.is_some();
-
-                    let mut item = promoted_existing.unwrap_or_else(|| {
-                        QueueItem::new(
-                            media.clone(),
-                            effective_user.clone(),
-                            desired_mode,
-                            prio,
-                            false,
-                        )
-                    });
-                    if qualifying_sc_price.is_some() {
-                        item.sc_price_cny = qualifying_sc_price;
-                    }
-
-                    let is_idle_now = !defer_this_item
-                        && (sc_skip_current
-                            || st.status == PlayerStatus::Idle
-                            || (st.config.diange.skip_idle_on_request
-                                && st
-                                    .now_playing
-                                    .as_ref()
-                                    .map(|np| np.item.is_idle)
-                                    .unwrap_or(false)));
-
-                    if is_idle_now {
-                        Ok((item, true, 0usize, was_promoted))
-                    } else {
-                        let pos = diange::insert_with_priority_and_sc(
-                            &mut st.queue,
-                            item.clone(),
-                            sc_sort_by_price,
-                        );
-                        Ok((item, false, pos, was_promoted))
-                    }
-                }
+            if let Err(reason) = post_ok {
+                Err(reason)
             } else {
                 let prio = diange::compute_priority_full(
                     &st.config.diange,
@@ -1218,39 +1282,74 @@ impl FireflyEngine {
                 let defer_this_item = effective_mode == AutoPlayMode::ManualAll
                     || (effective_mode == AutoPlayMode::AudioOnlyAuto
                         && media.media_kind == MediaKind::Video);
-                let mut item = QueueItem::new(
-                    media.clone(),
-                    effective_user.clone(),
-                    desired_mode,
-                    prio,
-                    false,
-                );
+
+                let target_id = media.meta.id();
+                let promoted_existing =
+                    if !is_privileged && qualifying_sc_price.is_some() && st.config.diange.dedupe_in_queue {
+                        st.queue
+                            .iter()
+                            .position(|q| {
+                                q.media.meta.id() == target_id
+                                    && (q.priority < prio
+                                        || (q.priority == RequestPriority::Gift
+                                            && prio == RequestPriority::Gift
+                                            && sc_sort_by_price
+                                            && qualifying_sc_price.unwrap_or(0)
+                                                > q.sc_price_cny.unwrap_or(0)))
+                            })
+                            .map(|idx| {
+                                let mut existing = st.queue.remove(idx);
+                                existing.priority = prio;
+                                existing.sc_price_cny = qualifying_sc_price;
+                                existing.requester = effective_user.clone();
+                                existing.playback_mode = desired_mode;
+                                existing
+                            })
+                    } else {
+                        None
+                    };
+                let was_promoted = promoted_existing.is_some();
+
+                let mut item = promoted_existing.unwrap_or_else(|| {
+                    QueueItem::new(
+                        media.clone(),
+                        effective_user.clone(),
+                        desired_mode,
+                        prio,
+                        false,
+                    )
+                });
                 if qualifying_sc_price.is_some() {
                     item.sc_price_cny = qualifying_sc_price;
                 }
+
                 let is_idle_now = !defer_this_item
                     && (sc_skip_current
                         || st.status == PlayerStatus::Idle
+                        || st.status == PlayerStatus::Error
                         || (st.config.diange.skip_idle_on_request
                             && st
                                 .now_playing
                                 .as_ref()
                                 .map(|np| np.item.is_idle)
                                 .unwrap_or(false)));
+
                 if is_idle_now {
-                    Ok((item, true, 0usize, false))
+                    st.consecutive_play_errors = 0;
+                    let slot = reserve_play_slot(&mut st, &item);
+                    Ok((item, Some(slot), 0usize, was_promoted))
                 } else {
                     let pos = diange::insert_with_priority_and_sc(
                         &mut st.queue,
                         item.clone(),
                         sc_sort_by_price,
                     );
-                    Ok((item, false, pos, false))
+                    Ok((item, None, pos, was_promoted))
                 }
             }
         };
 
-        let (item, should_play_immediately, inserted_pos, was_sc_promoted) = match enqueue_result {
+        let (item, reserved_slot, inserted_pos, was_sc_promoted) = match enqueue_result {
             Ok(tuple) => {
                 reservation_guard.commit();
                 tuple
@@ -1261,6 +1360,7 @@ impl FireflyEngine {
                 return;
             }
         };
+        let should_play_immediately = reserved_slot.is_some();
 
         let deferred_video = defer_videos && media.media_kind == MediaKind::Video;
         let (mode_label, toast_detail) = if let Some(price) = qualifying_sc_price {
@@ -1361,8 +1461,8 @@ impl FireflyEngine {
         };
         self.emit_toast("success", mode_label, toast_detail);
 
-        if should_play_immediately {
-            let _ = self.play_item(item).await;
+        if let Some(slot) = reserved_slot {
+            let _ = self.play_item_reserved(item, slot).await;
         } else {
             self.persist_queue();
             self.publish_full_snapshot();
@@ -1434,23 +1534,27 @@ impl FireflyEngine {
             false,
         );
 
-        let should_start = {
+        let reserved_slot = {
             let mut st = self.state.write();
             let auto_mode = st.config.diange.effective_auto_play_mode();
             let defer_auto = auto_mode == AutoPlayMode::ManualAll
                 || (auto_mode == AutoPlayMode::AudioOnlyAuto
                     && item.media.media_kind == MediaKind::Video);
-            if play_now || (st.status == PlayerStatus::Idle && !defer_auto) {
-                true
+            if play_now
+                || ((st.status == PlayerStatus::Idle || st.status == PlayerStatus::Error)
+                    && !defer_auto)
+            {
+                st.consecutive_play_errors = 0;
+                Some(reserve_play_slot(&mut st, &item))
             } else {
                 let sc_sort = st.config.diange.sc_sort_by_price;
                 diange::insert_with_priority_and_sc(&mut st.queue, item.clone(), sc_sort);
-                false
+                None
             }
         };
 
-        if should_start {
-            self.play_item(item.clone()).await?;
+        if let Some(slot) = reserved_slot {
+            self.play_item_reserved(item.clone(), slot).await?;
         } else {
             self.persist_queue();
             self.publish_full_snapshot();
@@ -1620,11 +1724,11 @@ impl FireflyEngine {
                 sp.auto_daily_sync = true;
                 sp.last_synced_date = Some(today.clone());
                 sp.updated_at_ms = now_ms;
-                // Place right after default playlist (or at index 0 if only default exists and is empty)
-                if st.saved_playlists.len() >= 1 && st.saved_playlists[0].items.is_empty() {
+                // Place at index 0 if the default playlist is empty, otherwise right after index 0
+                if st.saved_playlists.is_empty() || st.saved_playlists[0].items.is_empty() {
                     st.saved_playlists.insert(0, sp);
                 } else {
-                    st.saved_playlists.insert(0, sp);
+                    st.saved_playlists.insert(1, sp);
                 }
             }
         }
@@ -1849,49 +1953,30 @@ impl FireflyEngine {
     /// Play a specific QueueItem right now, automatically coordinating AudioOnly vs VideoStage!
     /// Uses a monotonic `play_generation` token so rapid manual skips or concurrent track starts
     /// never let a slow stale network fetch overwrite or abort a newer track.
-    pub async fn play_item(self: &Arc<Self>, mut item: QueueItem) -> Result<()> {
-        self.audio.stop();
-
-        let (my_gen, effective_mode, server_port, volume, muted, loudness_cfg, video_quality_pref) = {
+    pub async fn play_item(self: &Arc<Self>, item: QueueItem) -> Result<()> {
+        let slot = {
             let mut st = self.state.write();
-            st.play_generation = st.play_generation.wrapping_add(1);
-            let gen = st.play_generation;
-            st.vote_skip_voters.clear();
-            st.duration_skip_triggered = false;
-            st.status = PlayerStatus::Loading;
-            let eff = if item.playback_mode == PlaybackMode::VideoStage
-                && item.media.media_kind == MediaKind::Video
-                && st.config.global_video_enabled
-            {
-                PlaybackMode::VideoStage
-            } else {
-                PlaybackMode::AudioOnly
-            };
-            st.now_playing = Some(NowPlaying {
-                item: item.clone(),
-                effective_mode: eff,
-                stream_token: None,
-                proxy_url: None,
-                duration_secs: item.media.duration_secs.unwrap_or(0) as f64,
-                position_secs: 0.0,
-                video_quality_label: None,
-                initial_seek_secs: 0.0,
-                measured_lufs: None,
-                loudness_gain_db: None,
-                lyrics: Vec::new(),
-                lyric_now: None,
-                lyric_trans: None,
-            });
-            (
-                gen,
-                eff,
-                st.config.server_port,
-                st.config.volume,
-                st.config.muted,
-                st.config.loudness,
-                st.config.video_quality.clone(),
-            )
+            st.consecutive_play_errors = 0;
+            reserve_play_slot(&mut st, &item)
         };
+        self.play_item_reserved(item, slot).await
+    }
+
+    async fn play_item_reserved(
+        self: &Arc<Self>,
+        mut item: QueueItem,
+        slot: ReservedPlaySlot,
+    ) -> Result<()> {
+        self.audio.stop();
+        self.spectrum.reset_silence();
+
+        let my_gen = slot.generation;
+        let effective_mode = slot.effective_mode;
+        let server_port = slot.server_port;
+        let video_quality_pref = slot.video_quality_pref;
+        let auto_enrich_lyrics = slot.auto_enrich_lyrics;
+        let upgrade_lrc_to_karaoke = slot.upgrade_lrc_to_karaoke;
+
         self.persist_queue();
         self.publish_full_snapshot();
 
@@ -1948,11 +2033,17 @@ impl FireflyEngine {
         }
 
         let chosen = urls[0].clone();
-        let lyrics = self
+        let raw_lyrics = self
             .registry
             .get_media_lyrics(&item.media.meta)
             .await
             .unwrap_or_default();
+        let was_pure_music = firefly_miaosic::is_pure_music_lyrics(&raw_lyrics);
+        let lyrics = if was_pure_music {
+            Vec::new()
+        } else {
+            raw_lyrics
+        };
 
         if !self.is_current_generation(my_gen) {
             return Ok(());
@@ -1989,20 +2080,43 @@ impl FireflyEngine {
                 if st.play_generation != my_gen {
                     return Ok(());
                 }
-                st.status = PlayerStatus::Playing;
+                let start_paused = st.pending_pause_on_start || st.status == PlayerStatus::Paused;
+                st.pending_pause_on_start = false;
+                st.status = if start_paused {
+                    PlayerStatus::Paused
+                } else {
+                    PlayerStatus::Playing
+                };
+                st.position_sample_instant = if start_paused {
+                    None
+                } else {
+                    Some(std::time::Instant::now())
+                };
                 st.consecutive_play_errors = 0;
+                let lyric_offset_ms = st.config.lyric_offset_ms;
                 if let Some(np) = st.now_playing.as_mut() {
                     np.stream_token = Some(token);
                     np.proxy_url = Some(proxy_url);
                     np.video_quality_label = Some(resolved_label);
                     np.initial_seek_secs = 0.0;
-                    np.lyrics = lyrics;
-                    let (ln, lt) = compute_active_lyrics(&np.lyrics, np.position_secs);
+                    np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                    np.lyrics = lyrics.clone();
+                    let (ln, lt, lr) =
+                        compute_active_lyrics(&np.lyrics, np.position_secs, lyric_offset_ms);
                     np.lyric_now = ln;
                     np.lyric_trans = lt;
+                    np.lyric_roma = lr;
                 }
             }
             self.publish_full_snapshot();
+            if auto_enrich_lyrics && !was_pure_music {
+                self.spawn_async_lyric_enrichment(
+                    my_gen,
+                    item.media.clone(),
+                    lyrics,
+                    upgrade_lrc_to_karaoke,
+                );
+            }
             Ok(())
         } else {
             // AudioOnly mode: try every candidate CDN URL in order until one downloads cleanly!
@@ -2041,28 +2155,133 @@ impl FireflyEngine {
             let token = self.proxy_store.register(winning_url);
             let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
 
-            {
+            let (actual_vol, loudness_cfg, start_paused) = {
                 let mut st = self.state.write();
                 if st.play_generation != my_gen {
                     return Ok(());
                 }
+                let lyric_offset_ms = st.config.lyric_offset_ms;
+                let start_paused = st.pending_pause_on_start || st.status == PlayerStatus::Paused;
                 if let Some(np) = st.now_playing.as_mut() {
                     np.effective_mode = PlaybackMode::AudioOnly;
                     np.stream_token = Some(token);
                     np.proxy_url = Some(proxy_url);
-                    np.lyrics = lyrics;
-                    let (ln, lt) = compute_active_lyrics(&np.lyrics, np.position_secs);
+                    np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                    np.lyrics = lyrics.clone();
+                    let (ln, lt, lr) =
+                        compute_active_lyrics(&np.lyrics, np.position_secs, lyric_offset_ms);
                     np.lyric_now = ln;
                     np.lyric_trans = lt;
+                    np.lyric_roma = lr;
                 }
-            }
-
-            let actual_vol = if muted { 0.0 } else { volume };
-            self.audio
-                .play_file(item.id.clone(), path, actual_vol, loudness_cfg);
+                // Re-read fresh volume/muted/loudness right before starting audio so changes made
+                // while downloading are immediately honored!
+                let fresh_vol = if st.config.muted { 0.0 } else { st.config.volume };
+                let fresh_loudness = st.config.loudness.sanitized();
+                self.audio.play_file(
+                    item.id.clone(),
+                    path,
+                    fresh_vol,
+                    fresh_loudness,
+                    start_paused,
+                );
+                (fresh_vol, fresh_loudness, start_paused)
+            };
+            let _ = (actual_vol, loudness_cfg, start_paused);
             self.publish_full_snapshot();
+            if auto_enrich_lyrics && !was_pure_music {
+                self.spawn_async_lyric_enrichment(
+                    my_gen,
+                    item.media.clone(),
+                    lyrics,
+                    upgrade_lrc_to_karaoke,
+                );
+            }
             Ok(())
         }
+    }
+
+    /// Spawn a zero-latency background task to enrich missing lyrics, optionally upgrade plain LRC
+    /// to word-level karaoke, and borrow Kugou LCS romanization for Japanese/Korean songs.
+    /// Guarded strictly by `play_generation` so stale completions from skipped tracks are dropped.
+    fn spawn_async_lyric_enrichment(
+        self: &Arc<Self>,
+        my_gen: u64,
+        media: MediaInfo,
+        initial_lyrics: Vec<Lyrics>,
+        allow_upgrade_lrc: bool,
+    ) {
+        let primary = initial_lyrics
+            .iter()
+            .find(|l| l.lang != "trans" && l.lang != "roma" && !l.lines.is_empty());
+        let has_primary = primary
+            .map(|p| {
+                p.lines
+                    .iter()
+                    .filter(|l| {
+                        !l.text.trim().is_empty()
+                            && !firefly_miaosic::lyric::is_metadata_credit_line(&l.text)
+                    })
+                    .count()
+                    >= 2
+            })
+            .unwrap_or(false);
+        let has_words = primary.map(|p| p.has_word_timings()).unwrap_or(false);
+        let needs_roma = primary
+            .map(|p| matches!(p.lang.as_str(), "ja" | "ko"))
+            .unwrap_or(false)
+            && !initial_lyrics
+                .iter()
+                .any(|t| (t.lang == "roma" && !t.lines.is_empty()) || t.has_roma_words());
+
+        if has_primary && (has_words || !allow_upgrade_lrc) && !needs_roma {
+            return;
+        }
+
+        let eng = Arc::clone(self);
+        tokio::spawn(async move {
+            let enriched = eng
+                .registry
+                .enrich_media_lyrics(&media, initial_lyrics.clone(), allow_upgrade_lrc)
+                .await;
+
+            if enriched.is_empty() || enriched == initial_lyrics {
+                return;
+            }
+
+            let updated_np = {
+                let mut st = eng.state.write();
+                if st.play_generation != my_gen {
+                    return;
+                }
+                let lyric_offset_ms = st.config.lyric_offset_ms;
+                let live_pos = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| live_position_secs(&st, np))
+                    .unwrap_or(0.0);
+                let Some(np) = st.now_playing.as_mut() else {
+                    return;
+                };
+                np.lyrics = enriched;
+                let (ln, lt, lr) = compute_active_lyrics(&np.lyrics, live_pos, lyric_offset_ms);
+                np.lyric_now = ln;
+                np.lyric_trans = lt;
+                np.lyric_roma = lr;
+                np.clone()
+            };
+
+            tracing::info!(
+                title = %media.title,
+                provider = %media.meta.provider,
+                has_words = updated_np.lyrics.iter().any(|l| l.has_word_timings()),
+                has_furigana = updated_np.lyrics.iter().any(|l| l.has_furigana()),
+                has_roma = updated_np.lyrics.iter().any(|l| l.lang == "roma" || l.has_roma_words()),
+                "Async cross-source lyric enrichment applied"
+            );
+            eng.events
+                .publish(EngineEvent::NowPlayingChanged(Some(updated_np)));
+        });
     }
 
     async fn handle_play_failure(
@@ -2086,17 +2305,14 @@ impl FireflyEngine {
                 return Ok(());
             }
             st.status = PlayerStatus::Error;
+            st.position_sample_instant = None;
             st.consecutive_play_errors = st.consecutive_play_errors.saturating_add(1);
             let tripped = st.consecutive_play_errors >= MAX_CONSECUTIVE_PLAY_ERRORS;
-            let has_next = match st.config.diange.effective_auto_play_mode() {
-                AutoPlayMode::AutoAll => !st.queue.is_empty(),
-                AutoPlayMode::AudioOnlyAuto => {
-                    st.queue.iter().any(|q| q.media.media_kind != MediaKind::Video)
-                }
-                AutoPlayMode::ManualAll => false,
-            };
+            let has_next = st.config.diange.effective_auto_play_mode() != AutoPlayMode::ManualAll
+                && has_next_playable_track(&st);
             (st.config.play_next_on_error && has_next && !tripped, tripped)
         };
+        self.events.publish(EngineEvent::StatusChanged(PlayerStatus::Error));
         if tripped_breaker {
             self.emit_toast(
                 "warning",
@@ -2111,18 +2327,24 @@ impl FireflyEngine {
         if auto_next {
             tokio::time::sleep(Duration::from_millis(600)).await;
             if self.is_current_generation(my_gen) {
-                let _ = Box::pin(self.play_next_internal(true)).await;
+                let _ = Box::pin(self.play_next_with_reason(true, true)).await;
             }
         }
         Err(anyhow!(reason))
     }
 
+    /// Manually advance to the next track (host Next button / danmaku `切歌`).
+    /// Explicitly skips past the current song even when `PlayOrderMode::RepeatOne` is active.
     pub async fn play_next(self: &Arc<Self>) -> Result<()> {
-        self.play_next_internal(false).await
+        self.play_next_with_reason(false, false).await
     }
 
-    async fn play_next_internal(self: &Arc<Self>, auto_recovery: bool) -> Result<()> {
-        let next_item = {
+    async fn play_next_with_reason(
+        self: &Arc<Self>,
+        auto_recovery: bool,
+        natural_eof: bool,
+    ) -> Result<()> {
+        let next_reserved = {
             let mut st = self.state.write();
             if !auto_recovery {
                 st.consecutive_play_errors = 0;
@@ -2142,9 +2364,8 @@ impl FireflyEngine {
                 }
             };
 
-            if let Some(q_idx) = next_queue_idx {
-                Some(st.queue.remove(q_idx))
-            } else if st.config.play_order_mode == PlayOrderMode::RepeatOne
+            let picked = if natural_eof
+                && st.config.play_order_mode == PlayOrderMode::RepeatOne
                 && st.now_playing.is_some()
                 && !st.duration_skip_triggered
                 && !auto_recovery
@@ -2152,6 +2373,8 @@ impl FireflyEngine {
                 let mut replay = st.now_playing.as_ref().unwrap().item.clone();
                 replay.id = Uuid::new_v4().to_string();
                 Some(replay)
+            } else if let Some(q_idx) = next_queue_idx {
+                Some(st.queue.remove(q_idx))
             } else if st.config.use_idle_playlist {
                 let active_id = st.config.active_playlist_id.clone();
                 let mode = st.config.play_order_mode;
@@ -2192,16 +2415,22 @@ impl FireflyEngine {
                     item.is_idle = true;
                     Some(item)
                 } else {
-                    st.play_generation = st.play_generation.wrapping_add(1);
-                    st.status = PlayerStatus::Idle;
-                    st.now_playing = None;
-                    st.vote_skip_voters.clear();
                     None
                 }
             } else {
+                None
+            };
+
+            if let Some(item) = picked {
+                let slot = reserve_play_slot(&mut st, &item);
+                Some((item, slot))
+            } else {
                 st.play_generation = st.play_generation.wrapping_add(1);
                 st.status = PlayerStatus::Idle;
+                st.pending_pause_on_start = false;
+                st.video_ended_for_track = None;
                 st.now_playing = None;
+                st.position_sample_instant = None;
                 st.vote_skip_voters.clear();
                 None
             }
@@ -2209,77 +2438,161 @@ impl FireflyEngine {
 
         self.persist_queue();
 
-        if let Some(item) = next_item {
-            self.play_item(item).await
+        if let Some((item, slot)) = next_reserved {
+            self.play_item_reserved(item, slot).await
         } else {
             self.audio.stop();
+            self.spectrum.reset_silence();
             self.publish_full_snapshot();
             Ok(())
         }
     }
 
     pub fn pause(&self) {
-        self.audio.pause();
-        let mut st = self.state.write();
-        if st.status == PlayerStatus::Playing {
-            st.status = PlayerStatus::Paused;
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            let fade_ms = st.config.effective_pause_fade_ms();
+            let is_audio = st
+                .now_playing
+                .as_ref()
+                .map(|np| np.effective_mode == PlaybackMode::AudioOnly)
+                .unwrap_or(true);
+            match st.status {
+                PlayerStatus::Playing => {
+                    let frozen_pos = st
+                        .now_playing
+                        .as_ref()
+                        .map(|np| live_position_secs(&st, np));
+                    let offset_ms = st.config.lyric_offset_ms;
+                    st.status = PlayerStatus::Paused;
+                    st.pending_pause_on_start = false;
+                    st.position_sample_instant = None;
+                    if let (Some(np), Some(pos)) = (st.now_playing.as_mut(), frozen_pos) {
+                        np.position_secs = pos;
+                        np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                        let (ln, lt, lr) = compute_active_lyrics(&np.lyrics, pos, offset_ms);
+                        np.lyric_now = ln;
+                        np.lyric_trans = lt;
+                        np.lyric_roma = lr;
+                    }
+                    if is_audio {
+                        self.audio.pause_with_fade(fade_ms);
+                        if fade_ms == 0 {
+                            self.spectrum.reset_silence();
+                        }
+                    } else {
+                        self.spectrum.reset_silence();
+                    }
+                    changed = true;
+                }
+                PlayerStatus::Loading => {
+                    st.pending_pause_on_start = true;
+                    st.status = PlayerStatus::Paused;
+                    st.position_sample_instant = None;
+                    self.audio.pause_with_fade(0);
+                    self.spectrum.reset_silence();
+                    changed = true;
+                }
+                _ => {}
+            }
         }
-        drop(st);
-        self.publish_full_snapshot();
+        if changed {
+            self.publish_full_snapshot();
+        }
     }
 
     pub fn resume(&self) {
-        self.audio.resume();
-        let mut st = self.state.write();
-        if st.status == PlayerStatus::Paused {
-            st.status = PlayerStatus::Playing;
+        let mut changed = false;
+        {
+            let mut st = self.state.write();
+            let fade_ms = st.config.effective_resume_fade_ms();
+            let is_audio = st
+                .now_playing
+                .as_ref()
+                .map(|np| np.effective_mode == PlaybackMode::AudioOnly)
+                .unwrap_or(true);
+            if st.status == PlayerStatus::Paused {
+                let was_pending_load = st.pending_pause_on_start;
+                st.pending_pause_on_start = false;
+                if was_pending_load {
+                    // Track is still loading/preparing; restore Loading so Started transitions to Playing.
+                    st.status = PlayerStatus::Loading;
+                    st.position_sample_instant = None;
+                } else {
+                    st.status = PlayerStatus::Playing;
+                    st.position_sample_instant = Some(std::time::Instant::now());
+                    if let Some(np) = st.now_playing.as_mut() {
+                        np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                    }
+                }
+                if is_audio {
+                    self.audio.resume_with_fade(fade_ms);
+                }
+                changed = true;
+            }
         }
-        drop(st);
-        self.publish_full_snapshot();
+        if changed {
+            self.publish_full_snapshot();
+        }
     }
 
     pub fn toggle_pause(&self) {
         let status = self.state.read().status;
         match status {
-            PlayerStatus::Playing => self.pause(),
+            PlayerStatus::Playing | PlayerStatus::Loading => self.pause(),
             PlayerStatus::Paused => self.resume(),
             _ => {}
         }
     }
 
     pub fn stop(&self) {
-        self.audio.stop();
         {
             let mut st = self.state.write();
             st.play_generation = st.play_generation.wrapping_add(1);
             st.consecutive_play_errors = 0;
+            st.pending_pause_on_start = false;
+            st.video_ended_for_track = None;
             st.status = PlayerStatus::Idle;
             st.now_playing = None;
+            st.position_sample_instant = None;
             st.vote_skip_voters.clear();
+            self.audio.stop();
+            self.spectrum.reset_silence();
         }
         self.persist_queue();
         self.publish_full_snapshot();
     }
 
     pub fn seek(self: &Arc<Self>, secs: f64) {
-        let clamped_raw = secs.max(0.0);
+        let clamped_raw = finite_non_neg(secs, 86_400.0);
         let (mode_and_id, clamped) = {
             let mut st = self.state.write();
+            let offset_ms = st.config.lyric_offset_ms;
+            let is_playing = st.status == PlayerStatus::Playing;
             if let Some(np) = st.now_playing.as_mut() {
-                let max_d = if np.duration_secs > 0.0 {
+                let max_d = if np.duration_secs > 0.0 && np.duration_secs.is_finite() {
                     np.duration_secs
                 } else {
                     clamped_raw
                 };
                 let target = clamped_raw.min(max_d);
+                np.position_secs = target;
+                np.position_at_ms = chrono::Utc::now().timestamp_millis();
                 if np.effective_mode == PlaybackMode::VideoStage {
-                    np.position_secs = target;
                     np.initial_seek_secs = target;
                 }
-                let (ln, lt) = compute_active_lyrics(&np.lyrics, target);
+                let (ln, lt, lr) = compute_active_lyrics(&np.lyrics, target, offset_ms);
                 np.lyric_now = ln;
                 np.lyric_trans = lt;
-                (Some((np.effective_mode, np.item.id.clone())), target)
+                np.lyric_roma = lr;
+                let res = (Some((np.effective_mode, np.item.id.clone())), target);
+                st.position_sample_instant = if is_playing {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                res
             } else {
                 (None, clamped_raw)
             }
@@ -2302,9 +2615,28 @@ impl FireflyEngine {
     }
 
     pub fn set_video_playback_rate(&self, rate: f32) {
+        if !rate.is_finite() {
+            return;
+        }
         let clamped = (rate.clamp(0.5, 2.0) * 100.0).round() / 100.0;
         let updated_cfg = {
             let mut st = self.state.write();
+            // Rebase the live position anchor using the OLD rate before mutating `video_playback_rate`
+            // so changing speed never causes a sudden jump in lyric extrapolation!
+            let current_pos = st
+                .now_playing
+                .as_ref()
+                .map(|np| live_position_secs(&st, np));
+            let is_playing = st.status == PlayerStatus::Playing;
+            if let (Some(np), Some(pos)) = (st.now_playing.as_mut(), current_pos) {
+                if np.effective_mode == PlaybackMode::VideoStage {
+                    np.position_secs = pos;
+                    np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                }
+            }
+            if is_playing {
+                st.position_sample_instant = Some(std::time::Instant::now());
+            }
             st.config.video_playback_rate = clamped;
             let _ = self.storage.save_config(&st.config);
             st.config.clone()
@@ -2324,25 +2656,27 @@ impl FireflyEngine {
         }
         .to_string();
 
-        let (active_video, server_port) = {
+        let (active_video, server_port, quality_gen) = {
             let mut st = self.state.write();
             st.config.video_quality = normalized.clone();
+            st.video_quality_gen = st.video_quality_gen.wrapping_add(1);
+            let qgen = st.video_quality_gen;
             let _ = self.storage.save_config(&st.config);
             let active = st.now_playing.as_ref().and_then(|np| {
                 if np.effective_mode == PlaybackMode::VideoStage {
                     Some((
                         np.item.id.clone(),
                         np.item.media.meta.clone(),
-                        np.position_secs,
+                        live_position_secs(&st, np),
                     ))
                 } else {
                     None
                 }
             });
-            (active, st.config.server_port)
+            (active, st.config.server_port, qgen)
         };
 
-        if let Some((track_id, meta, resume_pos)) = active_video {
+        if let Some((track_id, meta, fallback_pos)) = active_video {
             let q = parse_video_quality_pref(&normalized);
             let urls = self
                 .registry
@@ -2353,30 +2687,46 @@ impl FireflyEngine {
                 .into_iter()
                 .filter(|u| u.stream_kind == MediaKind::Video)
                 .collect();
-            if let Some(first) = video_candidates.first() {
-                let resolved_label = quality_to_video_label(first.quality).to_string();
-                let token = self.proxy_store.register_candidates(video_candidates);
-                let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
-                let mut applied = false;
-                {
-                    let mut st = self.state.write();
-                    if let Some(np) = st.now_playing.as_mut() {
-                        if np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage {
-                            np.stream_token = Some(token);
-                            np.proxy_url = Some(proxy_url);
-                            np.video_quality_label = Some(resolved_label.clone());
-                            np.initial_seek_secs = resume_pos;
-                            applied = true;
-                        }
+            let Some(first) = video_candidates.first() else {
+                return Err(anyhow!("未获取到可用的 {} 视频流地址", normalized.to_uppercase()));
+            };
+            let resolved_label = quality_to_video_label(first.quality).to_string();
+            let token = self.proxy_store.register_candidates(video_candidates);
+            let proxy_url = format!("http://127.0.0.1:{server_port}/proxy/media/{token}");
+            let mut applied = false;
+            {
+                let mut st = self.state.write();
+                // Ignore stale concurrent quality switch if user already selected another quality
+                if st.video_quality_gen != quality_gen {
+                    return Ok(());
+                }
+                let resume_pos = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| live_position_secs(&st, np))
+                    .unwrap_or(fallback_pos);
+                if let Some(np) = st.now_playing.as_mut() {
+                    if np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage {
+                        np.stream_token = Some(token);
+                        np.proxy_url = Some(proxy_url);
+                        np.video_quality_label = Some(resolved_label.clone());
+                        np.position_secs = resume_pos;
+                        np.initial_seek_secs = resume_pos;
+                        np.position_at_ms = chrono::Utc::now().timestamp_millis();
+                        applied = true;
                     }
                 }
-                if applied {
-                    self.emit_toast(
-                        "success",
-                        "视频画质已切换",
-                        format!("目标 {} · 实际播放 {}（已自动续播当前进度）", normalized.to_uppercase(), resolved_label),
-                    );
-                }
+            }
+            if applied {
+                self.emit_toast(
+                    "success",
+                    "视频画质已切换",
+                    format!(
+                        "目标 {} · 实际播放 {}（已自动续播当前进度）",
+                        normalized.to_uppercase(),
+                        resolved_label
+                    ),
+                );
             }
         } else {
             self.emit_toast(
@@ -2534,25 +2884,32 @@ impl FireflyEngine {
     }
 
     pub fn set_volume(&self, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
         let v = volume.clamp(0.0, 1.0);
-        let actual = {
+        {
             let mut st = self.state.write();
             st.config.volume = v;
+            // Dragging volume above 0% while muted automatically unmutes instead of snapping back to 0!
+            if v > 0.0 && st.config.muted {
+                st.config.muted = false;
+            }
             let _ = self.storage.save_config(&st.config);
-            if st.config.muted { 0.0 } else { v }
-        };
-        self.audio.set_volume(actual);
+            let actual = if st.config.muted { 0.0 } else { v };
+            self.audio.set_volume(actual);
+        }
         self.publish_full_snapshot();
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let actual = {
+        {
             let mut st = self.state.write();
             st.config.muted = muted;
             let _ = self.storage.save_config(&st.config);
-            if muted { 0.0 } else { st.config.volume }
-        };
-        self.audio.set_volume(actual);
+            let actual = if muted { 0.0 } else { st.config.volume };
+            self.audio.set_volume(actual);
+        }
         self.publish_full_snapshot();
     }
 
@@ -2758,15 +3115,19 @@ impl FireflyEngine {
         value: String,
         exact: bool,
         reason: String,
-    ) -> BlacklistEntry {
-        let entry = BlacklistEntry::new(kind, value, exact, reason);
+    ) -> Result<BlacklistEntry> {
+        let trimmed_value = value.trim().to_string();
+        if trimmed_value.is_empty() {
+            return Err(anyhow!("黑名单匹配内容不能为空"));
+        }
+        let entry = BlacklistEntry::new(kind, trimmed_value, exact, reason.trim().to_string());
         {
             let mut st = self.state.write();
             st.blacklist.push(entry.clone());
-            let _ = self.storage.save_blacklist(&st.blacklist);
+            self.storage.save_blacklist(&st.blacklist)?;
         }
         self.publish_full_snapshot();
-        entry
+        Ok(entry)
     }
 
     pub fn remove_blacklist(&self, id: &str) {
@@ -2779,6 +3140,7 @@ impl FireflyEngine {
     }
 
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<()> {
+        new_cfg.sanitize();
         let local_dirs: Vec<PathBuf> = new_cfg
             .local_music_dirs
             .iter()
@@ -2790,7 +3152,7 @@ impl FireflyEngine {
         let vol = if new_cfg.muted { 0.0 } else { new_cfg.volume };
         self.audio.set_volume(vol);
 
-        let (device_changed, loudness_changed, backend_changed) = {
+        let (device_changed, loudness_changed, backend_changed, prev_auto_mode, prev_manual_only) = {
             let st = self.state.read();
             (
                 st.config.audio_output_device != new_cfg.audio_output_device,
@@ -2798,6 +3160,8 @@ impl FireflyEngine {
                 st.config.audio_backend != new_cfg.audio_backend
                     || st.config.mpv_path != new_cfg.mpv_path
                     || st.config.mpv_extra_args != new_cfg.mpv_extra_args,
+                st.config.diange.auto_play_mode,
+                st.config.diange.manual_only_mode,
             )
         };
 
@@ -2841,9 +3205,39 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
-            new_cfg.sanitize_privileged_uids();
-            new_cfg.diange.manual_only_mode =
-                new_cfg.diange.effective_auto_play_mode() == AutoPlayMode::ManualAll;
+            new_cfg.sanitize();
+            // Keep `auto_play_mode` and legacy `manual_only_mode` cleanly synchronized without letting
+            // a stale `manual_only_mode = true` trap the user out of switching back to `AutoAll`!
+            if new_cfg.diange.auto_play_mode != prev_auto_mode {
+                new_cfg.diange.manual_only_mode =
+                    new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
+            } else if new_cfg.diange.manual_only_mode != prev_manual_only {
+                new_cfg.diange.auto_play_mode = if new_cfg.diange.manual_only_mode {
+                    AutoPlayMode::ManualAll
+                } else {
+                    AutoPlayMode::AutoAll
+                };
+            } else {
+                new_cfg.diange.manual_only_mode =
+                    new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
+            }
+
+            // If audio backend was hot-switched while an AudioOnly track was active, reset to Idle
+            // cleanly instead of leaving a ghost `Playing` state with silent audio.
+            if backend_changed
+                && st
+                    .now_playing
+                    .as_ref()
+                    .is_some_and(|np| np.effective_mode == PlaybackMode::AudioOnly)
+            {
+                st.play_generation = st.play_generation.wrapping_add(1);
+                st.status = PlayerStatus::Idle;
+                st.pending_pause_on_start = false;
+                st.now_playing = None;
+                st.position_sample_instant = None;
+                self.spectrum.reset_silence();
+            }
+
             st.config = new_cfg.clone();
             self.storage.save_config(&st.config)?;
         }
@@ -2881,32 +3275,67 @@ impl FireflyEngine {
         for (k, v) in defaults.diange.sources {
             bundle.config.diange.sources.entry(k).or_insert(v);
         }
-        bundle.config.sanitize_privileged_uids();
+        bundle.config.sanitize();
+        bundle.blacklist.retain(|b| !b.value.trim().is_empty());
 
-        let playlist_count = bundle.saved_playlists.len();
+        let (final_playlists, playlist_count) = {
+            let st = self.state.read();
+            let pls = if bundle.saved_playlists.is_empty() {
+                st.saved_playlists.clone()
+            } else {
+                bundle.saved_playlists.clone()
+            };
+            if !pls.iter().any(|p| p.id == bundle.config.active_playlist_id) {
+                if let Some(first) = pls.first() {
+                    bundle.config.active_playlist_id = first.id.clone();
+                }
+            }
+            let cnt = pls.len();
+            (pls, cnt)
+        };
         let blacklist_count = bundle.blacklist.len();
+
+        // Persist playlists & blacklist to SQLite BEFORE committing in-memory state so a storage
+        // error never leaves memory diverged from disk.
+        self.storage.save_saved_playlists(&final_playlists)?;
+        let active_items = final_playlists
+            .iter()
+            .find(|p| p.id == bundle.config.active_playlist_id)
+            .or_else(|| final_playlists.first())
+            .map(|p| p.items.clone())
+            .unwrap_or_default();
+        self.storage.save_idle_playlist(&active_items)?;
+        self.storage.save_blacklist(&bundle.blacklist)?;
 
         {
             let mut st = self.state.write();
-            if !bundle.saved_playlists.is_empty() {
-                st.saved_playlists = bundle.saved_playlists;
-                if !st
-                    .saved_playlists
-                    .iter()
-                    .any(|p| p.id == bundle.config.active_playlist_id)
-                {
-                    if let Some(first) = st.saved_playlists.first() {
-                        bundle.config.active_playlist_id = first.id.clone();
-                    }
+            st.saved_playlists = final_playlists;
+            st.blacklist = bundle.blacklist;
+            st.idle_cursor = 0;
+            st.last_idle_index = None;
+
+            // Sync room_statuses with restored saved_rooms so deleted rooms disappear and restored rooms appear.
+            let mut next_statuses = HashMap::new();
+            for prof in &bundle.config.saved_rooms {
+                if let Some(existing) = st.room_statuses.get(&prof.id) {
+                    next_statuses.insert(prof.id.clone(), existing.clone());
+                } else {
+                    next_statuses.insert(
+                        prof.id.clone(),
+                        RoomStatusInfo {
+                            id: prof.id.clone(),
+                            label: prof.label.clone(),
+                            kind: prof.target.kind_name().into(),
+                            room_id: prof.target.initial_room_id(),
+                            state: ConnectionState::Disconnected,
+                            message: Some("未连接".into()),
+                        },
+                    );
                 }
             }
-            st.blacklist = bundle.blacklist;
+            st.room_statuses = next_statuses;
         }
-        self.persist_playlists();
-        {
-            let bl = self.state.read().blacklist.clone();
-            self.storage.save_blacklist(&bl)?;
-        }
+
         self.update_config(bundle.config)?;
 
         let summary = format!(
@@ -3126,21 +3555,29 @@ impl FireflyEngine {
     }
 
     pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {
-        let (matches, mode) = {
-            let st = self.state.read();
-            let m = st
+        // Atomically claim the end-of-video event inside the write lock so simultaneous `ended`
+        // signals from OBS Overlay and Desktop Preview NEVER pop two tracks from the queue!
+        let (claimed, mode) = {
+            let mut st = self.state.write();
+            let matches = st
                 .now_playing
                 .as_ref()
                 .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
                 .unwrap_or(false);
-            (m, st.config.diange.effective_auto_play_mode())
+            let already_handled = st.video_ended_for_track.as_deref() == Some(track_id);
+            if matches && !already_handled {
+                st.video_ended_for_track = Some(track_id.to_string());
+                (true, st.config.diange.effective_auto_play_mode())
+            } else {
+                (false, st.config.diange.effective_auto_play_mode())
+            }
         };
-        if matches {
+        if claimed {
             if mode == AutoPlayMode::ManualAll {
                 self.stop();
             } else {
-                // In AudioOnlyAuto, play_next() skips any remaining deferred videos and resumes audio songs / idle / stop!
-                self.play_next().await?;
+                // Natural video EOF -> honor RepeatOne, skip deferred videos in AudioOnlyAuto, or play idle!
+                self.play_next_with_reason(false, true).await?;
             }
         }
         Ok(())
@@ -3269,6 +3706,84 @@ impl FireflyEngine {
     }
 }
 
+struct ReservedPlaySlot {
+    generation: u64,
+    effective_mode: PlaybackMode,
+    server_port: u16,
+    video_quality_pref: String,
+    auto_enrich_lyrics: bool,
+    upgrade_lrc_to_karaoke: bool,
+}
+
+fn reserve_play_slot(st: &mut EngineState, item: &QueueItem) -> ReservedPlaySlot {
+    st.play_generation = st.play_generation.wrapping_add(1);
+    let generation = st.play_generation;
+    st.vote_skip_voters.clear();
+    st.duration_skip_triggered = false;
+    st.pending_pause_on_start = false;
+    st.video_ended_for_track = None;
+    st.status = PlayerStatus::Loading;
+    st.position_sample_instant = None;
+    let effective_mode = if item.playback_mode == PlaybackMode::VideoStage
+        && item.media.media_kind == MediaKind::Video
+        && st.config.global_video_enabled
+    {
+        PlaybackMode::VideoStage
+    } else {
+        PlaybackMode::AudioOnly
+    };
+    st.now_playing = Some(NowPlaying {
+        item: item.clone(),
+        effective_mode,
+        stream_token: None,
+        proxy_url: None,
+        duration_secs: item.media.duration_secs.unwrap_or(0) as f64,
+        position_secs: 0.0,
+        position_at_ms: chrono::Utc::now().timestamp_millis(),
+        video_quality_label: None,
+        initial_seek_secs: 0.0,
+        measured_lufs: None,
+        loudness_gain_db: None,
+        lyrics: Vec::new(),
+        lyric_now: None,
+        lyric_trans: None,
+        lyric_roma: None,
+    });
+    ReservedPlaySlot {
+        generation,
+        effective_mode,
+        server_port: st.config.server_port,
+        video_quality_pref: st.config.video_quality.clone(),
+        auto_enrich_lyrics: st.config.auto_enrich_lyrics,
+        upgrade_lrc_to_karaoke: st.config.upgrade_lrc_to_karaoke,
+    }
+}
+
+fn has_next_playable_track(st: &EngineState) -> bool {
+    let has_queued = match st.config.diange.effective_auto_play_mode() {
+        AutoPlayMode::AutoAll => !st.queue.is_empty(),
+        AutoPlayMode::AudioOnlyAuto => st
+            .queue
+            .iter()
+            .any(|q| q.media.media_kind != MediaKind::Video),
+        AutoPlayMode::ManualAll => false,
+    };
+    if has_queued {
+        return true;
+    }
+    if st.config.use_idle_playlist {
+        let active_id = &st.config.active_playlist_id;
+        return st
+            .saved_playlists
+            .iter()
+            .find(|p| &p.id == active_id)
+            .or_else(|| st.saved_playlists.first())
+            .map(|p| !p.items.is_empty())
+            .unwrap_or(false);
+    }
+    false
+}
+
 fn ordered_room_statuses(
     profiles: &[SavedRoomProfile],
     statuses: &HashMap<String, RoomStatusInfo>,
@@ -3329,11 +3844,37 @@ fn recompute_aggregate_room(
     (None, ConnectionState::Disconnected, None)
 }
 
+fn live_position_secs(st: &EngineState, np: &NowPlaying) -> f64 {
+    let base = finite_non_neg(np.position_secs, 86_400.0);
+    if st.status != PlayerStatus::Playing {
+        return base;
+    }
+    let Some(sample_at) = st.position_sample_instant else {
+        return base;
+    };
+    let rate = if np.effective_mode == PlaybackMode::VideoStage {
+        st.config.video_playback_rate.clamp(0.5, 2.0) as f64
+    } else {
+        1.0
+    };
+    let elapsed = sample_at.elapsed().as_secs_f64().clamp(0.0, 15.0);
+    let extrapolated = base + elapsed * rate;
+    if np.duration_secs > 0.0 && np.duration_secs.is_finite() {
+        extrapolated.min(np.duration_secs)
+    } else {
+        extrapolated
+    }
+}
+
 fn compute_active_lyrics(
     lyrics: &[Lyrics],
     position_secs: f64,
-) -> (Option<LyricContext>, Option<LyricLine>) {
-    firefly_miaosic::lyric::align_active_lyrics(lyrics, position_secs)
+    lyric_offset_ms: i32,
+) -> (Option<LyricContext>, Option<LyricLine>, Option<LyricLine>) {
+    let adjusted = (finite_non_neg(position_secs, 86_400.0)
+        + (lyric_offset_ms.clamp(-2000, 2000) as f64) / 1000.0)
+        .max(0.0);
+    firefly_miaosic::lyric::align_active_lyrics_rich(lyrics, adjusted)
 }
 
 #[cfg(test)]
@@ -3625,6 +4166,7 @@ mod tests {
                     proxy_url: None,
                     duration_secs: 180.0,
                     position_secs: 42.0,
+                    position_at_ms: 0,
                     video_quality_label: None,
                     initial_seek_secs: 0.0,
                     measured_lufs: None,
@@ -3632,6 +4174,7 @@ mod tests {
                     lyrics: vec![],
                     lyric_now: None,
                     lyric_trans: None,
+                    lyric_roma: None,
                 });
                 st.queue.push(q_item);
                 st.saved_playlists.push(SavedPlaylist {
@@ -3748,6 +4291,7 @@ mod tests {
                 proxy_url: Some("http://127.0.0.1:29580/proxy/media/tok".into()),
                 duration_secs: 240.0,
                 position_secs: 10.0,
+                position_at_ms: 0,
                 video_quality_label: Some("720P".into()),
                 initial_seek_secs: 0.0,
                 measured_lufs: None,
@@ -3755,6 +4299,7 @@ mod tests {
                 lyrics: vec![],
                 lyric_now: None,
                 lyric_trans: None,
+                lyric_roma: None,
             });
         }
 
@@ -4264,7 +4809,8 @@ mod tests {
             "测试禁忌".into(),
             false,
             "演练".into(),
-        );
+        )
+        .unwrap();
         let pl = eng1.create_playlist("主播精选".into());
         let backup = eng1.export_backup();
         assert_eq!(backup.format_version, 1);
@@ -4317,5 +4863,279 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir1);
         let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn legacy_v020_config_deserializes_with_lyric_enrichment_enabled() {
+        let cfg = AppConfig::default();
+        let mut val = serde_json::to_value(&cfg).expect("serialize default config");
+        let obj = val.as_object_mut().expect("config object");
+        obj.remove("auto_enrich_lyrics");
+        obj.remove("upgrade_lrc_to_karaoke");
+        obj.remove("lyric_offset_ms");
+        if let Some(lyrics_obj) = obj
+            .get_mut("overlay")
+            .and_then(|v| v.get_mut("lyrics"))
+            .and_then(|v| v.as_object_mut())
+        {
+            lyrics_obj.remove("effect_style");
+            lyrics_obj.remove("show_roma");
+            lyrics_obj.remove("show_furigana");
+            lyrics_obj.remove("stroke_width");
+            lyrics_obj.remove("active_glow");
+        }
+
+        let upgraded: AppConfig = serde_json::from_value(val).expect("deserialize v0.2.0 config");
+        assert!(upgraded.auto_enrich_lyrics);
+        assert!(upgraded.upgrade_lrc_to_karaoke);
+        assert_eq!(upgraded.lyric_offset_ms, 0);
+        assert_eq!(upgraded.overlay.lyrics.effect_style, "karaoke_sweep");
+        assert!(upgraded.overlay.lyrics.show_roma);
+        assert!(upgraded.overlay.lyrics.show_furigana);
+        assert_eq!(upgraded.overlay.lyrics.stroke_width, 2);
+        assert!(upgraded.overlay.lyrics.active_glow);
+        assert_eq!(upgraded.overlay.spectrum.style, "mirror");
+        assert!(upgraded.overlay.cover_ambient_glow);
+    }
+
+    #[tokio::test]
+    async fn live_position_extrapolates_while_playing_freezes_when_paused_and_applies_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_clock_anchor_test_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+        let item = QueueItem::new(
+            MediaInfo {
+                title: "时钟锚点测试曲".into(),
+                artist: "Test".into(),
+                artists: vec!["Test".into()],
+                album: String::new(),
+                cover: Picture::default(),
+                duration_secs: Some(120),
+                media_kind: MediaKind::Audio,
+                meta: MediaMeta::new("netease", "999"),
+            },
+            LiveUser::host(),
+            PlaybackMode::AudioOnly,
+            RequestPriority::Host,
+            false,
+        );
+        let lyrics = vec![firefly_miaosic::parse_lrc_auto_lang(
+            "[00:10.00]十秒第一句\n[00:11.00]十一秒第二句\n",
+        )];
+        {
+            let mut st = engine.state.write();
+            st.status = PlayerStatus::Playing;
+            st.position_sample_instant =
+                Some(std::time::Instant::now() - std::time::Duration::from_millis(400));
+            st.now_playing = Some(NowPlaying {
+                item,
+                effective_mode: PlaybackMode::AudioOnly,
+                stream_token: None,
+                proxy_url: None,
+                duration_secs: 120.0,
+                position_secs: 10.0,
+                position_at_ms: chrono::Utc::now().timestamp_millis(),
+                video_quality_label: None,
+                initial_seek_secs: 0.0,
+                measured_lufs: None,
+                loudness_gain_db: None,
+                lyrics,
+                lyric_now: None,
+                lyric_trans: None,
+                lyric_roma: None,
+            });
+        }
+
+        // Playing: snapshot extrapolates ~10.4s -> active line is 10.0s
+        let snap1 = engine.snapshot();
+        let np1 = snap1.now_playing.unwrap();
+        assert!(np1.position_secs >= 10.35 && np1.position_secs < 12.0);
+        assert_eq!(np1.lyric_now.unwrap().now.text, "十秒第一句");
+
+        // Apply +750ms lead offset -> adjusted lyric time >= 11.1s -> shifts early to "十一秒第二句"!
+        let mut cfg = snap1.config;
+        cfg.lyric_offset_ms = 750;
+        engine.update_config(cfg).expect("apply lyric_offset_ms");
+        let snap2 = engine.snapshot();
+        assert_eq!(
+            snap2.now_playing.as_ref().unwrap().lyric_now.as_ref().unwrap().now.text,
+            "十一秒第二句"
+        );
+
+        // Pause: MUST freeze live position and NEVER extrapolate further!
+        engine.pause();
+        let paused_pos = engine.snapshot().now_playing.unwrap().position_secs;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let paused_pos_after = engine.snapshot().now_playing.unwrap().position_secs;
+        assert!((paused_pos_after - paused_pos).abs() < 1e-6);
+
+        // NaN sanitizer guard
+        assert_eq!(finite_non_neg(f64::NAN, 100.0), 0.0);
+        assert_eq!(finite_non_neg(f64::INFINITY, 100.0), 0.0);
+        assert_eq!(finite_non_neg(-5.0, 100.0), 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nan_volume_and_rate_are_rejected_and_blacklist_rejects_blank() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_p0_guards_{}",
+            Uuid::new_v4().simple()
+        ));
+        {
+            let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+            engine.set_volume(0.65);
+            engine.set_volume(f32::NAN);
+            engine.set_volume(f32::INFINITY);
+            engine.set_video_playback_rate(1.25);
+            engine.set_video_playback_rate(f32::NAN);
+            engine.set_video_playback_rate(f32::NEG_INFINITY);
+
+            assert!(engine
+                .add_blacklist(BlacklistKind::Keyword, "   ".into(), false, "empty".into())
+                .is_err());
+
+            let snap = engine.snapshot();
+            assert!((snap.config.volume - 0.65).abs() < 1e-5);
+            assert!((snap.config.video_playback_rate - 1.25).abs() < 1e-5);
+        }
+
+        // Re-open from SQLite to confirm config was NOT wiped to defaults
+        let engine2 = FireflyEngine::new(Some(dir.clone())).expect("reopen engine");
+        let snap2 = engine2.snapshot();
+        assert!((snap2.config.volume - 0.65).abs() < 1e-5);
+        assert!((snap2.config.video_playback_rate - 1.25).abs() < 1e-5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn milestone2_pause_loading_unmute_repeat_one_manual_skip_and_video_ended_idempotency() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_m2_sm_{}",
+            Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new(Some(dir.clone())).expect("init engine");
+
+        // 1. Default pause fade config & clamping
+        let mut cfg = engine.snapshot().config;
+        assert!(cfg.pause_fade_enabled);
+        assert_eq!(cfg.pause_fade_ms, 450);
+        cfg.pause_fade_ms = 9999;
+        engine.update_config(cfg).unwrap();
+        assert_eq!(engine.snapshot().config.pause_fade_ms, 1500);
+
+        // 2. set_volume(>0) auto-unmutes when muted
+        engine.set_muted(true);
+        assert!(engine.snapshot().config.muted);
+        engine.set_volume(0.6);
+        assert!(!engine.snapshot().config.muted);
+        assert!((engine.snapshot().config.volume - 0.6).abs() < 1e-5);
+
+        // 3. update_config can switch cleanly from ManualAll back to AutoAll
+        engine.set_auto_play_mode(AutoPlayMode::ManualAll);
+        assert_eq!(
+            engine.snapshot().config.diange.effective_auto_play_mode(),
+            AutoPlayMode::ManualAll
+        );
+        let mut cfg2 = engine.snapshot().config;
+        cfg2.diange.auto_play_mode = AutoPlayMode::AutoAll;
+        // Intentionally leave legacy `manual_only_mode = true` to verify update_config clears it!
+        cfg2.diange.manual_only_mode = true;
+        engine.update_config(cfg2).unwrap();
+        assert_eq!(
+            engine.snapshot().config.diange.effective_auto_play_mode(),
+            AutoPlayMode::AutoAll
+        );
+        assert!(!engine.snapshot().config.diange.manual_only_mode);
+
+        // 4. Pause during Loading sets pending_pause_on_start and keeps state Paused
+        let make_item = |id: &str, kind: MediaKind, mode: PlaybackMode| {
+            QueueItem::new(
+                MediaInfo {
+                    title: format!("测试曲{id}"),
+                    artist: "T".into(),
+                    artists: vec!["T".into()],
+                    album: String::new(),
+                    cover: Picture::default(),
+                    duration_secs: Some(120),
+                    media_kind: kind,
+                    meta: MediaMeta::new("nonexistent", id),
+                },
+                LiveUser::host(),
+                mode,
+                RequestPriority::Host,
+                false,
+            )
+        };
+        let loading_item = make_item("load1", MediaKind::Audio, PlaybackMode::AudioOnly);
+        {
+            let mut st = engine.state.write();
+            reserve_play_slot(&mut st, &loading_item);
+            assert_eq!(st.status, PlayerStatus::Loading);
+        }
+        engine.pause();
+        {
+            let st = engine.state.read();
+            assert_eq!(st.status, PlayerStatus::Paused);
+            assert!(st.pending_pause_on_start);
+        }
+        engine.resume();
+        {
+            let st = engine.state.read();
+            assert_eq!(st.status, PlayerStatus::Loading);
+            assert!(!st.pending_pause_on_start);
+        }
+
+        // 5. Double report_video_ended is strictly idempotent (cannot pop two queued songs!)
+        let v_now = make_item("v_now", MediaKind::Video, PlaybackMode::VideoStage);
+        let v_now_id = v_now.id.clone();
+        let q1 = make_item("q1", MediaKind::Audio, PlaybackMode::AudioOnly);
+        let q2 = make_item("q2", MediaKind::Audio, PlaybackMode::AudioOnly);
+        {
+            let mut st = engine.state.write();
+            st.config.play_next_on_error = false;
+            reserve_play_slot(&mut st, &v_now);
+            st.status = PlayerStatus::Playing;
+            st.queue = vec![q1.clone(), q2.clone()];
+        }
+        // Call report_video_ended twice concurrently for the same track_id
+        let (r1, r2) = tokio::join!(
+            engine.report_video_ended(&v_now_id),
+            engine.report_video_ended(&v_now_id)
+        );
+        let _ = (r1, r2);
+        // Only q1 was popped; q2 MUST remain intact in the queue!
+        let snap_after = engine.snapshot();
+        assert_eq!(
+            snap_after.queue.len(),
+            1,
+            "double report_video_ended must pop only 1 track, remaining queue={}",
+            snap_after.queue.len()
+        );
+        assert_eq!(snap_after.queue[0].media.title, "测试曲q2");
+
+        // 6. RepeatOne: manual `play_next()` skips past current track to queued song, NOT replaying!
+        let rep_now = make_item("rep_now", MediaKind::Audio, PlaybackMode::AudioOnly);
+        let rep_next = make_item("rep_next", MediaKind::Audio, PlaybackMode::AudioOnly);
+        {
+            let mut st = engine.state.write();
+            st.config.play_order_mode = PlayOrderMode::RepeatOne;
+            st.config.play_next_on_error = false;
+            reserve_play_slot(&mut st, &rep_now);
+            st.status = PlayerStatus::Playing;
+            st.queue = vec![rep_next.clone()];
+        }
+        let _ = engine.play_next().await;
+        let snap_rep = engine.snapshot();
+        assert_eq!(
+            snap_rep.now_playing.as_ref().map(|n| n.item.media.title.as_str()),
+            Some("测试曲rep_next"),
+            "manual play_next in RepeatOne must skip to next track!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,8 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
+use crate::lyric::{
+    detect_lyric_lang_from_lines, fill_cantonese_roma_words, parse_lrc, parse_lrc_auto_lang,
+    parse_trans_lrc, validate_roma_words, LyricLine, LyricWord, Lyrics,
+};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
@@ -36,6 +39,155 @@ pub struct NeteaseProvider {
     session: RwLock<NeteaseSession>,
 }
 
+fn yrc_line_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"^\[(\d+),(\d+)\](.*)$").expect("valid yrc line regex"))
+}
+
+fn yrc_word_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\((\d+),(\d+),\d+\)").expect("valid yrc word tag regex"))
+}
+
+/// Parse NetEase YRC word-level karaoke lyrics (`[line_start,line_dur](w_start,w_dur,0)word`).
+/// Automatically skips JSON credit metadata headers (`{"t":...}`) and preserves absolute word timings.
+pub fn parse_yrc_lyrics(raw: &str) -> Vec<LyricLine> {
+    let cleaned = raw.trim_start_matches('\u{FEFF}');
+    let line_re = yrc_line_regex();
+    let word_re = yrc_word_tag_regex();
+    let mut lines = Vec::new();
+
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // NetEase YRC prefixes song credits as JSON lines: `{"t":0,"c":[{"tx":"作词: "},...]}`
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            continue;
+        }
+        let Some(cap) = line_re.captures(trimmed) else {
+            continue;
+        };
+        let line_start_ms: u64 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let line_dur_ms: u64 = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let body = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
+
+        let time = (line_start_ms as f64) / 1000.0;
+        let end_time = if line_dur_ms > 0 {
+            Some(((line_start_ms.saturating_add(line_dur_ms)) as f64) / 1000.0)
+        } else {
+            None
+        };
+
+        let mut words = Vec::new();
+        let mut full_text = String::new();
+        let matches: Vec<_> = word_re.captures_iter(body).collect();
+
+        if !matches.is_empty() {
+            for (idx, wcap) in matches.iter().enumerate() {
+                let m0 = wcap.get(0).unwrap();
+                let next_start = matches
+                    .get(idx + 1)
+                    .map(|nc| nc.get(0).unwrap().start())
+                    .unwrap_or(body.len());
+                let seg = &body[m0.end()..next_start];
+                if seg.is_empty() {
+                    continue;
+                }
+                let w_start_ms: u64 = wcap
+                    .get(1)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(line_start_ms);
+                let w_dur_ms: u64 = wcap
+                    .get(2)
+                    .and_then(|m| m.as_str().parse().ok())
+                    .unwrap_or(0);
+                full_text.push_str(seg);
+                words.push(LyricWord {
+                    start: (w_start_ms as f64) / 1000.0,
+                    duration: (w_dur_ms as f64) / 1000.0,
+                    text: seg.to_string(),
+                });
+            }
+        } else {
+            full_text.push_str(body);
+        }
+
+        let clean_text = full_text.trim().to_string();
+        let final_end = end_time.or_else(|| words.last().map(|w| w.start + w.duration));
+        lines.push(LyricLine {
+            time,
+            end_time: final_end,
+            text: clean_text,
+            words,
+            roma_words: Vec::new(),
+            furigana: Vec::new(),
+        });
+    }
+
+    lines.sort_by(|a, b| {
+        a.display_start()
+            .total_cmp(&b.display_start())
+            .then_with(|| a.time.total_cmp(&b.time))
+    });
+    lines
+}
+
+fn attach_netease_roma_words(primary: &mut Lyrics, roma: &Lyrics) {
+    if roma.has_word_timings() {
+        const MAX_TOL: f64 = 0.50;
+        let times: Vec<f64> = primary.lines.iter().map(|l| l.time).collect();
+        let total = times.len();
+        for (idx, line) in primary.lines.iter_mut().enumerate() {
+            if !line.roma_words.is_empty() || line.text.trim().is_empty() {
+                continue;
+            }
+            let now_t = times[idx];
+            let prev_tol = if idx > 0 {
+                ((now_t - times[idx - 1]).max(0.0) * 0.45).min(MAX_TOL)
+            } else {
+                MAX_TOL
+            };
+            let next_tol = if idx + 1 < total {
+                ((times[idx + 1] - now_t).max(0.0) * 0.45).min(MAX_TOL)
+            } else {
+                MAX_TOL
+            };
+            let min_t = now_t - prev_tol;
+            let max_t = now_t + next_tol;
+            let start = roma.lines.partition_point(|l| l.time < min_t);
+            let mut best: Option<(f64, &LyricLine)> = None;
+            for cand in &roma.lines[start..] {
+                if cand.time > max_t {
+                    break;
+                }
+                if cand.words.is_empty() || cand.text.trim().is_empty() {
+                    continue;
+                }
+                let dist = (cand.time - now_t).abs();
+                if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                    best = Some((dist, cand));
+                }
+            }
+            if let Some((_, rl)) = best {
+                let validated = validate_roma_words(rl.words.clone());
+                if !validated.is_empty() {
+                    line.roma_words = validated;
+                }
+            }
+        }
+    }
+    // Synthesize 1-to-1 Cantonese word-level roma for pure-Han lines when roma is line-level
+    fill_cantonese_roma_words(&mut primary.lines, roma);
+}
+
 fn id_num_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"^(?:wy)?(\d+)$").expect("valid netease id regex"))
@@ -43,7 +195,9 @@ fn id_num_regex() -> &'static Regex {
 
 fn song_url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"music\.163\.com/.*song\?id=(\d+)").expect("valid url regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"music\.163\.com/.*song[^#\s]*?[?&]id=(\d+)").expect("valid url regex")
+    })
 }
 
 fn playlist_url_regex() -> &'static Regex {
@@ -215,7 +369,7 @@ impl MediaProvider for NeteaseProvider {
 
     async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
         let limit = size.clamp(1, 30);
-        let offset = page.saturating_sub(1) * limit;
+        let offset = page.saturating_sub(1).saturating_mul(limit);
 
         // Primary: PC cloudsearch endpoint (reliable for both logged-in & anonymous sessions;
         // avoids `/weapi/cloudsearch/get/web` returning code=200 with empty `songs` array).
@@ -438,34 +592,128 @@ impl MediaProvider for NeteaseProvider {
             .identifier
             .parse()
             .map_err(|_| MiaosicError::InvalidIdentifier(meta.identifier.clone()))?;
-        let (json, _) = self
+
+        // Request NetEase v1 lyric API which unlocks YRC word-level karaoke + ytlrc + yromalrc + romalrc.
+        // Fall back seamlessly to legacy `/weapi/song/lyric` if v1 fails.
+        let json = match self
             .weapi_post(
-                "/weapi/song/lyric",
+                "/weapi/song/lyric/v1",
                 serde_json::json!({
                     "id": id,
                     "lv": -1,
                     "kv": -1,
                     "tv": -1,
+                    "yv": -1,
+                    "ytv": -1,
+                    "yrv": -1,
+                    "rv": -1,
+                    "cp": false,
                 }),
             )
-            .await?;
+            .await
+        {
+            Ok((j, _)) if j["code"].as_i64().unwrap_or(200) == 200 => j,
+            _ => {
+                let (j, _) = self
+                    .weapi_post(
+                        "/weapi/song/lyric",
+                        serde_json::json!({
+                            "id": id,
+                            "lv": -1,
+                            "kv": -1,
+                            "tv": -1,
+                        }),
+                    )
+                    .await?;
+                j
+            }
+        };
 
-        let mut out = Vec::new();
-        if let Some(lrc) = json["lrc"]["lyric"].as_str() {
-            if !lrc.trim().is_empty() {
+        let mut primary: Option<Lyrics> = None;
+        let mut used_yrc = false;
+
+        if let Some(yrc_raw) = json["yrc"]["lyric"].as_str().filter(|s| !s.trim().is_empty()) {
+            let yrc_lines = parse_yrc_lyrics(yrc_raw);
+            if yrc_lines.iter().any(|l| !l.text.trim().is_empty()) {
+                let lang = detect_lyric_lang_from_lines(&yrc_lines);
+                primary = Some(Lyrics {
+                    lang,
+                    lines: yrc_lines,
+                });
+                used_yrc = true;
+            }
+        }
+
+        if primary.is_none() {
+            if let Some(lrc) = json["lrc"]["lyric"].as_str().filter(|s| !s.trim().is_empty()) {
                 let parsed = parse_lrc_auto_lang(lrc);
                 if !parsed.lines.is_empty() {
-                    out.push(parsed);
+                    primary = Some(parsed);
                 }
             }
         }
-        if let Some(tlrc) = json["tlyric"]["lyric"].as_str() {
-            if !tlrc.trim().is_empty() {
-                let parsed = parse_trans_lrc("trans", tlrc);
-                if !parsed.lines.is_empty() {
-                    out.push(parsed);
-                }
+
+        let mut trans: Option<Lyrics> = None;
+        let trans_candidates: &[Option<&str>] = if used_yrc {
+            &[json["ytlrc"]["lyric"].as_str(), json["tlyric"]["lyric"].as_str()]
+        } else {
+            &[json["tlyric"]["lyric"].as_str(), json["ytlrc"]["lyric"].as_str()]
+        };
+        for raw in trans_candidates.iter().flatten() {
+            if raw.trim().is_empty() {
+                continue;
             }
+            let parsed = parse_trans_lrc("trans", raw);
+            if !parsed.lines.is_empty() {
+                trans = Some(parsed);
+                break;
+            }
+        }
+
+        let mut roma: Option<Lyrics> = None;
+        let roma_candidates: &[Option<&str>] = if used_yrc {
+            &[
+                json["yromalrc"]["lyric"].as_str(),
+                json["romalrc"]["lyric"].as_str(),
+            ]
+        } else {
+            &[
+                json["romalrc"]["lyric"].as_str(),
+                json["yromalrc"]["lyric"].as_str(),
+            ]
+        };
+        for raw in roma_candidates.iter().flatten() {
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let yrc_roma = parse_yrc_lyrics(raw);
+            if yrc_roma.iter().any(|l| !l.text.trim().is_empty()) {
+                roma = Some(Lyrics {
+                    lang: "roma".to_string(),
+                    lines: yrc_roma,
+                });
+                break;
+            }
+            let parsed = parse_lrc("roma", raw);
+            if !parsed.lines.is_empty() {
+                roma = Some(parsed);
+                break;
+            }
+        }
+
+        if let (Some(p), Some(r)) = (primary.as_mut(), roma.as_ref()) {
+            attach_netease_roma_words(p, r);
+        }
+
+        let mut out = Vec::new();
+        if let Some(p) = primary {
+            out.push(p);
+        }
+        if let Some(t) = trans {
+            out.push(t);
+        }
+        if let Some(r) = roma {
+            out.push(r);
         }
         Ok(out)
     }
@@ -489,8 +737,7 @@ impl MediaProvider for NeteaseProvider {
         let Some(url) = crate::extract_first_http_url(input) else {
             return Ok(None);
         };
-        let lower = url.to_ascii_lowercase();
-        if !lower.contains("163cn.tv") && !lower.contains("music.163.com") {
+        if !crate::url_host_matches(&url, &["163cn.tv", "music.163.com"]) {
             return Ok(None);
         }
         let resp = match self.client.get(&url).send().await {
@@ -751,6 +998,8 @@ impl MediaProvider for NeteaseProvider {
 
     async fn set_cookie(&self, cookie: &str) -> Result<()> {
         let mut sess = self.session.write();
+        sess.music_u.clear();
+        sess.csrf.clear();
         for part in cookie.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
                 match k.trim() {
@@ -838,6 +1087,39 @@ mod tests {
                 .unwrap()
                 .identifier,
             "3778678"
+        );
+    }
+
+    #[test]
+    fn parse_yrc_lyrics_skips_json_headers_and_synthesizes_cantonese_roma() {
+        let raw = r#"{"t":0,"c":[{"tx":"作词: "},{"tx":"黄家驹"}]}
+{"t":1000,"c":[{"tx":"作曲: "},{"tx":"黄家驹"}]}
+[12340,2100](12340,400,0)今(12740,500,0)天(13240,600,0)我
+[15000,1800](15000,600,0)寒(15600,600,0)夜(16200,600,0)里"#;
+
+        let mut lines = parse_yrc_lyrics(raw);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "今天我");
+        assert!((lines[0].time - 12.34).abs() < 1e-4);
+        assert!((lines[0].end_time.unwrap() - 14.44).abs() < 1e-4);
+        assert_eq!(lines[0].words.len(), 3);
+        assert!((lines[0].words[1].start - 12.74).abs() < 1e-4);
+        assert!((lines[0].words[1].duration - 0.5).abs() < 1e-4);
+
+        let roma = parse_lrc("roma", "[00:12.34]gam1 tin1 ngo5\n[00:15.00]hon4 je6 leoi5");
+        fill_cantonese_roma_words(&mut lines, &roma);
+        assert_eq!(lines[0].roma_words.len(), 3);
+        assert_eq!(lines[0].roma_words[0].text, "gam1 ");
+        assert_eq!(lines[1].roma_words.len(), 3);
+        assert_eq!(lines[1].roma_words[2].text, "leoi5");
+
+        // Mobile share URL with extra query params before `id=` must match cleanly!
+        let p = NeteaseProvider::new();
+        assert_eq!(
+            p.match_media("https://y.music.163.com/m/song?userid=12345&id=186016&dlt=0846")
+                .unwrap()
+                .identifier,
+            "186016"
         );
     }
 }

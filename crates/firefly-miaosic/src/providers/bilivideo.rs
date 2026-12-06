@@ -24,13 +24,17 @@ pub struct BilibiliVideoProvider {
 fn bv_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)(BV[0-9A-Za-z]{10})(?:(?:\?p=|\s+p)(\d+))?").expect("valid bv regex")
+        Regex::new(r"(?i)(BV[0-9A-Za-z]{10})(?:(?:(?:/?\?[^#\s]*?&|/?\?|&)p=|\s+p)(\d+))?")
+            .expect("valid bv regex")
     })
 }
 
 fn av_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\bav(\d+)(?:(?:\?p=|\s+p)(\d+))?").expect("valid av regex"))
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bav(\d+)(?:(?:(?:/?\?[^#\s]*?&|/?\?|&)p=|\s+p)(\d+))?")
+            .expect("valid av regex")
+    })
 }
 
 fn b23_regex() -> &'static Regex {
@@ -118,12 +122,12 @@ impl BilibiliVideoProvider {
         c.contains("SESSDATA=")
     }
 
-    fn base_headers(&self, referer: &str) -> HashMap<String, String> {
+    /// Headers safe for third-party video/audio CDN mirrors (omits `SESSDATA` Cookie!).
+    fn cdn_headers(&self, referer: &str) -> HashMap<String, String> {
         let mut h = HashMap::new();
         h.insert("User-Agent".into(), DEFAULT_UA.into());
         h.insert("Referer".into(), referer.into());
         h.insert("Origin".into(), "https://www.bilibili.com".into());
-        h.insert("Cookie".into(), self.current_cookie());
         h
     }
 
@@ -182,13 +186,32 @@ impl BilibiliVideoProvider {
     }
 
     async fn expand_b23_short_link(&self, short_url: &str) -> Result<Option<String>> {
-        let resp = self.no_redirect_client.get(short_url).send().await?;
-        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
-            if let Ok(target) = loc.to_str() {
-                return Ok(Some(target.to_string()));
+        let mut current = short_url.to_string();
+        let mut last_target: Option<String> = None;
+        for _ in 0..5 {
+            let resp = self.no_redirect_client.get(&current).send().await?;
+            let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
+                break;
+            };
+            let next = url::Url::parse(&current)
+                .ok()
+                .and_then(|base| base.join(loc).ok())
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| loc.to_string());
+            last_target = Some(next.clone());
+            if bv_regex().is_match(&next) || av_regex().is_match(&next) {
+                return Ok(last_target);
             }
+            if !crate::url_host_matches(&next, &["b23.tv", "bilibili.com", "bili2233.cn"]) {
+                break;
+            }
+            current = next;
         }
-        Ok(None)
+        Ok(last_target)
     }
 
     async fn search_videos_internal(
@@ -374,11 +397,17 @@ impl MediaProvider for BilibiliVideoProvider {
             .to_string();
         let cover = data["pic"].as_str().unwrap_or_default().to_string();
 
-        let (title, duration_secs) = if let Some(pages) = data["pages"].as_array() {
+        let (title, duration_secs) = if let Some(pages) =
+            data["pages"].as_array().filter(|p| !p.is_empty())
+        {
             let idx = page.saturating_sub(1).min(pages.len().saturating_sub(1));
-            let part = pages[idx]["part"].as_str().unwrap_or_default();
-            let dur = pages[idx]["duration"]
-                .as_u64()
+            let part = pages
+                .get(idx)
+                .and_then(|p| p["part"].as_str())
+                .unwrap_or_default();
+            let dur = pages
+                .get(idx)
+                .and_then(|p| p["duration"].as_u64())
                 .or_else(|| data["duration"].as_u64());
             let full_title = if pages.len() > 1 && !part.is_empty() && part != main_title {
                 format!("{main_title} [P{page}: {part}]")
@@ -433,7 +462,7 @@ impl MediaProvider for BilibiliVideoProvider {
             })?;
 
         let referer = format!("https://www.bilibili.com/video/{bvid}");
-        let headers = self.base_headers(&referer);
+        let headers = self.cdn_headers(&referer);
         let cookie = self.current_cookie();
 
         let mut urls = Vec::new();
@@ -1121,13 +1150,17 @@ fn parse_mm_ss(s: &str) -> Option<u64> {
         2 => {
             let m: u64 = parts[0].parse().ok()?;
             let sec: u64 = parts[1].parse().ok()?;
-            Some(m * 60 + sec)
+            Some(m.saturating_mul(60).saturating_add(sec))
         }
         3 => {
             let h: u64 = parts[0].parse().ok()?;
             let m: u64 = parts[1].parse().ok()?;
             let sec: u64 = parts[2].parse().ok()?;
-            Some(h * 3600 + m * 60 + sec)
+            Some(
+                h.saturating_mul(3600)
+                    .saturating_add(m.saturating_mul(60))
+                    .saturating_add(sec),
+            )
         }
         _ => None,
     }
@@ -1196,6 +1229,19 @@ mod tests {
                 .unwrap()
                 .identifier,
             "coll_12345_555666"
+        );
+        // Trailing slash `/?p=3` and secondary query param `&p=4` must both preserve page index!
+        assert_eq!(
+            p.match_media("https://www.bilibili.com/video/BV1GJ411x7h7/?p=3&vd_source=abc")
+                .unwrap()
+                .identifier,
+            "BV1GJ411x7h7?p=3"
+        );
+        assert_eq!(
+            p.match_media("https://www.bilibili.com/video/BV1GJ411x7h7?spm_id_from=333&p=4")
+                .unwrap()
+                .identifier,
+            "BV1GJ411x7h7?p=4"
         );
     }
 }

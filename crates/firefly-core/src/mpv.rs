@@ -72,9 +72,14 @@ enum MpvCommand {
         path: PathBuf,
         volume: f32,
         loudness: LoudnessConfig,
+        start_paused: bool,
     },
-    Pause,
-    Resume,
+    Pause {
+        fade_ms: u32,
+    },
+    Resume {
+        fade_ms: u32,
+    },
     Stop,
     SetVolume(f32),
     Seek(Duration),
@@ -146,21 +151,41 @@ impl MpvIpcPlayer {
         Ok(Self { cmd_tx, child })
     }
 
-    pub fn play_file(&self, track_id: String, path: PathBuf, volume: f32, loudness: LoudnessConfig) {
+    pub fn play_file(
+        &self,
+        track_id: String,
+        path: PathBuf,
+        volume: f32,
+        loudness: LoudnessConfig,
+        start_paused: bool,
+    ) {
         let _ = self.cmd_tx.send(MpvCommand::PlayFile {
             track_id,
             path,
             volume,
             loudness,
+            start_paused,
         });
     }
 
     pub fn pause(&self) {
-        let _ = self.cmd_tx.send(MpvCommand::Pause);
+        self.pause_with_fade(0);
+    }
+
+    pub fn pause_with_fade(&self, fade_ms: u32) {
+        let _ = self.cmd_tx.send(MpvCommand::Pause {
+            fade_ms: fade_ms.min(1500),
+        });
     }
 
     pub fn resume(&self) {
-        let _ = self.cmd_tx.send(MpvCommand::Resume);
+        self.resume_with_fade(0);
+    }
+
+    pub fn resume_with_fade(&self, fade_ms: u32) {
+        let _ = self.cmd_tx.send(MpvCommand::Resume {
+            fade_ms: fade_ms.min(1500),
+        });
     }
 
     pub fn stop(&self) {
@@ -257,6 +282,14 @@ async fn connect_ipc(endpoint: &str) -> anyhow::Result<tokio::net::UnixStream> {
     }
 }
 
+struct MpvFadeState {
+    is_out: bool,
+    start_vol_pct: f32,
+    target_vol_pct: f32,
+    started_at: Instant,
+    duration: Duration,
+}
+
 async fn mpv_ipc_loop(
     ipc_addr: String,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<MpvCommand>,
@@ -266,7 +299,15 @@ async fn mpv_ipc_loop(
     let stream = match connect_ipc(&ipc_addr).await {
         Ok(s) => s,
         Err(err) => {
-            tracing::error!(%err, "Failed to establish mpv IPC connection");
+            tracing::error!(%err, "Failed to establish mpv IPC connection; terminating child process");
+            if let Some(mut c) = child.lock().take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = std::fs::remove_file(&ipc_addr);
+            }
             return;
         }
     };
@@ -289,16 +330,65 @@ async fn mpv_ipc_loop(
     let mut current_track_id: Option<String> = None;
     let mut current_duration: Option<f64> = None;
     let mut last_pos_emit = Instant::now();
+    let mut target_vol_pct: f32 = 75.0;
+    let mut current_vol_pct: f32 = 75.0;
+    let mut is_paused = false;
+    let mut active_fade: Option<MpvFadeState> = None;
+    let mut pending_loads: usize = 0;
+    let mut fade_ticker = tokio::time::interval(Duration::from_millis(20));
+    fade_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
+            _ = fade_ticker.tick(), if active_fade.is_some() => {
+                if let Some(fade) = active_fade.as_ref() {
+                    let frac = (fade.started_at.elapsed().as_secs_f32()
+                        / fade.duration.as_secs_f32().max(0.001))
+                    .clamp(0.0, 1.0);
+                    let curve = if fade.is_out {
+                        0.5 * (1.0 + (std::f32::consts::PI * frac).cos())
+                    } else {
+                        0.5 * (1.0 - (std::f32::consts::PI * frac).cos())
+                    };
+                    let next_pct = if fade.is_out {
+                        (fade.start_vol_pct * curve).clamp(0.0, 150.0)
+                    } else {
+                        (fade.start_vol_pct + (fade.target_vol_pct - fade.start_vol_pct) * curve)
+                            .clamp(0.0, 150.0)
+                    };
+                    current_vol_pct = next_pct;
+                    let _ = send_ipc_json(&mut writer, serde_json::json!({
+                        "command": ["set_property", "volume", next_pct]
+                    })).await;
+
+                    if frac >= 1.0 {
+                        let finished_out = fade.is_out;
+                        active_fade = None;
+                        if finished_out {
+                            current_vol_pct = 0.0;
+                            is_paused = true;
+                            let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                "command": ["set_property", "pause", true]
+                            })).await;
+                        } else {
+                            current_vol_pct = target_vol_pct;
+                        }
+                    }
+                }
+            }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(MpvCommand::PlayFile { track_id, path, volume, loudness }) => {
+                    Some(MpvCommand::PlayFile { track_id, path, volume, loudness, start_paused }) => {
+                        active_fade = None;
                         current_track_id = Some(track_id);
                         current_duration = None;
-                        let af = if loudness.enabled {
-                            build_mpv_loudnorm_filter(&loudness)
+                        pending_loads = pending_loads.saturating_add(1);
+                        target_vol_pct = (volume * 100.0).clamp(0.0, 150.0);
+                        current_vol_pct = if start_paused { 0.0 } else { target_vol_pct };
+                        is_paused = start_paused;
+                        let safe_loudness = loudness.sanitized();
+                        let af = if safe_loudness.enabled {
+                            build_mpv_loudnorm_filter(&safe_loudness)
                         } else {
                             String::new()
                         };
@@ -306,35 +396,85 @@ async fn mpv_ipc_loop(
                             "command": ["set_property", "af", af]
                         })).await;
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
-                            "command": ["set_property", "volume", (volume * 100.0).clamp(0.0, 150.0)]
+                            "command": ["set_property", "volume", current_vol_pct]
                         })).await;
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
-                            "command": ["set_property", "pause", false]
+                            "command": ["set_property", "pause", start_paused]
                         })).await;
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
                             "command": ["loadfile", path.to_string_lossy(), "replace"]
                         })).await;
                     }
-                    Some(MpvCommand::Pause) => {
-                        let _ = send_ipc_json(&mut writer, serde_json::json!({
-                            "command": ["set_property", "pause", true]
-                        })).await;
+                    Some(MpvCommand::Pause { fade_ms }) => {
+                        if fade_ms == 0 || is_paused || current_vol_pct <= 0.1 {
+                            active_fade = None;
+                            is_paused = true;
+                            current_vol_pct = 0.0;
+                            let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                "command": ["set_property", "pause", true]
+                            })).await;
+                        } else {
+                            active_fade = Some(MpvFadeState {
+                                is_out: true,
+                                start_vol_pct: current_vol_pct,
+                                target_vol_pct: 0.0,
+                                started_at: Instant::now(),
+                                duration: Duration::from_millis(fade_ms as u64),
+                            });
+                        }
                     }
-                    Some(MpvCommand::Resume) => {
-                        let _ = send_ipc_json(&mut writer, serde_json::json!({
-                            "command": ["set_property", "pause", false]
-                        })).await;
+                    Some(MpvCommand::Resume { fade_ms }) => {
+                        let was_paused = is_paused;
+                        is_paused = false;
+                        if fade_ms == 0 || target_vol_pct <= 0.1 {
+                            active_fade = None;
+                            current_vol_pct = target_vol_pct;
+                            let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                "command": ["set_property", "volume", target_vol_pct]
+                            })).await;
+                            let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                "command": ["set_property", "pause", false]
+                            })).await;
+                        } else {
+                            if was_paused {
+                                current_vol_pct = 0.0;
+                                let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                    "command": ["set_property", "volume", 0.0]
+                                })).await;
+                                let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                    "command": ["set_property", "pause", false]
+                                })).await;
+                            }
+                            active_fade = Some(MpvFadeState {
+                                is_out: false,
+                                start_vol_pct: current_vol_pct,
+                                target_vol_pct,
+                                started_at: Instant::now(),
+                                duration: Duration::from_millis(fade_ms as u64),
+                            });
+                        }
                     }
                     Some(MpvCommand::Stop) => {
+                        active_fade = None;
                         current_track_id = None;
+                        pending_loads = 0;
+                        is_paused = false;
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
                             "command": ["stop"]
                         })).await;
                     }
                     Some(MpvCommand::SetVolume(vol)) => {
-                        let _ = send_ipc_json(&mut writer, serde_json::json!({
-                            "command": ["set_property", "volume", (vol * 100.0).clamp(0.0, 150.0)]
-                        })).await;
+                        target_vol_pct = (vol * 100.0).clamp(0.0, 150.0);
+                        if let Some(fade) = active_fade.as_mut() {
+                            if !fade.is_out {
+                                fade.target_vol_pct = target_vol_pct;
+                            }
+                        } else if !is_paused {
+                            current_vol_pct = target_vol_pct;
+                            let _ = send_ipc_json(&mut writer, serde_json::json!({
+                                "command": ["set_property", "volume", target_vol_pct]
+                            })).await;
+                        }
                     }
                     Some(MpvCommand::Seek(pos)) => {
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
@@ -348,8 +488,9 @@ async fn mpv_ipc_loop(
                         })).await;
                     }
                     Some(MpvCommand::UpdateLoudness(loudness)) => {
-                        let af = if loudness.enabled {
-                            build_mpv_loudnorm_filter(&loudness)
+                        let safe_loudness = loudness.sanitized();
+                        let af = if safe_loudness.enabled {
+                            build_mpv_loudnorm_filter(&safe_loudness)
                         } else {
                             String::new()
                         };
@@ -371,22 +512,31 @@ async fn mpv_ipc_loop(
                         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) {
                             let ev = json["event"].as_str().unwrap_or_default();
                             match ev {
+                                "start-file" => {
+                                    pending_loads = pending_loads.saturating_sub(1);
+                                }
                                 "property-change" => {
                                     let name = json["name"].as_str().unwrap_or_default();
                                     if name == "duration" {
-                                        if let Some(d) = json["data"].as_f64().filter(|&v| v > 0.0) {
+                                        if let Some(d) = json["data"].as_f64().filter(|&v| v > 0.0 && v.is_finite()) {
                                             current_duration = Some(d);
-                                            if let Some(tid) = current_track_id.clone() {
-                                                let _ = event_tx.send(PlayerBackendEvent::Started {
-                                                    track_id: tid,
-                                                    duration_secs: Some(d),
-                                                    loudness: None,
-                                                });
+                                            if pending_loads == 0 {
+                                                if let Some(tid) = current_track_id.clone() {
+                                                    let _ = event_tx.send(PlayerBackendEvent::Started {
+                                                        track_id: tid,
+                                                        duration_secs: Some(d),
+                                                        loudness: None,
+                                                    });
+                                                }
                                             }
                                         }
                                     } else if name == "time-pos" {
-                                        if let Some(pos) = json["data"].as_f64().filter(|&v| v >= 0.0) {
-                                            if last_pos_emit.elapsed() >= Duration::from_millis(240) {
+                                        if let Some(pos) = json["data"].as_f64().filter(|&v| v >= 0.0 && v.is_finite()) {
+                                            if pending_loads == 0
+                                                && !is_paused
+                                                && !active_fade.as_ref().is_some_and(|f| f.is_out)
+                                                && last_pos_emit.elapsed() >= Duration::from_millis(240)
+                                            {
                                                 last_pos_emit = Instant::now();
                                                 if let Some(tid) = current_track_id.clone() {
                                                     let _ = event_tx.send(PlayerBackendEvent::Position {
@@ -399,22 +549,30 @@ async fn mpv_ipc_loop(
                                     }
                                 }
                                 "file-loaded" => {
-                                    if let Some(tid) = current_track_id.clone() {
-                                        let _ = event_tx.send(PlayerBackendEvent::Started {
-                                            track_id: tid,
-                                            duration_secs: current_duration,
-                                            loudness: None,
-                                        });
+                                    if pending_loads == 0 {
+                                        if let Some(tid) = current_track_id.clone() {
+                                            let _ = event_tx.send(PlayerBackendEvent::Started {
+                                                track_id: tid,
+                                                duration_secs: current_duration,
+                                                loudness: None,
+                                            });
+                                        }
                                     }
                                 }
                                 "end-file" => {
                                     let reason = json["reason"].as_str().unwrap_or_default();
+                                    // Ignore stale `end-file` events emitted while replacing with a newer track
+                                    if pending_loads > 0 || reason == "stop" || reason == "redirect" {
+                                        continue;
+                                    }
                                     if let Some(tid) = current_track_id.clone() {
                                         if reason == "eof" {
                                             current_track_id = None;
+                                            active_fade = None;
                                             let _ = event_tx.send(PlayerBackendEvent::Finished { track_id: tid });
                                         } else if reason == "error" {
                                             current_track_id = None;
+                                            active_fade = None;
                                             let _ = event_tx.send(PlayerBackendEvent::Error {
                                                 track_id: tid,
                                                 message: "mpv 解码/播放此曲目出错".into(),
@@ -426,7 +584,15 @@ async fn mpv_ipc_loop(
                             }
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) | Err(_) => {
+                        if let Some(tid) = current_track_id.take() {
+                            let _ = event_tx.send(PlayerBackendEvent::Error {
+                                track_id: tid,
+                                message: "外部 mpv 进程异常退出，请检查 mpv 路径或参数".into(),
+                            });
+                        }
+                        break;
+                    }
                 }
             }
         }

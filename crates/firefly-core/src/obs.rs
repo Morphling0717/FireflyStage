@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub const SOURCE_NAME_BOARD: &str = "萤幕 · 点歌板";
 pub const SOURCE_NAME_VIDEO: &str = "萤幕 · 独立视频源";
 pub const SOURCE_NAME_LYRICS: &str = "萤幕 · 独立歌词源";
+pub const SOURCE_NAME_SPECTRUM: &str = "萤幕 · 音频频谱";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObsProbeStatus {
@@ -370,6 +371,7 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
                             name == SOURCE_NAME_BOARD
                                 || name == SOURCE_NAME_VIDEO
                                 || name == SOURCE_NAME_LYRICS
+                                || name == SOURCE_NAME_SPECTRUM
                         })
                         .collect()
                 })
@@ -459,9 +461,43 @@ struct PlannedSource {
     url: String,
     width: u32,
     height: u32,
+    fps: u32,
     reroute_audio: bool,
     pos_x: f64,
     pos_y: f64,
+}
+
+/// Choose the best FireflyStage HTTP host to inject into OBS Browser Sources:
+/// - Single-PC (OBS on `127.0.0.1` / `localhost` / `::1`, or targeting this PC's own LAN IP):
+///   always use `127.0.0.1` for zero firewall overhead.
+/// - Dual-PC (OBS on a remote LAN host and `allow_lan_remote == true`):
+///   probe the OS routing table via an unbound UDP `connect()` (zero packets sent) to pick
+///   the exact local interface IP reachable from the streaming PC!
+pub fn resolve_overlay_host_for_obs(obs_host: &str, obs_port: u16, allow_lan: bool) -> String {
+    let trimmed = obs_host.trim().trim_matches(['[', ']']);
+    if trimmed.is_empty()
+        || !allow_lan
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed == "127.0.0.1"
+        || trimmed == "::1"
+    {
+        return "127.0.0.1".to_string();
+    }
+
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect((trimmed, obs_port.max(1))).is_ok() {
+            if let Ok(local_addr) = sock.local_addr() {
+                let local_ip = local_addr.ip();
+                let local_str = local_ip.to_string();
+                // If OBS target IP equals our own local interface IP, OBS is on the SAME machine!
+                if !local_ip.is_loopback() && !local_ip.is_unspecified() && local_str != trimmed {
+                    return local_str;
+                }
+            }
+        }
+    }
+
+    "127.0.0.1".to_string()
 }
 
 /// One-click upsert (create or update) requested FireflyStage Browser Sources into an OBS scene.
@@ -532,7 +568,8 @@ pub async fn inject_firefly_sources(
         })
         .unwrap_or_default();
 
-    let base_url = format!("http://127.0.0.1:{}/overlay.html", cfg.server_port);
+    let overlay_host = resolve_overlay_host_for_obs(host, port, cfg.allow_lan_remote);
+    let base_url = format!("http://{overlay_host}:{}/overlay.html", cfg.server_port);
     let wanted: Vec<String> = if widgets.is_empty() {
         vec!["board".into(), "video".into(), "lyrics".into()]
     } else {
@@ -558,6 +595,7 @@ pub async fn inject_firefly_sources(
                     url,
                     width: bw,
                     height: bh,
+                    fps: 30,
                     reroute_audio: false,
                     pos_x: 36.0,
                     pos_y: 36.0,
@@ -579,6 +617,7 @@ pub async fn inject_firefly_sources(
                     url: format!("{base_url}?widget=video"),
                     width: vw,
                     height: vh,
+                    fps: 30,
                     reroute_audio: cfg.video_audio_output == VideoAudioOutput::ObsOverlay,
                     pos_x: ((base_w - vw as f64) / 2.0).max(0.0),
                     pos_y: ((base_h - vh as f64) / 2.0).max(0.0),
@@ -589,15 +628,37 @@ pub async fn inject_firefly_sources(
                     .round()
                     .clamp(420.0, 1600.0) as u32
                     + 40;
-                let lh = 240u32;
+                let lh = 260u32;
                 planned.push(PlannedSource {
                     input_name: SOURCE_NAME_LYRICS,
                     url: format!("{base_url}?widget=lyrics"),
                     width: lw,
                     height: lh,
+                    fps: 60,
                     reroute_audio: false,
                     pos_x: ((base_w - lw as f64) / 2.0).max(0.0),
-                    pos_y: (base_h - lh as f64 - 36.0).max(36.0),
+                    pos_y: (base_h - lh as f64 - 160.0).max(36.0),
+                });
+            }
+            "spectrum" => {
+                let sp = &cfg.overlay.spectrum;
+                let sw = ((sp.width as f32) * sp.scale.max(0.5))
+                    .round()
+                    .clamp(320.0, 1920.0) as u32
+                    + 32;
+                let sh = ((sp.height as f32) * sp.scale.max(0.5))
+                    .round()
+                    .clamp(80.0, 640.0) as u32
+                    + 32;
+                planned.push(PlannedSource {
+                    input_name: SOURCE_NAME_SPECTRUM,
+                    url: format!("{base_url}?widget=spectrum"),
+                    width: sw,
+                    height: sh,
+                    fps: 60,
+                    reroute_audio: false,
+                    pos_x: ((base_w - sw as f64) / 2.0).max(0.0),
+                    pos_y: (base_h - sh as f64 - 28.0).max(28.0),
                 });
             }
             _ => {}
@@ -618,8 +679,8 @@ pub async fn inject_firefly_sources(
             "url": src.url,
             "width": src.width,
             "height": src.height,
-            "fps": 30,
-            "fps_custom": false,
+            "fps": src.fps,
+            "fps_custom": src.fps > 30,
             "css": "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
             "shutdown": false,
             "restart_when_active": false,
@@ -789,7 +850,8 @@ pub async fn refresh_firefly_sources(
         };
         let is_named = name == SOURCE_NAME_BOARD
             || name == SOURCE_NAME_VIDEO
-            || name == SOURCE_NAME_LYRICS;
+            || name == SOURCE_NAME_LYRICS
+            || name == SOURCE_NAME_SPECTRUM;
         let mut is_firefly_url = false;
         if !is_named {
             if let Ok(settings) = client
@@ -843,6 +905,16 @@ mod tests {
             "+IxH4CnCiqpX1rM9scsNynZzbOe4KhDeYcTNS3PDaeY=",
         );
         assert_eq!(auth, "1Ct943GAT+6YQUUX47Ia/ncufilbe6+oD6lY+5kaCu4=");
+    }
+
+    #[test]
+    fn resolve_overlay_host_uses_loopback_for_local_obs_and_respects_lan_flag() {
+        assert_eq!(resolve_overlay_host_for_obs("", 4455, true), "127.0.0.1");
+        assert_eq!(resolve_overlay_host_for_obs("127.0.0.1", 4455, true), "127.0.0.1");
+        assert_eq!(resolve_overlay_host_for_obs("localhost", 4455, true), "127.0.0.1");
+        assert_eq!(resolve_overlay_host_for_obs("::1", 4455, true), "127.0.0.1");
+        // When LAN remote is disabled, even remote OBS host falls back safely to 127.0.0.1
+        assert_eq!(resolve_overlay_host_for_obs("192.0.2.55", 4455, false), "127.0.0.1");
     }
 
     #[tokio::test]
@@ -966,7 +1038,7 @@ mod tests {
         assert_eq!(status.current_scene.as_deref(), Some("直播主场景"));
         assert_eq!(status.scenes, vec!["直播主场景", "休息场景"]);
 
-        // 2. Inject all 3 FireflyStage sources
+        // 2. Inject all 4 FireflyStage sources (including Audio Spectrum!)
         let cfg = AppConfig::default();
         let res = inject_firefly_sources(
             &cfg,
@@ -974,15 +1046,21 @@ mod tests {
             port,
             expected_pw,
             None,
-            &["board".into(), "video".into(), "lyrics".into()],
+            &[
+                "board".into(),
+                "video".into(),
+                "lyrics".into(),
+                "spectrum".into(),
+            ],
         )
         .await
         .expect("inject sources");
         assert_eq!(res.scene_name, "直播主场景");
-        assert_eq!(res.created.len(), 3);
+        assert_eq!(res.created.len(), 4);
         assert!(res.created.contains(&SOURCE_NAME_BOARD.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_VIDEO.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_LYRICS.to_string()));
+        assert!(res.created.contains(&SOURCE_NAME_SPECTRUM.to_string()));
         assert_eq!(
             *monitor_calls.lock(),
             vec![(
@@ -991,11 +1069,11 @@ mod tests {
             )]
         );
 
-        // 3. Refresh all FireflyStage sources
+        // 3. Refresh all 4 FireflyStage sources
         let refreshed = refresh_firefly_sources(cfg.server_port, "127.0.0.1", port, expected_pw)
             .await
             .expect("refresh sources");
-        assert_eq!(refreshed.len(), 3);
+        assert_eq!(refreshed.len(), 4);
 
         let _ = server_task.await;
     }

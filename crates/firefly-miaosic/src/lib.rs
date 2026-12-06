@@ -1,5 +1,6 @@
 pub mod error;
 pub mod lyric;
+pub mod lyric_matcher;
 pub mod providers;
 pub mod wbi;
 
@@ -10,7 +11,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 pub use error::{MiaosicError, Result};
-pub use lyric::{parse_lrc, parse_lrc_auto_lang, LyricContext, LyricLine, Lyrics};
+pub use lyric::{
+    align_active_lyrics, align_active_lyrics_rich, is_pure_music_lyrics, parse_lrc,
+    parse_lrc_auto_lang, FuriganaSegment, LyricContext, LyricLine, LyricWord, Lyrics,
+};
+pub use lyric_matcher::{
+    borrow_roma_words_via_lcs, clean_title_for_lyric_search, RomaBorrowStats,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Picture {
@@ -380,6 +387,17 @@ impl MediaRegistry {
         provider.get_media_lyrics(meta).await
     }
 
+    /// Asynchronously enrich missing lyrics, optionally upgrade plain LRC to word-level karaoke,
+    /// and borrow Kugou KRC word-level romanization via LCS for Japanese/Korean songs.
+    pub async fn enrich_media_lyrics(
+        &self,
+        info: &MediaInfo,
+        existing: Vec<Lyrics>,
+        allow_upgrade_lrc: bool,
+    ) -> Vec<Lyrics> {
+        lyric_matcher::enrich_media_lyrics_impl(self, info, existing, allow_upgrade_lrc).await
+    }
+
     pub async fn match_and_fetch_playlist(&self, uri: &str) -> Result<Playlist> {
         let trimmed = uri.trim();
         let names = self.list_names();
@@ -452,4 +470,26 @@ pub fn extract_first_http_url(input: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Strictly validate that `raw_url` is an `http`/`https` URL without embedded credentials whose
+/// parsed host exactly equals or is a subdomain of one of `allowed_domains` (anti-SSRF guard).
+pub fn url_host_matches(raw_url: &str, allowed_domains: &[&str]) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    allowed_domains.iter().any(|dom| {
+        let d = dom.trim_start_matches('.').to_ascii_lowercase();
+        lower_host == d || lower_host.ends_with(&format!(".{d}"))
+    })
 }

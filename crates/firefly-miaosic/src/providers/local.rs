@@ -1,11 +1,14 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, Lyrics};
+use crate::lyric::{detect_lyric_lang_from_lines, parse_lrc_auto_lang, Lyrics};
+use crate::providers::kugou::{decode_krc_bytes, parse_krc_lyrics};
+use crate::providers::netease::parse_yrc_lyrics;
+use crate::providers::qq_qrc::{decode_qrc_hex, normalize_qrc_to_lrc, parse_qrc_rich};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist, Quality,
 };
 use async_trait::async_trait;
 use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::tag::Accessor;
+use lofty::tag::{Accessor, ItemKey};
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -61,6 +64,38 @@ fn is_supported_audio(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|ext| AUDIO_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+fn parse_auto_embedded_lyrics(raw: &str) -> Vec<Lyrics> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    // Try KRC if `<offset,dur,0>` tags are present
+    if trimmed.contains('<') && trimmed.contains(",0>") {
+        let krc = parse_krc_lyrics(trimmed);
+        if !krc.is_empty() {
+            return krc;
+        }
+    }
+    // Try QRC rich (text(start,dur)) or YRC ((start,dur,0)text)
+    let yrc = parse_yrc_lyrics(trimmed);
+    if yrc.iter().any(|l| !l.words.is_empty()) {
+        let lang = detect_lyric_lang_from_lines(&yrc);
+        return vec![Lyrics { lang, lines: yrc }];
+    }
+    if let Some(qrc) = parse_qrc_rich(trimmed) {
+        if qrc.iter().any(|l| !l.words.is_empty() || !l.furigana.is_empty()) {
+            let lang = detect_lyric_lang_from_lines(&qrc);
+            return vec![Lyrics { lang, lines: qrc }];
+        }
+    }
+    let lrc = parse_lrc_auto_lang(trimmed);
+    if !lrc.lines.is_empty() {
+        vec![lrc]
+    } else {
+        Vec::new()
+    }
 }
 
 fn read_local_media_info(path: &Path) -> MediaInfo {
@@ -129,7 +164,7 @@ impl MediaProvider for LocalProvider {
                     || m.artist.to_lowercase().contains(&kw)
                     || m.album.to_lowercase().contains(&kw)
             })
-            .skip(page.saturating_sub(1) * size)
+            .skip(page.saturating_sub(1).saturating_mul(size))
             .take(size)
             .cloned()
             .collect();
@@ -172,12 +207,95 @@ impl MediaProvider for LocalProvider {
     }
 
     async fn get_media_lyrics(&self, meta: &MediaMeta) -> Result<Vec<Lyrics>> {
-        let lrc_path = Path::new(&meta.identifier).with_extension("lrc");
-        if lrc_path.is_file() {
-            if let Ok(raw) = std::fs::read_to_string(&lrc_path) {
-                return Ok(vec![parse_lrc_auto_lang(&raw)]);
+        let base = Path::new(&meta.identifier);
+
+        // 1. Prefer word-level sidecar lyric files in priority order: .krc -> .qrc -> .yrc -> .lrc
+        let krc_path = base.with_extension("krc");
+        if krc_path.is_file() {
+            if let Ok(bytes) = std::fs::read(&krc_path) {
+                let text = decode_krc_bytes(&bytes)
+                    .or_else(|| String::from_utf8(bytes).ok());
+                if let Some(raw) = text {
+                    let tracks = parse_krc_lyrics(&raw);
+                    if !tracks.is_empty() {
+                        return Ok(tracks);
+                    }
+                }
             }
         }
+
+        let qrc_path = base.with_extension("qrc");
+        if qrc_path.is_file() {
+            if let Ok(bytes) = std::fs::read(&qrc_path) {
+                let decoded_opt = crate::providers::qq_qrc::decode_qrc_bytes(&bytes)
+                    .ok()
+                    .or_else(|| {
+                        String::from_utf8(bytes)
+                            .ok()
+                            .map(|raw| decode_qrc_hex(raw.trim()).unwrap_or(raw))
+                    });
+                if let Some(decoded) = decoded_opt {
+                    if let Some(lines) = parse_qrc_rich(&decoded) {
+                        if !lines.is_empty() {
+                            let lang = detect_lyric_lang_from_lines(&lines);
+                            return Ok(vec![Lyrics { lang, lines }]);
+                        }
+                    }
+                    let fallback = parse_lrc_auto_lang(&normalize_qrc_to_lrc(&decoded));
+                    if !fallback.lines.is_empty() {
+                        return Ok(vec![fallback]);
+                    }
+                }
+            }
+        }
+
+        let yrc_path = base.with_extension("yrc");
+        if yrc_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&yrc_path) {
+                let lines = parse_yrc_lyrics(&raw);
+                if lines.iter().any(|l| !l.text.trim().is_empty()) {
+                    let lang = detect_lyric_lang_from_lines(&lines);
+                    return Ok(vec![Lyrics { lang, lines }]);
+                }
+                let fallback = parse_lrc_auto_lang(&raw);
+                if !fallback.lines.is_empty() {
+                    return Ok(vec![fallback]);
+                }
+            }
+        }
+
+        let lrc_path = base.with_extension("lrc");
+        if lrc_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&lrc_path) {
+                let parsed = parse_lrc_auto_lang(&raw);
+                if !parsed.lines.is_empty() {
+                    return Ok(vec![parsed]);
+                }
+            }
+        }
+
+        // 2. Fallback: read embedded lyrics from audio container tags (ID3 USLT, Vorbis LYRICS, MP4 ©lyr)
+        // Iterate ALL ItemKey::Lyrics frames so an empty first USLT tag doesn't hide a real second tag!
+        if let Ok(tagged) = lofty::read_from_path(base) {
+            let mut embedded: Option<String> = None;
+            'tags: for tag in tagged.primary_tag().into_iter().chain(tagged.tags().iter()) {
+                for item in tag.items().filter(|i| *i.key() == ItemKey::Lyrics) {
+                    if let Some(txt) = item.value().text() {
+                        if !txt.trim().is_empty() {
+                            embedded = Some(txt.to_string());
+                            break 'tags;
+                        }
+                    }
+                }
+            }
+            if let Some(raw) = embedded {
+                let tracks = parse_auto_embedded_lyrics(&raw);
+                if !tracks.is_empty() {
+                    return Ok(tracks);
+                }
+            }
+        }
+
         Ok(Vec::new())
     }
 
@@ -212,5 +330,39 @@ impl MediaProvider for LocalProvider {
             medias,
             meta: meta.clone(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn local_provider_prefers_word_level_sidecars_over_plain_lrc() {
+        let dir = std::env::temp_dir().join(format!(
+            "firefly_local_lyric_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp3 = dir.join("sample.mp3");
+        std::fs::write(&mp3, b"dummy").unwrap();
+        std::fs::write(dir.join("sample.lrc"), "[00:01.00]普通逐行歌词\n").unwrap();
+        std::fs::write(
+            dir.join("sample.yrc"),
+            "[1000,1500](1000,500,0)逐(1500,500,0)字(2000,500,0)词\n",
+        )
+        .unwrap();
+
+        let provider = LocalProvider::new(vec![dir.clone()]);
+        let meta = MediaMeta::new("local", mp3.to_string_lossy().to_string());
+        let tracks = provider.get_media_lyrics(&meta).await.unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].lines[0].text, "逐字词");
+        assert_eq!(tracks[0].lines[0].words.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

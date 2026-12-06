@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   Activity,
   ArrowUpCircle,
@@ -44,12 +44,30 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   const [blValue, setBlValue] = useState("");
   const [blReason, setBlReason] = useState("");
   const [blExact, setBlExact] = useState(false);
+  const [blError, setBlError] = useState<string | null>(null);
   const [newLocalDir, setNewLocalDir] = useState("");
+  const [mpvPathDraft, setMpvPathDraft] = useState(snapshot.config.mpv_path);
+  const [mpvArgsDraft, setMpvArgsDraft] = useState(snapshot.config.mpv_extra_args);
+  const [priorityDrafts, setPriorityDrafts] = useState<Record<string, string>>({});
   const [mpvProbe, setMpvProbe] = useState<MpvProbeResult | null>(null);
   const [probingMpv, setProbingMpv] = useState(false);
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; msg: string } | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setMpvPathDraft(snapshot.config.mpv_path);
+  }, [snapshot.config.mpv_path]);
+
+  useEffect(() => {
+    setMpvArgsDraft(snapshot.config.mpv_extra_args);
+  }, [snapshot.config.mpv_extra_args]);
+
+  const parseSafeNonNegInt = (raw: string): number | null => {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return null;
+    return Math.max(0, Math.round(n));
+  };
 
   const handleExportBackup = async () => {
     setBackupBusy(true);
@@ -66,7 +84,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       setBackupNotice({
         ok: true,
         msg: `已导出备份（${bundle.saved_playlists.length} 个歌单，${bundle.blacklist.length} 条黑名单，不含账号 Cookie）`,
@@ -105,15 +123,24 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
     fireflyApi.updateConfig(next);
   };
 
+  const commitMpvSettings = () => {
+    const nextPath = mpvPathDraft.trim();
+    const nextArgs = mpvArgsDraft.trim();
+    if (nextPath !== cfg.mpv_path || nextArgs !== cfg.mpv_extra_args) {
+      patchConfig({ ...cfg, mpv_path: nextPath, mpv_extra_args: nextArgs });
+    }
+  };
+
   const handleProbeMpv = async () => {
+    commitMpvSettings();
     setProbingMpv(true);
     try {
-      const res = await fireflyApi.probeMpv(cfg.mpv_path);
+      const res = await fireflyApi.probeMpv(mpvPathDraft.trim() || cfg.mpv_path);
       setMpvProbe(res);
     } catch (e) {
       setMpvProbe({
         available: false,
-        path: cfg.mpv_path,
+        path: mpvPathDraft.trim() || cfg.mpv_path,
         message: String(e),
       });
     } finally {
@@ -123,17 +150,26 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
 
   const addBlacklist = async () => {
     const val = blValue.trim();
-    if (!val) return;
-    await fireflyApi.addBlacklist(blKind, val, blExact, blReason.trim() || "手动拉黑");
-    setBlValue("");
-    setBlReason("");
+    if (!val) {
+      setBlError("请输入有效的屏蔽值（不能为空白）");
+      return;
+    }
+    setBlError(null);
+    try {
+      await fireflyApi.addBlacklist(blKind, val, blExact, blReason.trim() || "手动拉黑");
+      setBlValue("");
+      setBlReason("");
+    } catch (e) {
+      setBlError(`添加黑名单失败：${String(e)}`);
+    }
   };
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Diange & Video Stage Rules */}
-        <div className="glass-panel space-y-5 rounded-3xl p-6 xl:col-span-7">
+        <div className="glass-panel min-w-0 space-y-5 rounded-3xl p-5 sm:p-6 xl:col-span-7">
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 text-amber-300" />
             <h2 className="text-base font-bold text-white">点歌 / 点视频规则与防搞事策略</h2>
@@ -258,7 +294,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   type="number"
                   min={0}
                   value={field.val}
-                  onChange={(e) => field.onChange(Math.max(0, Number(e.target.value)))}
+                  onChange={(e) => {
+                    const n = parseSafeNonNegInt(e.target.value);
+                    if (n !== null) field.onChange(n);
+                  }}
                   className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 font-mono text-xs text-white outline-none focus:border-amber-300/40"
                 />
               </div>
@@ -454,15 +493,17 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                       min={0}
                       max={10000}
                       value={cfg.diange.sc_min_price_cny ?? 30}
-                      onChange={(e) =>
+                      onChange={(e) => {
+                        const n = parseSafeNonNegInt(e.target.value);
+                        if (n === null) return;
                         patchConfig({
                           ...cfg,
                           diange: {
                             ...cfg.diange,
-                            sc_min_price_cny: Math.max(0, Number(e.target.value) || 0),
+                            sc_min_price_cny: Math.min(10000, n),
                           },
-                        })
-                      }
+                        });
+                      }}
                       className="w-24 rounded-xl border border-amber-300/30 bg-black/40 px-3 py-1.5 font-mono text-xs text-amber-200 outline-none focus:border-amber-300"
                     />
                   </div>
@@ -560,12 +601,14 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 min={0}
                 max={40}
                 value={cfg.diange.medal_min_level}
-                onChange={(e) =>
+                onChange={(e) => {
+                  const n = parseSafeNonNegInt(e.target.value);
+                  if (n === null) return;
                   patchConfig({
                     ...cfg,
-                    diange: { ...cfg.diange, medal_min_level: Math.max(0, Number(e.target.value)) },
-                  })
-                }
+                    diange: { ...cfg.diange, medal_min_level: Math.min(40, n) },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 font-mono text-xs text-white outline-none focus:border-amber-300/40"
               />
             </div>
@@ -599,12 +642,12 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-rose-400/40"
               />
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 value={blReason}
                 onChange={(e) => setBlReason(e.target.value)}
                 placeholder="备注原因（可选）"
-                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-white outline-none"
+                className="min-w-[120px] flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-white outline-none"
               />
               <label className="flex cursor-pointer items-center gap-1 text-xs text-slate-400">
                 <input
@@ -622,6 +665,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 <Plus className="h-3.5 w-3.5" /> 添加
               </button>
             </div>
+            {blError && (
+              <div className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-200">
+                {blError}
+              </div>
+            )}
           </div>
 
           <div className="mt-4 flex-1 space-y-2 overflow-y-auto">
@@ -744,7 +792,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
 
         <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
           {Object.entries(cfg.diange.sources)
-            .sort(([, a], [, b]) => a.priority - b.priority)
+            .sort(([ka, a], [kb, b]) => a.priority - b.priority || ka.localeCompare(kb))
             .map(([sourceKey, rule]) => {
               const badge = providerBadge(sourceKey);
               const updateRule = (patch: Partial<typeof rule>) => {
@@ -758,6 +806,22 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     },
                   },
                 });
+              };
+              const commitPriorityDraft = () => {
+                const raw = priorityDrafts[sourceKey];
+                if (raw === undefined) return;
+                setPriorityDrafts((prev) => {
+                  const next = { ...prev };
+                  delete next[sourceKey];
+                  return next;
+                });
+                const n = Number(raw);
+                if (Number.isFinite(n)) {
+                  const clamped = Math.max(1, Math.min(99, Math.round(n)));
+                  if (clamped !== rule.priority) {
+                    updateRule({ priority: clamped });
+                  }
+                }
               };
               return (
                 <div
@@ -786,8 +850,18 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                       type="number"
                       min={1}
                       max={99}
-                      value={rule.priority}
-                      onChange={(e) => updateRule({ priority: Math.max(1, Number(e.target.value)) })}
+                      value={priorityDrafts[sourceKey] ?? String(rule.priority)}
+                      onChange={(e) =>
+                        setPriorityDrafts((prev) => ({ ...prev, [sourceKey]: e.target.value }))
+                      }
+                      onBlur={commitPriorityDraft}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          commitPriorityDraft();
+                          (e.currentTarget as HTMLInputElement).blur();
+                        }
+                      }}
+                      title="输入数字后按回车或移开焦点生效排序"
                       className="w-12 rounded-lg border border-white/10 bg-black/35 px-2 py-1 text-center font-mono text-xs text-amber-300 outline-none"
                     />
                   </div>
@@ -798,7 +872,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
       </div>
 
       {/* Bottom Row: Danmaku Volume (Yinliang) + Local Music Dirs + OBS TextInfo */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 2xl:grid-cols-3">
         {/* Yinliang Danmaku Volume Plugin */}
         <div className="glass-panel space-y-3.5 rounded-3xl p-5">
           <div className="flex items-center justify-between">
@@ -895,15 +969,17 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   min={1}
                   max={50}
                   value={Math.round(cfg.yinliang.step * 100)}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const n = Number(e.target.value);
+                    if (!Number.isFinite(n)) return;
                     patchConfig({
                       ...cfg,
                       yinliang: {
                         ...cfg.yinliang,
-                        step: Math.max(1, Math.min(50, Number(e.target.value))) / 100,
+                        step: Math.max(1, Math.min(50, n)) / 100,
                       },
-                    })
-                  }
+                    });
+                  }}
                   className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none"
                 />
               </div>
@@ -1096,11 +1172,13 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
 
           <div className="space-y-2.5 text-xs">
             <div>
-              <label className="mb-1 block text-slate-400">mpv 可执行文件路径（默认 PATH 中的 mpv）</label>
+              <label className="mb-1 block text-slate-400">mpv 可执行文件路径（移开焦点或回车保存）</label>
               <div className="flex gap-2">
                 <input
-                  value={cfg.mpv_path}
-                  onChange={(e) => patchConfig({ ...cfg, mpv_path: e.target.value })}
+                  value={mpvPathDraft}
+                  onChange={(e) => setMpvPathDraft(e.target.value)}
+                  onBlur={commitMpvSettings}
+                  onKeyDown={(e) => e.key === "Enter" && commitMpvSettings()}
                   placeholder="例如：mpv 或 C:\Tools\mpv\mpv.exe"
                   className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none focus:border-sky-400/40"
                 />
@@ -1125,13 +1203,77 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               )}
             </div>
             <div>
-              <label className="mb-1 block text-slate-400">mpv 附加启动参数（可选，空格分隔）</label>
-              <input
-                value={cfg.mpv_extra_args}
-                onChange={(e) => patchConfig({ ...cfg, mpv_extra_args: e.target.value })}
-                placeholder="例如：--cache=yes --demuxer-max-bytes=32M"
-                className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none"
-              />
+              <label className="mb-1 block text-slate-400">mpv 附加启动参数（移开焦点或回车保存，空格分隔）</label>
+              <div className="flex gap-2">
+                <input
+                  value={mpvArgsDraft}
+                  onChange={(e) => setMpvArgsDraft(e.target.value)}
+                  onBlur={commitMpvSettings}
+                  onKeyDown={(e) => e.key === "Enter" && commitMpvSettings()}
+                  placeholder="例如：--cache=yes --demuxer-max-bytes=32M"
+                  className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-white outline-none focus:border-sky-400/40"
+                />
+                {(mpvPathDraft.trim() !== cfg.mpv_path || mpvArgsDraft.trim() !== cfg.mpv_extra_args) && (
+                  <button
+                    onClick={commitMpvSettings}
+                    className="shrink-0 rounded-xl border border-amber-300/40 bg-amber-400/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-400/25"
+                  >
+                    保存
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Smooth Pause Fade-Out & Resume Fade-In Control */}
+            <div className="space-y-2.5 border-t border-white/10 pt-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <div className="font-semibold text-amber-200">暂停柔和淡出（音频 + BV 视频）</div>
+                  <div className="text-[11px] text-slate-400">
+                    点击暂停时平滑衰减音量，恢复播放时轻柔淡入；切歌与停止保持即时响应
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={cfg.pause_fade_enabled !== false}
+                  onChange={(e) =>
+                    patchConfig({ ...cfg, pause_fade_enabled: e.target.checked })
+                  }
+                  className="accent-amber-400"
+                />
+              </div>
+
+              {cfg.pause_fade_enabled !== false && (
+                <div>
+                  <div className="mb-1 flex justify-between text-slate-300">
+                    <span>暂停淡出时长</span>
+                    <span className="font-mono text-amber-300">
+                      {cfg.pause_fade_ms ?? 450} ms
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1500}
+                    step={50}
+                    value={cfg.pause_fade_ms ?? 450}
+                    onChange={(e) => {
+                      const n = Number(e.target.value);
+                      if (!Number.isFinite(n)) return;
+                      patchConfig({
+                        ...cfg,
+                        pause_fade_ms: Math.max(0, Math.min(1500, Math.round(n))),
+                      });
+                    }}
+                    className="w-full accent-amber-400"
+                  />
+                  <div className="mt-1 flex justify-between text-[10px] text-slate-500">
+                    <span>0ms（立即）</span>
+                    <span>450ms（推荐）</span>
+                    <span>1500ms（电影级缓停）</span>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1227,6 +1369,82 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   className="w-full accent-sky-400"
                 />
               </div>
+            </div>
+
+            {/* 5D Word-Level Lyrics & Cross-Source Enrichment */}
+            <div className="space-y-2.5 border-t border-white/10 pt-3.5">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-emerald-300">5 维逐字歌词与跨源补全引擎</span>
+                {(cfg.lyric_offset_ms ?? 0) !== 0 && (
+                  <button
+                    onClick={() => patchConfig({ ...cfg, lyric_offset_ms: 0 })}
+                    className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-white/10 hover:text-white"
+                  >
+                    提前量归零
+                  </button>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-1 flex justify-between text-slate-300">
+                  <span>全局歌词提前量（校准蓝牙/虚拟声卡延迟）</span>
+                  <span className="font-mono text-emerald-300">
+                    {(cfg.lyric_offset_ms ?? 0) >= 0
+                      ? `+${cfg.lyric_offset_ms ?? 0}`
+                      : cfg.lyric_offset_ms ?? 0}{" "}
+                    ms
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={-2000}
+                  max={2000}
+                  step={50}
+                  value={cfg.lyric_offset_ms ?? 0}
+                  onChange={(e) =>
+                    patchConfig({
+                      ...cfg,
+                      lyric_offset_ms: Number(e.target.value),
+                    })
+                  }
+                  className="w-full accent-emerald-400"
+                />
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
+                <div>
+                  <div className="font-medium">跨源自动补全歌词与日韩逐字音译</div>
+                  <div className="text-[11px] text-slate-400">
+                    B站翻唱、本地曲库缺词或外语缺音译时后台异步补全，零起播延迟
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={cfg.auto_enrich_lyrics !== false}
+                  onChange={(e) =>
+                    patchConfig({ ...cfg, auto_enrich_lyrics: e.target.checked })
+                  }
+                  className="accent-emerald-400"
+                />
+              </label>
+
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
+                <div>
+                  <div className="font-medium">普通 LRC 自动升级为逐字卡拉OK</div>
+                  <div className="text-[11px] text-slate-400">
+                    严格 ±3s 时长与文本相似度校验，安全升级 60fps 逐字扫光与振假名
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={cfg.upgrade_lrc_to_karaoke !== false}
+                  disabled={cfg.auto_enrich_lyrics === false}
+                  onChange={(e) =>
+                    patchConfig({ ...cfg, upgrade_lrc_to_karaoke: e.target.checked })
+                  }
+                  className="accent-emerald-400 disabled:opacity-40"
+                />
+              </label>
             </div>
           </div>
         </div>
@@ -1355,6 +1573,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             {checkingUpdate ? "正在检查 GitHub Release..." : "立即检查新版本"}
           </button>
         </div>
+      </div>
       </div>
     </div>
   );

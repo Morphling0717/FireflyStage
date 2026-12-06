@@ -2,11 +2,69 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
 
+/// Single word / syllable karaoke timing segment inside a lyric line.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LyricWord {
+    /// Absolute start time in seconds from track beginning.
+    pub start: f64,
+    /// Duration of this word/syllable in seconds.
+    pub duration: f64,
+    /// Word/character text (may carry spacing for multi-word languages).
+    pub text: String,
+}
+
+/// Japanese furigana (`<ruby>`) segment.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FuriganaSegment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ruby: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LyricLine {
     /// Timestamp in seconds
     pub time: f64,
+    /// Optional explicit line end timestamp in seconds (from QRC/YRC/KRC line durations)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f64>,
     pub text: String,
+    /// Word-level karaoke timings (empty for standard line-by-line LRC)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<LyricWord>,
+    /// Word-level romanization / pronunciation timings
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roma_words: Vec<LyricWord>,
+    /// Japanese furigana (<ruby>) annotations parsed from QQ QRC `[kana:]`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub furigana: Vec<FuriganaSegment>,
+}
+
+impl LyricLine {
+    pub fn simple(time: f64, text: impl Into<String>) -> Self {
+        Self {
+            time,
+            end_time: None,
+            text: text.into(),
+            words: Vec::new(),
+            roma_words: Vec::new(),
+            furigana: Vec::new(),
+        }
+    }
+
+    /// Earliest timestamp at which this line should appear on screen.
+    /// Prevents YRC/QRC pickup words that start slightly earlier than the line tag from being clipped.
+    pub fn display_start(&self) -> f64 {
+        self.words
+            .first()
+            .filter(|w| w.start.is_finite() && w.start >= 0.0)
+            .map(|w| w.start.min(self.time))
+            .unwrap_or(self.time)
+    }
+
+    pub fn has_word_timings(&self) -> bool {
+        !self.words.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -82,24 +140,12 @@ pub fn is_metadata_credit_line(text: &str) -> bool {
         "曲 :",
         "混音",
         "母带",
-        "和声",
-        "合声",
-        "录音",
         "监制",
-        "出品",
         "统筹",
-        "吉他",
-        "贝斯",
         "鼓：",
         "鼓:",
-        "弦乐",
-        "键盘",
-        "人声",
-        "乐器",
         "制谱",
-        "策划",
         "美工",
-        "后期",
         "歌曲名",
         "歌手名",
         "op：",
@@ -117,9 +163,7 @@ pub fn is_metadata_credit_line(text: &str) -> bool {
         "produce：",
         "produce:",
         "sound produce",
-        "recording",
         "strings arrange",
-        "keyboards",
         "lead & background",
         "drums :",
         "mixing :",
@@ -127,6 +171,32 @@ pub fn is_metadata_credit_line(text: &str) -> bool {
     for prefix in CREDIT_PREFIXES {
         if lower.starts_with(prefix) {
             return true;
+        }
+    }
+    // Generic instrument/role words must be followed by a colon (`:` or `：`) so real lyrics
+    // like "吉他弹着旧时光" or "人声鼎沸" are never misclassified as metadata credit lines.
+    const COLON_REQUIRED_PREFIXES: &[&str] = &[
+        "吉他",
+        "贝斯",
+        "键盘",
+        "人声",
+        "乐器",
+        "弦乐",
+        "和声",
+        "合声",
+        "录音",
+        "后期",
+        "策划",
+        "出品",
+        "recording",
+        "keyboards",
+    ];
+    for prefix in COLON_REQUIRED_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let trimmed_rest = rest.trim_start();
+            if trimmed_rest.starts_with(':') || trimmed_rest.starts_with('：') {
+                return true;
+            }
         }
     }
     false
@@ -234,7 +304,8 @@ fn parse_lrc_inner(lang: impl Into<String>, raw: &str, is_translation: bool) -> 
     let offset_secs: f64 = offset_tag_regex()
         .captures(&cleaned_raw)
         .and_then(|c| c.get(1)?.as_str().parse::<f64>().ok())
-        .map(|ms| -ms / 1000.0)
+        .filter(|ms| ms.is_finite())
+        .map(|ms| (-ms / 1000.0).clamp(-3600.0, 3600.0))
         .unwrap_or(0.0);
 
     let mut lines = Vec::new();
@@ -262,16 +333,22 @@ fn parse_lrc_inner(lang: impl Into<String>, raw: &str, is_translation: bool) -> 
                 .get(3)
                 .map(|m| {
                     let s = m.as_str();
-                    let val: f64 = s.parse().unwrap_or(0.0);
-                    val / 10f64.powi(s.len() as i32)
+                    // Clip to 9 digits (nanoseconds) so huge digit runs never overflow 10f64.powi -> Inf
+                    let clipped = &s[..s.len().min(9)];
+                    let val: f64 = clipped.parse().unwrap_or(0.0);
+                    val / 10f64.powi(clipped.len() as i32)
                 })
                 .unwrap_or(0.0);
 
-            let time = (mins * 60.0 + secs + frac + offset_secs).max(0.0);
-            lines.push(LyricLine {
-                time,
-                text: lyric_text.clone(),
-            });
+            if !mins.is_finite() || !secs.is_finite() || !frac.is_finite() {
+                continue;
+            }
+            let raw_time = mins * 60.0 + secs + frac + offset_secs;
+            if !raw_time.is_finite() {
+                continue;
+            }
+            let time = raw_time.clamp(0.0, 864_000.0);
+            lines.push(LyricLine::simple(time, lyric_text.clone()));
         }
     }
 
@@ -338,22 +415,25 @@ pub fn parse_trans_lrc(lang: impl Into<String>, raw: &str) -> Lyrics {
     parse_lrc_inner(lang, raw, true)
 }
 
-pub fn parse_lrc_auto_lang(raw: &str) -> Lyrics {
-    let parsed = parse_lrc("und", raw);
-    // Detect language on non-credit lines first so Chinese credit headers (`作词 : ...`)
-    // don't misclassify English songs as `zh`!
-    let sung_only: String = parsed
-        .lines
+/// Detect dominant language of a slice of lyric lines, ignoring metadata credit headers
+/// (so Chinese `作词 : ...` headers don't misclassify English/Japanese songs as `zh`).
+pub fn detect_lyric_lang_from_lines(lines: &[LyricLine]) -> String {
+    let sung_only: String = lines
         .iter()
         .filter(|l| !is_metadata_credit_line(&l.text))
         .map(|l| l.text.as_str())
         .collect();
     let sample = if sung_only.trim().is_empty() {
-        parsed.lines.iter().map(|l| l.text.as_str()).collect::<String>()
+        lines.iter().map(|l| l.text.as_str()).collect::<String>()
     } else {
         sung_only
     };
-    let lang = detect_lyric_lang(&sample);
+    detect_lyric_lang(&sample)
+}
+
+pub fn parse_lrc_auto_lang(raw: &str) -> Lyrics {
+    let parsed = parse_lrc("und", raw);
+    let lang = detect_lyric_lang_from_lines(&parsed.lines);
     Lyrics {
         lang,
         lines: parsed.lines,
@@ -361,16 +441,31 @@ pub fn parse_lrc_auto_lang(raw: &str) -> Lyrics {
 }
 
 impl Lyrics {
+    pub fn has_word_timings(&self) -> bool {
+        self.lines.iter().any(|l| !l.words.is_empty())
+    }
+
+    pub fn has_roma_words(&self) -> bool {
+        self.lines.iter().any(|l| !l.roma_words.is_empty())
+    }
+
+    pub fn has_furigana(&self) -> bool {
+        self.lines.iter().any(|l| !l.furigana.is_empty())
+    }
+
     /// Find the active lyric index at `time_secs`.
+    /// Uses `display_start()` so pickup syllables earlier than the line tag never get clipped.
     /// Returns `None` if playback has not yet reached the first timed lyric line (with 150ms lead-in),
     /// preventing the first line from being prematurely stuck during an instrumental intro.
     pub fn find_index(&self, time_secs: f64) -> Option<usize> {
-        if self.lines.is_empty() {
+        if self.lines.is_empty() || !time_secs.is_finite() {
             return None;
         }
-        let pos = self.lines.partition_point(|line| line.time <= time_secs);
+        let pos = self
+            .lines
+            .partition_point(|line| line.display_start() <= time_secs);
         if pos == 0 {
-            if self.lines[0].time <= time_secs + 0.15 {
+            if self.lines[0].display_start() <= time_secs + 0.15 {
                 Some(0)
             } else {
                 None
@@ -418,7 +513,15 @@ impl Lyrics {
     }
 }
 
-/// Normalize text lightly for duplicate-check between original and translation lines.
+/// Normalize lyric text for cross-source text comparison (strips whitespace & punctuation, lowercases).
+pub fn normalize_lyric_text_for_match(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Normalize text lightly for duplicate-check between original and translation/roma lines.
 fn normalize_for_dedup(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_whitespace())
@@ -426,59 +529,266 @@ fn normalize_for_dedup(s: &str) -> String {
         .collect()
 }
 
-/// Synchronize primary lyrics and translated lyrics strictly by anchoring translation lookup
-/// to the active primary line's timestamp within a tight non-overlapping window.
-///
-/// This eliminates ALL common bilingual subtitle bugs:
-/// - First translated line stuck on screen during 0..20s intro credits
-/// - Last translated line (e.g. parenthesized harmony/note) frozen across untranslated Chinese verses,
-///   instrumental breaks, sparse `tlyric` tracks, or outro credits while main lyrics keep scrolling
-/// - 10ms..300ms timestamp drift between QRC/KRC/LRC and translation tracks (QQ / NetEase / Migu)
-/// - Platform placeholder spam (`//`, `/`, copyright headers)
-pub fn align_active_lyrics(
-    lyrics: &[Lyrics],
-    position_secs: f64,
-) -> (Option<LyricContext>, Option<LyricLine>) {
-    let primary = lyrics
+fn is_pure_music_marker(text: &str) -> bool {
+    let t = text.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "纯音乐",
+        "請欣賞",
+        "请欣赏",
+        "此歌曲为没有填词的纯音乐",
+        "该歌曲为纯音乐",
+        "没有填词",
+        "无歌词",
+        "no lyrics",
+    ];
+    if MARKERS.iter().any(|m| lower.contains(m)) {
+        return true;
+    }
+    let unwrapped = lower
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '（' | '）' | '【' | '】' | '-' | ' '));
+    matches!(unwrapped, "instrumental" | "inst" | "inst." | "pure music")
+}
+
+/// Strict shape-gated detection for instrumental placeholder tracks ("纯音乐，请欣赏").
+/// Strips metadata credit headers first so tracks with composer/arranger credits + "纯音乐，请欣赏"
+/// are still recognized as pure music and never polluted by cross-source vocal lyrics.
+pub fn is_pure_music_lyrics(tracks: &[Lyrics]) -> bool {
+    let primary = tracks
         .iter()
         .find(|l| l.lang != "trans" && l.lang != "roma" && !l.lines.is_empty())
-        .or_else(|| lyrics.iter().find(|l| !l.lines.is_empty()));
-    let trans = lyrics
-        .iter()
-        .find(|l| l.lang == "trans" && !l.lines.is_empty());
-
+        .or_else(|| tracks.iter().find(|l| !l.lines.is_empty()));
     let Some(primary) = primary else {
-        return (None, None);
+        return false;
     };
+    let sung_lines: Vec<&LyricLine> = primary
+        .lines
+        .iter()
+        .filter(|l| !l.text.trim().is_empty() && !is_metadata_credit_line(&l.text))
+        .collect();
+    match sung_lines.len() {
+        1 => is_pure_music_marker(&sung_lines[0].text),
+        2 => is_pure_music_marker(&sung_lines[0].text) || is_pure_music_marker(&sung_lines[1].text),
+        _ => false,
+    }
+}
 
-    let Some(now_ctx) = primary.find_context(position_secs, 1, 2) else {
-        return (None, None);
+fn is_han_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x4E00..=0x9FFF).contains(&cp) || (0x3400..=0x4DBF).contains(&cp)
+}
+
+fn is_kana_or_hangul(c: char) -> bool {
+    let cp = c as u32;
+    (0x3040..=0x30FF).contains(&cp)
+        || (0x31F0..=0x31FF).contains(&cp)
+        || (0xAC00..=0xD7AF).contains(&cp)
+        || (0x1100..=0x11FF).contains(&cp)
+}
+
+fn is_valid_roma_syllable(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let last_is_digit = bytes[bytes.len() - 1].is_ascii_digit();
+    let alpha_end = if last_is_digit {
+        bytes.len() - 1
+    } else {
+        bytes.len()
     };
+    alpha_end > 0 && bytes[..alpha_end].iter().all(|b| b.is_ascii_alphabetic())
+}
 
-    // Never show a translation during instrumental spacer lines or song credit lines
-    if now_ctx.now.text.trim().is_empty() || is_metadata_credit_line(&now_ctx.now.text) {
-        return (Some(now_ctx), None);
+/// Split a romanization string into syllable units preserving trailing inter-word whitespace,
+/// matching the original spacing when joined.
+fn split_roma_units(roma_text: &str) -> Vec<String> {
+    let mut rest = roma_text.trim();
+    if rest.is_empty() {
+        return Vec::new();
+    }
+    let syllables: Vec<&str> = rest.split_whitespace().collect();
+    let mut units = Vec::with_capacity(syllables.len());
+    for syl in syllables {
+        if let Some(after) = rest.strip_prefix(syl) {
+            let trimmed_after = after.trim_start();
+            let gap_len = after.len() - trimmed_after.len();
+            let mut u = String::with_capacity(syl.len() + gap_len);
+            u.push_str(syl);
+            u.push_str(&after[..gap_len]);
+            units.push(u);
+            rest = trimmed_after;
+        } else {
+            units.push(syl.to_string());
+        }
+    }
+    units
+}
+
+/// Validate word-level roma timings (finite non-negative, non-decreasing starts, non-empty joined text).
+pub fn validate_roma_words(words: Vec<LyricWord>) -> Vec<LyricWord> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut prev_start = -1.0f64;
+    for w in words {
+        if !w.start.is_finite()
+            || !w.duration.is_finite()
+            || w.start < 0.0
+            || w.duration < 0.0
+            || w.start + 1e-4 < prev_start
+        {
+            return Vec::new();
+        }
+        prev_start = w.start;
+        if !w.text.is_empty() {
+            out.push(w);
+        }
+    }
+    let joined: String = out.iter().map(|w| w.text.as_str()).collect();
+    if joined.trim().is_empty() {
+        return Vec::new();
+    }
+    out
+}
+
+/// Synthesize word-level Cantonese romanization (`roma_words`) for a single pure-Han lyric line
+/// when every non-whitespace word unit is a single CJK ideograph and matches the exact count of
+/// romanization syllables (`^[A-Za-z]+[0-9]?$`).
+///
+/// NOTE: Callers operating on a full song MUST first check that no timed line in the song contains
+/// Hiragana/Katakana/Hangul (since Japanese kanji can expand into multiple syllables and falsely match).
+pub fn synthesize_cantonese_roma_words(line: &mut LyricLine, roma_text: &str) -> bool {
+    if !line.roma_words.is_empty() || line.words.is_empty() {
+        return false;
+    }
+    let trimmed_roma = roma_text.trim();
+    if trimmed_roma.is_empty() {
+        return false;
     }
 
-    let Some(trans) = trans else {
-        return (Some(now_ctx), None);
-    };
+    let mut han_words: Vec<&LyricWord> = Vec::with_capacity(line.words.len());
+    for w in &line.words {
+        let t = w.text.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let mut chars = t.chars();
+        let Some(first) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_some() || !is_han_char(first) {
+            return false;
+        }
+        han_words.push(w);
+    }
+    if han_words.is_empty() {
+        return false;
+    }
 
-    let now_time = now_ctx.now.time;
+    let units = split_roma_units(trimmed_roma);
+    if han_words.len() != units.len() {
+        return false;
+    }
+    if !units.iter().all(|u| is_valid_roma_syllable(u.trim())) {
+        return false;
+    }
+
+    let candidate: Vec<LyricWord> = han_words
+        .into_iter()
+        .zip(units)
+        .map(|(w, text)| LyricWord {
+            start: w.start,
+            duration: w.duration,
+            text,
+        })
+        .collect();
+
+    let validated = validate_roma_words(candidate);
+    if validated.is_empty() {
+        return false;
+    }
+    line.roma_words = validated;
+    true
+}
+
+/// Song-wide Cantonese 1-to-1 word-level romanization synthesis.
+/// Refuses to synthesize if ANY word-timed line in the song contains Japanese kana or Korean hangul.
+pub fn fill_cantonese_roma_words(primary_lines: &mut [LyricLine], roma_track: &Lyrics) {
+    if primary_lines.is_empty() || roma_track.lines.is_empty() {
+        return;
+    }
+    if primary_lines
+        .iter()
+        .any(|l| !l.words.is_empty() && l.text.chars().any(is_kana_or_hangul))
+    {
+        return;
+    }
+
+    const MAX_TOL: f64 = 0.50;
+    let total = primary_lines.len();
+    let times: Vec<f64> = primary_lines.iter().map(|l| l.time).collect();
+
+    for (idx, line) in primary_lines.iter_mut().enumerate() {
+        if line.words.is_empty() || !line.roma_words.is_empty() || is_metadata_credit_line(&line.text) {
+            continue;
+        }
+        let now_t = times[idx];
+        let prev_tol = if idx > 0 {
+            ((now_t - times[idx - 1]).max(0.0) * 0.45).min(MAX_TOL)
+        } else {
+            MAX_TOL
+        };
+        let next_tol = if idx + 1 < total {
+            ((times[idx + 1] - now_t).max(0.0) * 0.45).min(MAX_TOL)
+        } else {
+            MAX_TOL
+        };
+        let min_t = now_t - prev_tol;
+        let max_t = now_t + next_tol;
+        let start = roma_track.lines.partition_point(|l| l.time < min_t);
+        let mut best: Option<(f64, &LyricLine)> = None;
+        for cand in &roma_track.lines[start..] {
+            if cand.time > max_t {
+                break;
+            }
+            let cleaned = sanitize_translation_text(&cand.text);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let dist = (cand.time - now_t).abs();
+            if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                best = Some((dist, cand));
+            }
+        }
+        if let Some((_, roma_line)) = best {
+            synthesize_cantonese_roma_words(line, &roma_line.text);
+        }
+    }
+}
+
+fn find_aligned_aux_line<'a>(
+    aux: &'a Lyrics,
+    primary: &Lyrics,
+    now_idx: usize,
+    primary_text: &str,
+) -> Option<LyricLine> {
+    let now_time = primary.lines[now_idx].time;
 
     // Compute strict non-bleeding window around `now_time` bounded by neighboring primary lines.
     // Max window is ±0.50s (plenty for QQ 10ms QRC/LRC drift and minor NetEase timing differences,
-    // while strictly preventing a translation from ever sticking onto an untranslated neighboring line).
+    // while strictly preventing a translation/roma from ever sticking onto an untranslated neighboring line).
     const MAX_ALIGN_TOLERANCE_SECS: f64 = 0.50;
 
-    let prev_tol = if now_ctx.index > 0 {
-        let gap = (now_time - primary.lines[now_ctx.index - 1].time).max(0.0);
+    let prev_tol = if now_idx > 0 {
+        let gap = (now_time - primary.lines[now_idx - 1].time).max(0.0);
         (gap * 0.45).min(MAX_ALIGN_TOLERANCE_SECS)
     } else {
         MAX_ALIGN_TOLERANCE_SECS
     };
-    let next_tol = if now_ctx.index + 1 < primary.lines.len() {
-        let gap = (primary.lines[now_ctx.index + 1].time - now_time).max(0.0);
+    let next_tol = if now_idx + 1 < primary.lines.len() {
+        let gap = (primary.lines[now_idx + 1].time - now_time).max(0.0);
         (gap * 0.45).min(MAX_ALIGN_TOLERANCE_SECS)
     } else {
         MAX_ALIGN_TOLERANCE_SECS
@@ -487,10 +797,9 @@ pub fn align_active_lyrics(
     let min_t = now_time - prev_tol;
     let max_t = now_time + next_tol;
 
-    // Binary search into `trans.lines` around `min_t`
-    let start_idx = trans.lines.partition_point(|l| l.time < min_t);
+    let start_idx = aux.lines.partition_point(|l| l.time < min_t);
     let mut best: Option<(f64, &LyricLine)> = None;
-    for candidate in &trans.lines[start_idx..] {
+    for candidate in &aux.lines[start_idx..] {
         if candidate.time > max_t {
             break;
         }
@@ -504,22 +813,100 @@ pub fn align_active_lyrics(
         }
     }
 
-    let trans_line = best.and_then(|(_, line)| {
+    best.and_then(|(_, line)| {
         let cleaned = sanitize_translation_text(&line.text);
         if cleaned.is_empty() {
             return None;
         }
-        // Skip verbatim duplicate of primary line (e.g. untranslated copy)
-        if normalize_for_dedup(&cleaned) == normalize_for_dedup(&now_ctx.now.text) {
+        if normalize_for_dedup(&cleaned) == normalize_for_dedup(primary_text) {
             return None;
         }
         Some(LyricLine {
             time: line.time,
+            end_time: line.end_time,
             text: cleaned,
+            words: line.words.clone(),
+            roma_words: line.roma_words.clone(),
+            furigana: Vec::new(),
         })
-    });
+    })
+}
 
-    (Some(now_ctx), trans_line)
+/// Synchronize primary lyrics, translated lyrics, and romanization strictly by anchoring auxiliary
+/// tracks to the active primary line's timestamp within a tight non-overlapping window.
+///
+/// If the active primary line already carries inline `roma_words` (from Kugou KRC type=0,
+/// QQ roma QRC, NetEase Cantonese synthesis, or LCS-borrowed Kugou roma), `lyric_roma` is
+/// constructed directly with word-level timings preserved.
+pub fn align_active_lyrics_rich(
+    lyrics: &[Lyrics],
+    position_secs: f64,
+) -> (Option<LyricContext>, Option<LyricLine>, Option<LyricLine>) {
+    if is_pure_music_lyrics(lyrics) {
+        return (None, None, None);
+    }
+
+    let primary = lyrics
+        .iter()
+        .find(|l| l.lang != "trans" && l.lang != "roma" && !l.lines.is_empty())
+        .or_else(|| lyrics.iter().find(|l| !l.lines.is_empty()));
+    let trans = lyrics
+        .iter()
+        .find(|l| l.lang == "trans" && !l.lines.is_empty());
+    let roma = lyrics
+        .iter()
+        .find(|l| l.lang == "roma" && !l.lines.is_empty());
+
+    let Some(primary) = primary else {
+        return (None, None, None);
+    };
+
+    let Some(now_ctx) = primary.find_context(position_secs, 1, 2) else {
+        return (None, None, None);
+    };
+
+    // Never show translation or romanization during instrumental spacer lines or song credit lines
+    if now_ctx.now.text.trim().is_empty() || is_metadata_credit_line(&now_ctx.now.text) {
+        return (Some(now_ctx), None, None);
+    }
+
+    let trans_line = trans.and_then(|t| find_aligned_aux_line(t, primary, now_ctx.index, &now_ctx.now.text));
+
+    let roma_line = if !now_ctx.now.roma_words.is_empty() {
+        let joined: String = now_ctx
+            .now
+            .roma_words
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect();
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() && normalize_for_dedup(trimmed) != normalize_for_dedup(&now_ctx.now.text) {
+            Some(LyricLine {
+                time: now_ctx.now.time,
+                end_time: now_ctx.now.end_time,
+                text: trimmed.to_string(),
+                words: now_ctx.now.roma_words.clone(),
+                roma_words: now_ctx.now.roma_words.clone(),
+                furigana: Vec::new(),
+            })
+        } else {
+            roma.and_then(|r| find_aligned_aux_line(r, primary, now_ctx.index, &now_ctx.now.text))
+        }
+    } else {
+        roma.and_then(|r| find_aligned_aux_line(r, primary, now_ctx.index, &now_ctx.now.text))
+    };
+
+    (Some(now_ctx), trans_line, roma_line)
+}
+
+/// Synchronize primary lyrics and translated lyrics strictly by anchoring translation lookup
+/// to the active primary line's timestamp within a tight non-overlapping window.
+pub fn align_active_lyrics(
+    lyrics: &[Lyrics],
+    position_secs: f64,
+) -> (Option<LyricContext>, Option<LyricLine>) {
+    let (ctx, trans, _roma) = align_active_lyrics_rich(lyrics, position_secs);
+    (ctx, trans)
 }
 
 #[cfg(test)]
@@ -642,5 +1029,168 @@ mod tests {
         assert_eq!(parsed.lang, "en");
         assert_eq!(parsed.lines[0].text, "(I'm a st-t-t-t-tar)");
         assert_eq!(parsed.lines[1].text, "I ain't even tryin'");
+    }
+
+    #[test]
+    fn display_start_handles_pickup_word_before_line_tag() {
+        let lines = vec![
+            LyricLine::simple(1.0, "第一句"),
+            LyricLine {
+                time: 10.0,
+                end_time: Some(14.0),
+                text: "第二句".into(),
+                words: vec![
+                    LyricWord {
+                        start: 9.5,
+                        duration: 0.6,
+                        text: "第".into(),
+                    },
+                    LyricWord {
+                        start: 10.1,
+                        duration: 0.6,
+                        text: "二句".into(),
+                    },
+                ],
+                roma_words: Vec::new(),
+                furigana: Vec::new(),
+            },
+        ];
+        let lyrics = Lyrics {
+            lang: "zh".into(),
+            lines,
+        };
+        assert!((lyrics.lines[1].display_start() - 9.5).abs() < 1e-6);
+        assert_eq!(lyrics.find_index(9.6), Some(1));
+    }
+
+    #[test]
+    fn pure_music_shape_gate_only_matches_one_or_two_line_markers() {
+        let one_line = vec![parse_lrc_auto_lang("[00:00.00]纯音乐，请欣赏")];
+        assert!(is_pure_music_lyrics(&one_line));
+        assert_eq!(align_active_lyrics_rich(&one_line, 5.0), (None, None, None));
+
+        let two_line = vec![parse_lrc_auto_lang(
+            "[00:00.00]River Flows in You - Yiruma\n[00:01.00]此歌曲为没有填词的纯音乐，请您欣赏",
+        )];
+        assert!(is_pure_music_lyrics(&two_line));
+
+        // Normal song mentioning "纯音乐" in a real verse MUST NOT be misclassified!
+        let normal_song = vec![parse_lrc_auto_lang(
+            "[00:01.00]这首歌不是纯音乐\n[00:04.00]我们继续唱下一句\n[00:08.00]副歌响起啦",
+        )];
+        assert!(!is_pure_music_lyrics(&normal_song));
+        assert!(align_active_lyrics_rich(&normal_song, 1.5).0.is_some());
+    }
+
+    #[test]
+    fn cantonese_roma_words_synthesized_only_for_pure_han_and_blocked_on_japanese() {
+        let mut canto_lines = vec![LyricLine {
+            time: 10.0,
+            end_time: Some(11.5),
+            text: "今天我".into(),
+            words: vec![
+                LyricWord { start: 10.0, duration: 0.4, text: "今".into() },
+                LyricWord { start: 10.4, duration: 0.4, text: "天".into() },
+                LyricWord { start: 10.8, duration: 0.5, text: "我".into() },
+            ],
+            roma_words: Vec::new(),
+            furigana: Vec::new(),
+        }];
+        let roma = Lyrics {
+            lang: "roma".into(),
+            lines: vec![LyricLine::simple(10.01, "gam1 tin1 ngo5")],
+        };
+        fill_cantonese_roma_words(&mut canto_lines, &roma);
+        assert_eq!(canto_lines[0].roma_words.len(), 3);
+        assert_eq!(canto_lines[0].roma_words[0].text, "gam1 ");
+        assert_eq!(canto_lines[0].roma_words[1].text, "tin1 ");
+        assert_eq!(canto_lines[0].roma_words[2].text, "ngo5");
+        assert!((canto_lines[0].roma_words[2].start - 10.8).abs() < 1e-6);
+
+        // Rich alignment surfaces inline roma_words directly as lyric_roma with word timings
+        let tracks = vec![Lyrics { lang: "zh".into(), lines: canto_lines }];
+        let (ctx, tr, rm) = align_active_lyrics_rich(&tracks, 10.5);
+        assert_eq!(ctx.unwrap().now.text, "今天我");
+        assert!(tr.is_none());
+        let rm = rm.expect("inline roma_words should surface as lyric_roma");
+        assert_eq!(rm.text, "gam1 tin1 ngo5");
+        assert_eq!(rm.words.len(), 3);
+
+        // Japanese song with kana in another line MUST block Cantonese synthesis!
+        let mut jp_lines = vec![
+            LyricLine {
+                time: 5.0,
+                end_time: Some(6.0),
+                text: "夢".into(),
+                words: vec![LyricWord { start: 5.0, duration: 0.8, text: "夢".into() }],
+                roma_words: Vec::new(),
+                furigana: Vec::new(),
+            },
+            LyricLine {
+                time: 7.0,
+                end_time: Some(8.0),
+                text: "ならば".into(),
+                words: vec![LyricWord { start: 7.0, duration: 0.8, text: "ならば".into() }],
+                roma_words: Vec::new(),
+                furigana: Vec::new(),
+            },
+        ];
+        let jp_roma = Lyrics {
+            lang: "roma".into(),
+            lines: vec![LyricLine::simple(5.0, "yume")],
+        };
+        fill_cantonese_roma_words(&mut jp_lines, &jp_roma);
+        assert!(jp_lines[0].roma_words.is_empty(), "Japanese songs must not synthesize Cantonese 1-to-1 roma_words");
+    }
+
+    #[test]
+    fn legacy_v020_lyric_line_json_deserializes_cleanly() {
+        let legacy_json = r#"{"time":12.5,"text":"故事的小黄花"}"#;
+        let line: LyricLine = serde_json::from_str(legacy_json).expect("v0.2.0 LyricLine compat");
+        assert!((line.time - 12.5).abs() < 1e-6);
+        assert_eq!(line.text, "故事的小黄花");
+        assert!(line.end_time.is_none());
+        assert!(line.words.is_empty());
+        assert!(line.roma_words.is_empty());
+        assert!(line.furigana.is_empty());
+    }
+
+    #[test]
+    fn extreme_lrc_fractional_digits_and_ssrf_host_guards_are_safe() {
+        let huge_frac = format!("[00:12.{}]超长小数位不溢出", "5".repeat(400));
+        let parsed = parse_lrc("zh", &huge_frac);
+        assert_eq!(parsed.lines.len(), 1);
+        assert!(parsed.lines[0].time.is_finite());
+        assert!((parsed.lines[0].time - 12.555_555_555).abs() < 1e-4);
+
+        assert!(crate::url_host_matches(
+            "https://c6.y.qq.com/base/fcgi-bin/u?__=abc",
+            &["y.qq.com", "url.cn"]
+        ));
+        assert!(!crate::url_host_matches(
+            "https://evil.com/y.qq.com/fake",
+            &["y.qq.com", "url.cn"]
+        ));
+        assert!(!crate::url_host_matches(
+            "https://y.qq.com.evil.com/fake",
+            &["y.qq.com", "url.cn"]
+        ));
+        assert!(!crate::url_host_matches(
+            "https://user:pass@y.qq.com/playlist",
+            &["y.qq.com"]
+        ));
+
+        // Pure music preceded by multiple credit lines must still be recognized as pure music
+        let pure_with_credits = vec![parse_lrc(
+            "zh",
+            "[00:00.00]作曲 : 久石让\n[00:01.00]编曲 : 久石让\n[00:02.00]制作人 : 久石让\n[00:03.00]纯音乐，请欣赏\n",
+        )];
+        assert!(is_pure_music_lyrics(&pure_with_credits));
+
+        // Generic words without colon must NOT be misclassified as metadata credit lines
+        assert!(!is_metadata_credit_line("吉他弹着旧时光"));
+        assert!(!is_metadata_credit_line("人声鼎沸的夜晚"));
+        assert!(is_metadata_credit_line("吉他 : 张三"));
+        assert!(is_metadata_credit_line("人声：李四"));
     }
 }

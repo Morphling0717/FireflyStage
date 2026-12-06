@@ -61,7 +61,7 @@ pub fn acquire_or_focus_existing() -> Option<SingleInstanceGuard> {
 
 #[cfg(target_os = "windows")]
 fn notify_existing_instance() {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
 
@@ -77,10 +77,23 @@ fn notify_existing_instance() {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
-        let _ = stream.write_all(
-            b"POST /api/system/focus_window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-        );
-        let _ = stream.flush();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+        let write_ok = stream
+            .write_all(
+                b"POST /api/system/focus_window HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .is_ok()
+            && stream.flush().is_ok();
+        if write_ok {
+            let mut resp = [0u8; 256];
+            if let Ok(n) = stream.read(&mut resp) {
+                let header = std::str::from_utf8(&resp[..n]).unwrap_or("");
+                if header.starts_with("HTTP/1.1 2") || header.starts_with("HTTP/1.0 2") {
+                    // Existing instance already received FocusMainWindow and focused itself cleanly.
+                    return;
+                }
+            }
+        }
     }
 
     // 2. Direct Win32 fallback (also handles hidden tray windows if HTTP server isn't reachable).
@@ -96,7 +109,10 @@ fn notify_existing_instance() {
             const SW_SHOW: i32 = 5;
             const SW_RESTORE: i32 = 9;
             win32::ShowWindow(hwnd, SW_SHOW);
-            win32::ShowWindow(hwnd, SW_RESTORE);
+            // Only restore minimized windows — calling SW_RESTORE on a maximized window un-maximizes it!
+            if win32::IsIconic(hwnd) != 0 {
+                win32::ShowWindow(hwnd, SW_RESTORE);
+            }
             win32::SetForegroundWindow(hwnd);
         }
     }
@@ -120,6 +136,7 @@ mod win32 {
     #[link(name = "user32")]
     extern "system" {
         pub fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        pub fn IsIconic(h_wnd: *mut c_void) -> i32;
         pub fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
         pub fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
     }

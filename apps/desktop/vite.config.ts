@@ -23,6 +23,7 @@ export default defineConfig({
       input: {
         main: resolve(__dirname, "index.html"),
         overlay: resolve(__dirname, "overlay.html"),
+        desktopLyrics: resolve(__dirname, "desktop-lyrics.html"),
       },
     },
   },

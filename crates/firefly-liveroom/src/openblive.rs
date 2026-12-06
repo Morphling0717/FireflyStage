@@ -2,7 +2,7 @@
 //! Supports streamer identity code (`code`), HMAC-SHA256 request signing, `/v2/app/start`,
 //! 20s `/v2/app/heartbeat`, graceful `/v2/app/end`, and WSS `LIVE_OPEN_PLATFORM_*` event parsing.
 
-use crate::bilibili::parse_bilibili_command;
+use crate::bilibili::parse_bilibili_command_with_anchor;
 use crate::protocol::{
     decode_packets, encode_heartbeat_packet, encode_packet, DecodedPacket, OpCode, ProtoVer,
 };
@@ -14,10 +14,18 @@ use futures_util::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use sha2::Sha256;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
+
+fn parse_bool_or_u64(v: &serde_json::Value) -> Option<bool> {
+    v.as_bool()
+        .or_else(|| v.as_u64().map(|n| n != 0))
+        .or_else(|| v.as_i64().map(|n| n != 0))
+}
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -164,8 +172,8 @@ pub fn parse_openblive_command_with_anchor(
             let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
             let medal_name = data["fans_medal_name"].as_str().unwrap_or_default();
             let medal_level = data["fans_medal_level"].as_u64().unwrap_or(0) as u32;
-            let wearing = data["fans_medal_wearing_status"].as_bool().unwrap_or(true);
-            let medal = if !medal_name.is_empty() && wearing {
+            let wearing = parse_bool_or_u64(&data["fans_medal_wearing_status"]).unwrap_or(true);
+            let medal = if !medal_name.is_empty() && medal_level > 0 && wearing {
                 Some(FanMedal {
                     name: medal_name.to_string(),
                     level: medal_level,
@@ -290,7 +298,8 @@ pub fn parse_openblive_command_with_anchor(
             let is_anchor = check_anchor(&uid, raw_uid);
             let medal_name = data["fans_medal_name"].as_str().unwrap_or_default();
             let medal_level = data["fans_medal_level"].as_u64().unwrap_or(0) as u32;
-            let medal_wearing = data["fans_medal_wearing_status"].as_bool().unwrap_or(true);
+            let medal_wearing =
+                parse_bool_or_u64(&data["fans_medal_wearing_status"]).unwrap_or(true);
             let medal = if medal_wearing && !medal_name.is_empty() && medal_level > 0 {
                 Some(FanMedal {
                     name: medal_name.to_string(),
@@ -323,7 +332,7 @@ pub fn parse_openblive_command_with_anchor(
                 timestamp_ms: ts,
             }))
         }
-        _ => parse_bilibili_command(fallback_room_id, val),
+        _ => parse_bilibili_command_with_anchor(room_id, anchor_uid, val),
     }
 }
 
@@ -416,7 +425,20 @@ async fn end_app_session(client: &reqwest::Client, target: &OpenBLiveTarget, gam
 pub fn spawn_openblive_room_task(
     target: OpenBLiveTarget,
     tx: broadcast::Sender<LiveRoomEvent>,
+    stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let slot_gen = Arc::new(AtomicU64::new(1));
+    let shared_room_id = Arc::new(AtomicU64::new(0));
+    spawn_openblive_room_task_with_meta(target, tx, stop_rx, slot_gen, 1, shared_room_id)
+}
+
+pub(crate) fn spawn_openblive_room_task_with_meta(
+    target: OpenBLiveTarget,
+    tx: broadcast::Sender<LiveRoomEvent>,
     mut stop_rx: watch::Receiver<bool>,
+    slot_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    shared_room_id: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
@@ -427,28 +449,43 @@ pub fn spawn_openblive_room_task(
         let mut backoff_secs = 2u64;
         let mut last_room_id = 0u64;
 
+        let is_active_gen = || slot_gen.load(Ordering::Acquire) == my_gen;
+        let emit_status = |room_id: u64, state: ConnectionState, message: Option<String>| {
+            if is_active_gen() {
+                let _ = tx.send(LiveRoomEvent::StatusChanged {
+                    slot_id: target.slot_id.clone(),
+                    room_id,
+                    state,
+                    message,
+                });
+            }
+        };
+
         loop {
-            if *stop_rx.borrow() {
+            if *stop_rx.borrow() || !is_active_gen() {
                 break;
             }
 
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: last_room_id,
-                state: ConnectionState::Connecting,
-                message: Some("正在向 B站开放平台申请场次 (/v2/app/start)...".into()),
-            });
+            emit_status(
+                last_room_id,
+                ConnectionState::Connecting,
+                Some("正在向 B站开放平台申请场次 (/v2/app/start)...".into()),
+            );
 
-            let sess = match start_app_session(&client, &target).await {
+            let start_res = tokio::select! {
+                res = start_app_session(&client, &target) => res,
+                _ = stop_rx.changed() => break,
+            };
+
+            let sess = match start_res {
                 Ok(s) => s,
                 Err(err) => {
                     tracing::warn!(slot = %target.slot_id, %err, "OpenBLive start failed");
-                    let _ = tx.send(LiveRoomEvent::StatusChanged {
-                        slot_id: target.slot_id.clone(),
-                        room_id: last_room_id,
-                        state: ConnectionState::Reconnecting,
-                        message: Some(format!("开放平台鉴权失败，{backoff_secs}s 后重试: {err}")),
-                    });
+                    emit_status(
+                        last_room_id,
+                        ConnectionState::Reconnecting,
+                        Some(format!("开放平台鉴权失败，{backoff_secs}s 后重试: {err}")),
+                    );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         _ = stop_rx.changed() => break,
@@ -459,27 +496,52 @@ pub fn spawn_openblive_room_task(
             };
 
             last_room_id = sess.room_id;
+            if sess.room_id > 0 {
+                shared_room_id.store(sess.room_id, Ordering::Release);
+            }
 
-            // Try connecting across returned wss_links
+            // Try connecting across returned wss_links (interruptible by stop_rx!)
             let mut ws_stream_opt = None;
+            let mut stopped_during_connect = false;
             for link in &sess.wss_links {
+                if *stop_rx.borrow() {
+                    stopped_during_connect = true;
+                    break;
+                }
                 if let Ok(mut req) = link.as_str().into_client_request() {
-                    let _ = req.headers_mut().insert("User-Agent", OPENBLIVE_UA.parse().unwrap());
-                    if let Ok((stream, _)) = tokio_tungstenite::connect_async(req).await {
-                        ws_stream_opt = Some(stream);
-                        break;
+                    let _ = req
+                        .headers_mut()
+                        .insert("User-Agent", OPENBLIVE_UA.parse().unwrap());
+                    let conn_res = tokio::select! {
+                        r = tokio_tungstenite::connect_async(req) => Some(r),
+                        _ = stop_rx.changed() => None,
+                    };
+                    match conn_res {
+                        None => {
+                            stopped_during_connect = true;
+                            break;
+                        }
+                        Some(Ok((stream, _))) => {
+                            ws_stream_opt = Some(stream);
+                            break;
+                        }
+                        Some(Err(_)) => {}
                     }
                 }
             }
 
+            if stopped_during_connect {
+                end_app_session(&client, &target, &sess.game_id).await;
+                break;
+            }
+
             let Some(ws_stream) = ws_stream_opt else {
                 end_app_session(&client, &target, &sess.game_id).await;
-                let _ = tx.send(LiveRoomEvent::StatusChanged {
-                    slot_id: target.slot_id.clone(),
-                    room_id: sess.room_id,
-                    state: ConnectionState::Reconnecting,
-                    message: Some(format!("OpenBLive WSS 握手失败，{backoff_secs}s 后重试")),
-                });
+                emit_status(
+                    sess.room_id,
+                    ConnectionState::Reconnecting,
+                    Some(format!("OpenBLive WSS 握手失败，{backoff_secs}s 后重试")),
+                );
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                     _ = stop_rx.changed() => break,
@@ -497,40 +559,56 @@ pub fn spawn_openblive_room_task(
             );
             if write.send(Message::Binary(auth_pkt.into())).await.is_err() {
                 end_app_session(&client, &target, &sess.game_id).await;
+                emit_status(
+                    sess.room_id,
+                    ConnectionState::Reconnecting,
+                    Some(format!("OpenBLive 发送鉴权包失败，{backoff_secs}s 后重试")),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = stop_rx.changed() => break,
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
                 continue;
             }
 
-            backoff_secs = 2;
             let anchor_label = if sess.anchor_name.is_empty() {
                 format!("房间 {}", sess.room_id)
             } else {
                 format!("{} ({})", sess.anchor_name, sess.room_id)
             };
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: sess.room_id,
-                state: ConnectionState::Connected,
-                message: Some(format!("OpenBLive 官方长连已就绪 · {anchor_label}")),
-            });
 
-            let mut ws_hb = tokio::time::interval(Duration::from_secs(30));
-            let mut app_hb = tokio::time::interval(Duration::from_secs(20));
+            // Start heartbeats AFTER initial period (never race AuthReply at t=0!)
+            let mut ws_hb = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Duration::from_secs(30),
+            );
+            let mut app_hb = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(20),
+                Duration::from_secs(20),
+            );
             let mut seq = 1u32;
+            let mut auth_confirmed = false;
+            let mut last_rx = tokio::time::Instant::now();
 
             loop {
                 tokio::select! {
                     _ = stop_rx.changed() => {
-                        let _ = write.close().await;
+                        // Terminate OpenBLive app session BEFORE closing WS so platform releases slot cleanly!
                         end_app_session(&client, &target, &sess.game_id).await;
-                        let _ = tx.send(LiveRoomEvent::StatusChanged {
-                            slot_id: target.slot_id.clone(),
-                            room_id: sess.room_id,
-                            state: ConnectionState::Disconnected,
-                            message: Some("已结束 OpenBLive 场次并断开".into()),
-                        });
+                        let _ = write.close().await;
+                        emit_status(
+                            sess.room_id,
+                            ConnectionState::Disconnected,
+                            Some("已结束 OpenBLive 场次并断开".into()),
+                        );
                         return;
                     }
                     _ = ws_hb.tick() => {
+                        if last_rx.elapsed() > Duration::from_secs(75) {
+                            tracing::warn!(room_id = sess.room_id, "OpenBLive WS silent for >75s, reconnecting");
+                            break;
+                        }
                         seq = seq.wrapping_add(1);
                         if write.send(Message::Binary(encode_heartbeat_packet(seq).into())).await.is_err() {
                             break;
@@ -550,9 +628,14 @@ pub fn spawn_openblive_room_task(
                     msg = read.next() => {
                         match msg {
                             Some(Ok(Message::Binary(bin))) => {
+                                last_rx = tokio::time::Instant::now();
+                                let mut auth_failed = false;
                                 for pkt in decode_packets(&bin) {
                                     match pkt {
                                         DecodedPacket::JsonCommand(json) => {
+                                            if !is_active_gen() {
+                                                break;
+                                            }
                                             if let Some(ev) = parse_openblive_command_with_anchor(
                                                 sess.room_id,
                                                 sess.anchor_uid,
@@ -564,9 +647,33 @@ pub fn spawn_openblive_room_task(
                                         }
                                         DecodedPacket::AuthReply { code } => {
                                             tracing::debug!(room_id = sess.room_id, code, "OpenBLive auth reply");
+                                            if code == 0 {
+                                                if !auth_confirmed {
+                                                    auth_confirmed = true;
+                                                    backoff_secs = 2;
+                                                    emit_status(
+                                                        sess.room_id,
+                                                        ConnectionState::Connected,
+                                                        Some(format!("OpenBLive 官方长连已就绪 · {anchor_label}")),
+                                                    );
+                                                }
+                                            } else {
+                                                tracing::warn!(room_id = sess.room_id, code, "OpenBLive WS auth rejected");
+                                                auth_failed = true;
+                                                break;
+                                            }
                                         }
                                         DecodedPacket::HeartbeatReply { .. } => {}
                                     }
+                                }
+                                if auth_failed || !is_active_gen() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Ping(payload))) => {
+                                last_rx = tokio::time::Instant::now();
+                                if write.send(Message::Pong(payload)).await.is_err() {
+                                    break;
                                 }
                             }
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -577,15 +684,15 @@ pub fn spawn_openblive_room_task(
             }
 
             end_app_session(&client, &target, &sess.game_id).await;
-            if *stop_rx.borrow() {
+            let _ = write.close().await;
+            if *stop_rx.borrow() || !is_active_gen() {
                 break;
             }
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: sess.room_id,
-                state: ConnectionState::Reconnecting,
-                message: Some(format!("OpenBLive 长连断开，{backoff_secs}s 后重连")),
-            });
+            emit_status(
+                sess.room_id,
+                ConnectionState::Reconnecting,
+                Some(format!("OpenBLive 长连断开，{backoff_secs}s 后重连")),
+            );
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 _ = stop_rx.changed() => break,
@@ -593,12 +700,7 @@ pub fn spawn_openblive_room_task(
             backoff_secs = (backoff_secs * 2).min(30);
         }
 
-        let _ = tx.send(LiveRoomEvent::StatusChanged {
-            slot_id: target.slot_id,
-            room_id: last_room_id,
-            state: ConnectionState::Disconnected,
-            message: None,
-        });
+        emit_status(last_room_id, ConnectionState::Disconnected, None);
     })
 }
 
@@ -678,6 +780,29 @@ mod tests {
                 assert_eq!(sc.price_cny, 50);
                 assert_eq!(sc.user.guard_level, 2);
                 assert_eq!(sc.message, "点视频 BV1GJ411x7h7");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Integer `0` for `fans_medal_wearing_status` or `fans_medal_level == 0` must NOT grant a medal
+        let unlit_dm = serde_json::json!({
+            "cmd": "LIVE_OPEN_PLATFORM_DM",
+            "data": {
+                "room_id": 223344,
+                "open_id": "open-uid-003",
+                "uname": "未佩戴粉丝牌",
+                "msg": "点歌 夜曲",
+                "fans_medal_level": 12,
+                "fans_medal_name": "萤火",
+                "fans_medal_wearing_status": 0
+            }
+        });
+        match parse_openblive_command(0, &unlit_dm).unwrap() {
+            LiveRoomEvent::Danmaku(dm) => {
+                assert!(
+                    dm.user.medal.is_none(),
+                    "integer 0 fans_medal_wearing_status must suppress medal"
+                );
             }
             other => panic!("unexpected event: {other:?}"),
         }

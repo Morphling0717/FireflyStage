@@ -21,6 +21,36 @@ pub struct LoudnessConfig {
     pub max_gain_db: f32,
 }
 
+impl LoudnessConfig {
+    /// Normalize any non-finite or inverted gain bounds so EBU R128 clamping can never panic.
+    pub fn sanitized(self) -> Self {
+        let def = Self::default();
+        let target_lufs = if self.target_lufs.is_finite() {
+            self.target_lufs.clamp(-36.0, -5.0)
+        } else {
+            def.target_lufs
+        };
+        let min_raw = if self.min_gain_db.is_finite() {
+            self.min_gain_db.clamp(-30.0, 12.0)
+        } else {
+            def.min_gain_db
+        };
+        let max_raw = if self.max_gain_db.is_finite() {
+            self.max_gain_db.clamp(-30.0, 24.0)
+        } else {
+            def.max_gain_db
+        };
+        let min_gain_db = min_raw.min(max_raw);
+        let max_gain_db = min_raw.max(max_raw);
+        Self {
+            enabled: self.enabled,
+            target_lufs,
+            min_gain_db,
+            max_gain_db,
+        }
+    }
+}
+
 impl Default for LoudnessConfig {
     fn default() -> Self {
         Self {
@@ -214,6 +244,10 @@ pub const DEFAULT_PRIVILEGED_UID: &str = "8628183";
 
 pub fn default_privileged_uids() -> Vec<String> {
     vec![DEFAULT_PRIVILEGED_UID.to_string()]
+}
+
+fn default_pause_fade_ms() -> u32 {
+    450
 }
 
 fn default_true() -> bool {
@@ -474,6 +508,28 @@ pub struct LyricsWidgetConfig {
     /// Custom system installed font family for standalone lyrics (empty = default system stack)
     #[serde(default)]
     pub font_family: String,
+    /// Visual effect preset: "karaoke_sweep" | "spring_glow" | "apple_depth" | "neon_stroke" | "clean_broadcast"
+    #[serde(default = "default_lyrics_effect_style")]
+    pub effect_style: String,
+    /// Show romanization / pronunciation line (supports word-level karaoke sweep when available)
+    #[serde(default = "default_true")]
+    pub show_roma: bool,
+    /// Show Japanese `<ruby>` furigana annotations above kanji (from QQ QRC `[kana:]`)
+    #[serde(default = "default_true")]
+    pub show_furigana: bool,
+    /// Text outline / stroke width in px (`0..=6`)
+    #[serde(default = "default_lyrics_stroke_width")]
+    pub stroke_width: u8,
+    /// Enable active-line / active-word soft glow halo
+    #[serde(default = "default_true")]
+    pub active_glow: bool,
+}
+
+fn default_lyrics_effect_style() -> String {
+    "karaoke_sweep".into()
+}
+fn default_lyrics_stroke_width() -> u8 {
+    2
 }
 
 fn default_lyrics_theme() -> String {
@@ -514,6 +570,87 @@ impl Default for LyricsWidgetConfig {
             show_translation: true,
             enable_animations: true,
             font_family: String::new(),
+            effect_style: default_lyrics_effect_style(),
+            show_roma: true,
+            show_furigana: true,
+            stroke_width: default_lyrics_stroke_width(),
+            active_glow: true,
+        }
+    }
+}
+
+/// Independent style & layout config for the standalone Audio Spectrum OBS source (`?widget=spectrum`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectrumWidgetConfig {
+    /// Visual style: "mirror" (default) | "bars" | "wave" | "ring"
+    #[serde(default = "default_spectrum_style")]
+    pub style: String,
+    /// Card surface skin: "transparent" | "firefly" | "glass" | "cyber" | "sakura"
+    #[serde(default = "default_lyrics_theme")]
+    pub theme: String,
+    #[serde(default = "default_spectrum_width")]
+    pub width: u16,
+    #[serde(default = "default_spectrum_height")]
+    pub height: u16,
+    #[serde(default = "default_spectrum_bar_count")]
+    pub bar_count: u8,
+    /// Palette mode: "accent" | "cover_auto" | "rainbow"
+    #[serde(default = "default_spectrum_color_mode")]
+    pub color_mode: String,
+    #[serde(default = "default_lyrics_accent")]
+    pub accent_color: String,
+    #[serde(default = "default_video_accent")]
+    pub secondary_color: String,
+    #[serde(default = "default_spectrum_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default = "default_spectrum_sensitivity")]
+    pub sensitivity: f32,
+    #[serde(default = "default_true")]
+    pub glow: bool,
+    #[serde(default = "default_video_radius")]
+    pub corner_radius: u16,
+}
+
+fn default_spectrum_style() -> String {
+    "mirror".into()
+}
+fn default_spectrum_width() -> u16 {
+    760
+}
+fn default_spectrum_height() -> u16 {
+    120
+}
+fn default_spectrum_bar_count() -> u8 {
+    32
+}
+fn default_spectrum_color_mode() -> String {
+    "accent".into()
+}
+fn default_spectrum_opacity() -> f32 {
+    0.95
+}
+fn default_spectrum_sensitivity() -> f32 {
+    1.0
+}
+
+impl Default for SpectrumWidgetConfig {
+    fn default() -> Self {
+        Self {
+            style: default_spectrum_style(),
+            theme: default_lyrics_theme(),
+            width: default_spectrum_width(),
+            height: default_spectrum_height(),
+            bar_count: default_spectrum_bar_count(),
+            color_mode: default_spectrum_color_mode(),
+            accent_color: default_lyrics_accent(),
+            secondary_color: default_video_accent(),
+            opacity: default_spectrum_opacity(),
+            scale: default_scale(),
+            sensitivity: default_spectrum_sensitivity(),
+            glow: true,
+            corner_radius: default_video_radius(),
         }
     }
 }
@@ -591,6 +728,12 @@ pub struct OverlayConfig {
     /// Fully independent visual/sizing configuration for `?widget=lyrics`
     #[serde(default)]
     pub lyrics: LyricsWidgetConfig,
+    /// Fully independent visual/sizing configuration for `?widget=spectrum` (default style: `mirror`)
+    #[serde(default)]
+    pub spectrum: SpectrumWidgetConfig,
+    /// Enable dynamic cover-extracted ambient color glow on the OBS song board
+    #[serde(default = "default_true")]
+    pub cover_ambient_glow: bool,
 }
 
 impl Default for OverlayConfig {
@@ -623,6 +766,8 @@ impl Default for OverlayConfig {
             lyrics_width: default_lyrics_width(),
             video: VideoWidgetConfig::default(),
             lyrics: LyricsWidgetConfig::default(),
+            spectrum: SpectrumWidgetConfig::default(),
+            cover_ambient_glow: true,
         }
     }
 }
@@ -719,6 +864,12 @@ pub struct AppConfig {
     /// EBU R128 loudness normalization settings
     #[serde(default)]
     pub loudness: LoudnessConfig,
+    /// Enable smooth cosine audio/video fade-out when pausing (and gentle fade-in on resume)
+    #[serde(default = "default_true")]
+    pub pause_fade_enabled: bool,
+    /// Pause fade-out duration in milliseconds (`0..=1500`, default `450ms`)
+    #[serde(default = "default_pause_fade_ms")]
+    pub pause_fade_ms: u32,
     /// Enable Windows SMTC / OS media transport controls
     #[serde(default = "default_true")]
     pub smtc_enabled: bool,
@@ -731,6 +882,15 @@ pub struct AppConfig {
     /// Preserve unfinished requested songs/videos queue across app restarts
     #[serde(default = "default_true")]
     pub preserve_queue_on_exit: bool,
+    /// Automatically enrich missing lyrics & borrow foreign word-level romanization asynchronously across platforms
+    #[serde(default = "default_true")]
+    pub auto_enrich_lyrics: bool,
+    /// Automatically upgrade plain line-by-line LRC to word-level karaoke asynchronously across platforms
+    #[serde(default = "default_true")]
+    pub upgrade_lrc_to_karaoke: bool,
+    /// Global lyric lead/lag fine-tuning offset in milliseconds (`-2000..=2000`, positive = earlier)
+    #[serde(default)]
+    pub lyric_offset_ms: i32,
     /// Disclosed privileged Bilibili UIDs with full song-request / priority / skip / volume privileges
     #[serde(default = "default_privileged_uids")]
     pub privileged_uids: Vec<String>,
@@ -757,6 +917,63 @@ impl AppConfig {
                 .privileged_uids
                 .iter()
                 .any(|p| p.trim() == DEFAULT_PRIVILEGED_UID)
+    }
+
+    /// Sanitize all numeric bounds, loudness range, danmaku volume bounds, and privileged UIDs
+    /// so invalid or non-finite values can never poison SQLite persistence or panic audio threads.
+    pub fn sanitize(&mut self) {
+        self.volume = if self.volume.is_finite() {
+            self.volume.clamp(0.0, 1.0)
+        } else {
+            0.75
+        };
+        self.video_playback_rate = if self.video_playback_rate.is_finite() {
+            (self.video_playback_rate.clamp(0.5, 2.0) * 100.0).round() / 100.0
+        } else {
+            default_video_playback_rate()
+        };
+        self.lyric_offset_ms = self.lyric_offset_ms.clamp(-2000, 2000);
+        self.pause_fade_ms = self.pause_fade_ms.min(1500);
+        self.loudness = self.loudness.sanitized();
+
+        let min_v = if self.yinliang.min_volume.is_finite() {
+            self.yinliang.min_volume.clamp(0.0, 1.0)
+        } else {
+            0.05
+        };
+        let max_v = if self.yinliang.max_volume.is_finite() {
+            self.yinliang.max_volume.clamp(min_v, 1.0)
+        } else {
+            1.0_f32.max(min_v)
+        };
+        let step = if self.yinliang.step.is_finite() {
+            self.yinliang.step.clamp(0.01, 0.5)
+        } else {
+            0.1
+        };
+        self.yinliang.min_volume = min_v;
+        self.yinliang.max_volume = max_v;
+        self.yinliang.step = step;
+
+        self.sanitize_privileged_uids();
+    }
+
+    /// Effective fade-out duration in ms when pausing (0 disables fade).
+    pub fn effective_pause_fade_ms(&self) -> u32 {
+        if self.pause_fade_enabled {
+            self.pause_fade_ms.min(1500)
+        } else {
+            0
+        }
+    }
+
+    /// Effective gentle fade-in duration in ms when resuming (`min(pause_fade_ms, 250ms)`).
+    pub fn effective_resume_fade_ms(&self) -> u32 {
+        if self.pause_fade_enabled {
+            self.pause_fade_ms.min(250)
+        } else {
+            0
+        }
     }
 
     /// Enforce that `privileged_uids` can only be `[8628183]` (enabled) or `[]` (removed by host).
@@ -797,10 +1014,15 @@ impl Default for AppConfig {
             mpv_path: default_mpv_path(),
             mpv_extra_args: String::new(),
             loudness: LoudnessConfig::default(),
+            pause_fade_enabled: true,
+            pause_fade_ms: default_pause_fade_ms(),
             smtc_enabled: true,
             auto_check_updates: true,
             close_to_tray: true,
             preserve_queue_on_exit: true,
+            auto_enrich_lyrics: true,
+            upgrade_lrc_to_karaoke: true,
+            lyric_offset_ms: 0,
             privileged_uids: default_privileged_uids(),
             privilege_notice_acknowledged: false,
             diange: DiangeConfig::default(),

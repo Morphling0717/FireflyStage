@@ -4,6 +4,9 @@ pub mod protocol;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
@@ -237,7 +240,7 @@ pub enum LiveRoomEvent {
 struct ActiveRoomHandle {
     stop_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
-    room_id: u64,
+    room_id: Arc<AtomicU64>,
 }
 
 /// High-level multi-room manager supporting concurrent Direct WSS & OpenBLive connections
@@ -245,6 +248,7 @@ struct ActiveRoomHandle {
 pub struct LiveRoomManager {
     tx: broadcast::Sender<LiveRoomEvent>,
     slots: HashMap<String, ActiveRoomHandle>,
+    slot_gens: HashMap<String, Arc<AtomicU64>>,
 }
 
 impl Default for LiveRoomManager {
@@ -259,6 +263,7 @@ impl LiveRoomManager {
         Self {
             tx,
             slots: HashMap::new(),
+            slot_gens: HashMap::new(),
         }
     }
 
@@ -270,7 +275,8 @@ impl LiveRoomManager {
         self.slots
             .get("primary")
             .or_else(|| self.slots.values().next())
-            .map(|h| h.room_id)
+            .map(|h| h.room_id.load(Ordering::Acquire))
+            .filter(|&id| id > 0)
     }
 
     pub fn active_slot_ids(&self) -> Vec<String> {
@@ -284,15 +290,22 @@ impl LiveRoomManager {
         kind: RoomConnectionKind,
         default_cookie: Option<String>,
     ) {
-        self.disconnect_slot(&slot_id);
+        self.disconnect_slot_inner(&slot_id, false);
         let (stop_tx, stop_rx) = watch::channel(false);
         let initial_room_id = kind.initial_room_id().unwrap_or(0);
+        let shared_room_id = Arc::new(AtomicU64::new(initial_room_id));
+        let gen_counter = self
+            .slot_gens
+            .entry(slot_id.clone())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel) + 1;
 
         let handle = match kind {
             RoomConnectionKind::BilibiliDirect {
                 room_id,
                 cookie_override,
-            } => bilibili::spawn_bilibili_room_task(
+            } => bilibili::spawn_bilibili_room_task_with_meta(
                 bilibili::BilibiliRoomTarget {
                     slot_id: slot_id.clone(),
                     room_id,
@@ -302,6 +315,9 @@ impl LiveRoomManager {
                 },
                 self.tx.clone(),
                 stop_rx,
+                gen_counter,
+                my_gen,
+                Arc::clone(&shared_room_id),
             ),
             RoomConnectionKind::BilibiliOpenLive {
                 auth_code,
@@ -309,7 +325,7 @@ impl LiveRoomManager {
                 access_key_secret,
                 app_id,
                 endpoint,
-            } => openblive::spawn_openblive_room_task(
+            } => openblive::spawn_openblive_room_task_with_meta(
                 openblive::OpenBLiveTarget {
                     slot_id: slot_id.clone(),
                     auth_code,
@@ -320,6 +336,9 @@ impl LiveRoomManager {
                 },
                 self.tx.clone(),
                 stop_rx,
+                gen_counter,
+                my_gen,
+                Arc::clone(&shared_room_id),
             ),
         };
 
@@ -328,30 +347,41 @@ impl LiveRoomManager {
             ActiveRoomHandle {
                 stop_tx,
                 task: handle,
-                room_id: initial_room_id,
+                room_id: shared_room_id,
             },
         );
     }
 
     pub fn disconnect_slot(&mut self, slot_id: &str) {
+        self.disconnect_slot_inner(slot_id, true);
+    }
+
+    fn disconnect_slot_inner(&mut self, slot_id: &str, emit_status: bool) {
+        // Bump per-slot generation immediately so any lingering exiting task can NEVER overwrite status.
+        if let Some(gen_counter) = self.slot_gens.get(slot_id) {
+            gen_counter.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(handle) = self.slots.remove(slot_id) {
+            let room_id = handle.room_id.load(Ordering::Acquire);
             let _ = handle.stop_tx.send(true);
-            // Allow graceful shutdown for OpenBLive `/v2/app/end`; abort after a short delay if needed
+            // Allow 2.5s graceful shutdown window for OpenBLive `/v2/app/end` HTTP completion before aborting
             let task = handle.task;
             if tokio::runtime::Handle::try_current().is_ok() {
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
                     task.abort();
                 });
             } else {
                 task.abort();
             }
-            let _ = self.tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: slot_id.to_string(),
-                room_id: handle.room_id,
-                state: ConnectionState::Disconnected,
-                message: Some("已断开直播间".into()),
-            });
+            if emit_status {
+                let _ = self.tx.send(LiveRoomEvent::StatusChanged {
+                    slot_id: slot_id.to_string(),
+                    room_id,
+                    state: ConnectionState::Disconnected,
+                    message: Some("已断开直播间".into()),
+                });
+            }
         }
     }
 
@@ -407,5 +437,3 @@ impl LiveRoomManager {
         }));
     }
 }
-
-use std::time::Duration;

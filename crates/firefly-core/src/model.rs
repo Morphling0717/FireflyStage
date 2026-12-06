@@ -141,6 +141,9 @@ pub struct NowPlaying {
     pub proxy_url: Option<String>,
     pub duration_secs: f64,
     pub position_secs: f64,
+    /// Server epoch timestamp (ms) when `position_secs` was last sampled/extrapolated
+    #[serde(default)]
+    pub position_at_ms: i64,
     /// Actual resolved Bilibili video quality label (e.g. "1080P", "720P", "480P", "360P")
     #[serde(default)]
     pub video_quality_label: Option<String>,
@@ -154,6 +157,8 @@ pub struct NowPlaying {
     pub lyrics: Vec<Lyrics>,
     pub lyric_now: Option<LyricContext>,
     pub lyric_trans: Option<LyricLine>,
+    #[serde(default)]
+    pub lyric_roma: Option<LyricLine>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -302,7 +302,7 @@ impl Source for SymphoniaSource {
         let target = Time::from(pos.as_secs_f64());
         let _ = tb;
         match self.format.seek(
-            SeekMode::Coarse,
+            SeekMode::Accurate,
             SeekTo::Time {
                 time: target,
                 track_id: Some(self.track_id),
@@ -371,5 +371,94 @@ mod tests {
         assert!(rem > 20_000, "expected samples after seeking to 0.5s, got {rem}");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    #[ignore = "Requires local cached MP3/M4A audio files on developer machine"]
+    fn live_verify_real_cached_music_2048pt_fft_spectrum() {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let cache_dir = std::path::PathBuf::from(local_app)
+            .join("Morphling0717")
+            .join("FireflyStage")
+            .join("data")
+            .join("cache");
+        let mut files: Vec<_> = std::fs::read_dir(&cache_dir)
+            .expect("cache dir exists")
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("mp3" | "m4a" | "flac" | "ogg")
+                )
+            })
+            .collect();
+        files.sort();
+        assert!(!files.is_empty(), "expected cached audio files in {cache_dir:?}");
+
+        let mut tested = 0usize;
+        for path in files.iter().take(3) {
+            let mut src = SymphoniaSource::open(path).expect("decode real cached track");
+            let sr = src.sample_rate();
+            let ch = src.channels();
+            // Skip ahead ~45s into the chorus where full drums/bass/vocals play
+            let _ = src.try_seek(Duration::from_secs(45));
+
+            let mut analyzer = firefly_audiocap::SpectrumAnalyzer::new();
+            let mut active_frames = 0usize;
+            let mut bass_spread_max = 0u8;
+            let mut peak_band_seen = 0u8;
+            let mut sample_frame = firefly_audiocap::SpectrumFrame::default();
+
+            let mut chunk = Vec::with_capacity(1024);
+            // Process ~3 seconds of real audio
+            let target_samples = (sr as usize) * (ch as usize) * 3;
+            let mut consumed = 0usize;
+            while consumed < target_samples {
+                chunk.clear();
+                for _ in 0..1024 {
+                    if let Some(s) = src.next() {
+                        chunk.push(s);
+                    } else {
+                        break;
+                    }
+                }
+                if chunk.is_empty() {
+                    break;
+                }
+                consumed += chunk.len();
+                analyzer.ingest_interleaved(sr, ch, &chunk);
+                if consumed % 3072 == 0 {
+                    let f = analyzer.compute_frame(consumed as i64);
+                    if f.active {
+                        active_frames += 1;
+                        let bmax = *f.bands[0..8].iter().max().unwrap();
+                        let bmin = *f.bands[0..8].iter().min().unwrap();
+                        bass_spread_max = bass_spread_max.max(bmax.saturating_sub(bmin));
+                        peak_band_seen = peak_band_seen.max(*f.bands.iter().max().unwrap());
+                        sample_frame = f;
+                    }
+                }
+            }
+            println!(
+                "[REAL TRACK] {:?} sr={} ch={} active_frames={} peak_band={} bass_spread={} sample_bands={:?} rms={}",
+                path.file_name().unwrap(),
+                sr,
+                ch,
+                active_frames,
+                peak_band_seen,
+                bass_spread_max,
+                sample_frame.bands,
+                sample_frame.rms
+            );
+            assert!(active_frames >= 20, "real track should produce continuous active frames");
+            assert!(peak_band_seen >= 120, "real track should produce punchy spectrum peaks");
+            assert!(
+                bass_spread_max >= 12,
+                "2048-pt FFT should produce distinct bass band spread on real music (got {bass_spread_max})"
+            );
+            tested += 1;
+        }
+        assert!(tested > 0);
     }
 }

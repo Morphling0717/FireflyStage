@@ -419,12 +419,16 @@ fn decode_basic_html_entities(s: &str) -> String {
 fn parse_kuwo_lrclist(arr: &[serde_json::Value]) -> Vec<Lyrics> {
     let mut entries: Vec<(f64, String)> = Vec::with_capacity(arr.len());
     for item in arr {
-        let sec: f64 = item["time"]
+        let raw_sec: f64 = item["time"]
             .as_str()
             .and_then(|s| s.parse().ok())
             .or_else(|| item["time"].as_f64())
-            .unwrap_or(0.0)
-            .max(0.0);
+            .unwrap_or(0.0);
+        let sec = if raw_sec.is_finite() {
+            raw_sec.clamp(0.0, 864_000.0)
+        } else {
+            0.0
+        };
         let text = decode_basic_html_entities(item["lineLyric"].as_str().unwrap_or_default());
         entries.push((sec, text));
     }
@@ -434,36 +438,38 @@ fn parse_kuwo_lrclist(arr: &[serde_json::Value]) -> Vec<Lyrics> {
 
     // Kuwo bilingual lyrics interleave `[orig_0 @ t0, trans_0 @ t1, orig_1 @ t1, trans_1 @ t2, ...]`,
     // where each translation entry at index `2k+1` carries the NEXT line's timestamp `t_{k+1}`!
-    let is_interleaved_bilingual = if entries.len() >= 4 && entries.len() % 2 == 0 {
-        let pairs = entries.len() / 2 - 1;
+    // Supports both even-length and odd-length lists (trailing untranslated final line).
+    let pair_count = entries.len() / 2;
+    let is_interleaved_bilingual = if entries.len() >= 4 {
+        let checks = pair_count.saturating_sub(if entries.len() % 2 == 0 { 1 } else { 0 });
         let mut matched = 0usize;
-        for k in 0..pairs {
+        for k in 0..checks {
             if (entries[2 * k + 1].0 - entries[2 * k + 2].0).abs() < 0.05 {
                 matched += 1;
             }
         }
-        pairs > 0 && matched * 10 >= pairs * 6
+        checks > 0 && matched * 10 >= checks * 6
     } else {
         false
     };
 
     if is_interleaved_bilingual {
-        let mut primary_lines = Vec::with_capacity(entries.len() / 2);
+        let mut primary_lines = Vec::with_capacity((entries.len() + 1) / 2);
         let mut trans_lines = Vec::new();
-        for k in 0..(entries.len() / 2) {
+        for k in 0..pair_count {
             let (orig_time, ref orig_text) = entries[2 * k];
-            primary_lines.push(LyricLine {
-                time: orig_time,
-                text: orig_text.clone(),
-            });
+            primary_lines.push(LyricLine::simple(orig_time, orig_text.clone()));
             let tr = sanitize_translation_text(&entries[2 * k + 1].1);
             if !tr.is_empty() {
-                trans_lines.push(LyricLine {
-                    time: orig_time,
-                    text: tr,
-                });
+                trans_lines.push(LyricLine::simple(orig_time, tr));
             }
         }
+        if entries.len() % 2 == 1 {
+            let (orig_time, ref orig_text) = entries[entries.len() - 1];
+            primary_lines.push(LyricLine::simple(orig_time, orig_text.clone()));
+        }
+        primary_lines.sort_by(|a, b| a.time.total_cmp(&b.time));
+        trans_lines.sort_by(|a, b| a.time.total_cmp(&b.time));
         let sung_sample: String = primary_lines
             .iter()
             .filter(|l| !is_metadata_credit_line(&l.text))
@@ -927,9 +933,9 @@ impl KuwoProvider {
                             if k.starts_with("Hm_Iuvt_") && !v.is_empty() {
                                 let secret = generate_kuwo_secret(v, k);
                                 let cookie = format!("{k}={v}");
-                                *self.web_auth.write() = (cookie.clone(), secret.clone());
+                                *self.web_auth.write() = (cookie, secret);
                                 *self.web_auth_ready.write() = true;
-                                return (cookie, secret);
+                                return self.current_web_auth();
                             }
                         }
                     }
@@ -1194,6 +1200,21 @@ impl MediaProvider for KuwoProvider {
         quality: Quality,
         _prefer_video: bool,
     ) -> Result<Vec<MediaUrl>> {
+        // When lossless FLAC is explicitly requested, probe `convert_url2("flac")` first (with 48KB stub guard)
+        if quality == Quality::Sq {
+            if let Ok(url) = self.convert_url2(&meta.identifier, "flac").await {
+                if self.check_non_stub(&url).await.is_ok() {
+                    return Ok(vec![MediaUrl {
+                        url,
+                        quality: Quality::Sq,
+                        stream_kind: MediaKind::Audio,
+                        headers: HashMap::new(),
+                        mime_type: Some("audio/flac".into()),
+                    }]);
+                }
+            }
+        }
+
         // 1. Primary: Official Web playUrl API (dynamic Hm_Iuvt Cookie + LCG Secret)
         // Works reliably for free tracks across all regions and reports clear VIP/offline messages.
         let mut last_err = match self.fetch_web_play_url(&meta.identifier).await {
@@ -1201,16 +1222,18 @@ impl MediaProvider for KuwoProvider {
                 if let Err(e) = self.check_non_stub(&url).await {
                     Some(e)
                 } else {
-                    let mime = if url.contains(".flac") {
-                        "audio/flac"
+                    let (q_out, mime) = if url.contains(".flac") {
+                        (Quality::Sq, "audio/flac")
                     } else if url.contains(".aac") || url.contains(".m4a") {
-                        "audio/mp4"
+                        (Quality::K192, "audio/mp4")
+                    } else if quality == Quality::K320 {
+                        (Quality::K320, "audio/mpeg")
                     } else {
-                        "audio/mpeg"
+                        (Quality::K128, "audio/mpeg")
                     };
                     return Ok(vec![MediaUrl {
                         url,
-                        quality: Quality::K128,
+                        quality: q_out,
                         stream_kind: MediaKind::Audio,
                         headers: HashMap::new(),
                         mime_type: Some(mime.into()),
@@ -1312,7 +1335,7 @@ impl MediaProvider for KuwoProvider {
         let Some(url) = crate::extract_first_http_url(input) else {
             return Ok(None);
         };
-        if !url.to_ascii_lowercase().contains("kuwo.cn") {
+        if !crate::url_host_matches(&url, &["kuwo.cn"]) {
             return Ok(None);
         }
         let resp = match self
@@ -1508,12 +1531,13 @@ impl MediaProvider for KuwoProvider {
     }
 
     async fn set_cookie(&self, cookie: &str) -> Result<()> {
-        let mut cred = self.cred.write();
+        let mut next = KuwoCredential::default();
         for part in cookie.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
-                cred.apply_kv(k, v);
+                next.apply_kv(k, v);
             }
         }
+        *self.cred.write() = next;
         Ok(())
     }
 
@@ -1617,5 +1641,13 @@ mod tests {
         assert!((tracks[1].lines[0].time - 1.54).abs() < 1e-4);
         assert_eq!(tracks[1].lines[1].text, "那该有多好");
         assert!((tracks[1].lines[1].time - 2.88).abs() < 1e-4);
+
+        // Odd-length interleaved bilingual lrclist (trailing untranslated final line) must still split cleanly!
+        let mut odd_arr = arr;
+        odd_arr.push(serde_json::json!({"time": "9.50", "lineLyric": "今でもあなたはわたしの光"}));
+        let odd_tracks = parse_kuwo_lrclist(&odd_arr);
+        assert_eq!(odd_tracks.len(), 2);
+        assert_eq!(odd_tracks[0].lines.len(), 4);
+        assert_eq!(odd_tracks[0].lines[3].text, "今でもあなたはわたしの光");
     }
 }

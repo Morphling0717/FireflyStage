@@ -1,6 +1,9 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc, parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
-use crate::providers::qq_qrc::{decode_qrc_hex, normalize_qrc_to_lrc};
+use crate::lyric::{
+    detect_lyric_lang_from_lines, parse_lrc, parse_lrc_auto_lang, parse_trans_lrc,
+    validate_roma_words, Lyrics,
+};
+use crate::providers::qq_qrc::{decode_qrc_hex, normalize_qrc_to_lrc, parse_qrc_rich};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
@@ -524,12 +527,26 @@ impl QQMusicProvider {
     }
 
     pub fn current_qimei36(&self) -> String {
-        let dev = self.device.read();
-        if !dev.qimei36.is_empty() {
-            dev.qimei36.clone()
-        } else {
-            DEFAULT_QIMEI36.to_string()
+        {
+            let dev = self.device.read();
+            if !dev.qimei36.is_empty() && dev.qimei36 != DEFAULT_QIMEI36 {
+                return dev.qimei36.clone();
+            }
         }
+        // Avoid the globally rate-limited/blacklisted hardcoded QIMEI36 (`code 2001`):
+        // lazily assign a fresh per-instance 36-hex fallback QIMEI36 when dynamic fetch hasn't populated one.
+        let mut dev = self.device.write();
+        if dev.qimei36.is_empty() || dev.qimei36 == DEFAULT_QIMEI36 {
+            dev.qimei36 = random_hex(36);
+        }
+        dev.qimei36.clone()
+    }
+
+    fn rotate_qimei36(&self) -> String {
+        let fresh = random_hex(36);
+        let mut dev = self.device.write();
+        dev.qimei36 = fresh.clone();
+        fresh
     }
 
     /// Dynamically fetch a fresh Tencent QIMEI (`q16`/`q36`) via RSA + AES-128-CBC hybrid encryption.
@@ -714,17 +731,37 @@ impl QQMusicProvider {
             .unwrap_or_default();
 
         let mut cred = self.cred.write();
-        cred.uin = uin;
+        if !uin.is_empty() {
+            cred.uin = uin;
+        }
         cred.music_key = musickey;
-        cred.open_id = d["openid"].as_str().unwrap_or_default().to_string();
-        cred.refresh_token = d["refresh_token"].as_str().unwrap_or_default().to_string();
-        cred.access_token = d["access_token"].as_str().unwrap_or_default().to_string();
-        cred.refresh_key = d["refresh_key"].as_str().unwrap_or_default().to_string();
-        cred.encrypt_uin = d["encryptUin"].as_str().unwrap_or_default().to_string();
-        cred.union_id = d["unionid"].as_str().unwrap_or_default().to_string();
-        cred.expired_at = d["expired_at"].as_i64().unwrap_or(0);
+        if let Some(v) = d["openid"].as_str().filter(|s| !s.is_empty()) {
+            cred.open_id = v.to_string();
+        }
+        if let Some(v) = d["refresh_token"].as_str().filter(|s| !s.is_empty()) {
+            cred.refresh_token = v.to_string();
+        }
+        if let Some(v) = d["access_token"].as_str().filter(|s| !s.is_empty()) {
+            cred.access_token = v.to_string();
+        }
+        if let Some(v) = d["refresh_key"].as_str().filter(|s| !s.is_empty()) {
+            cred.refresh_key = v.to_string();
+        }
+        if let Some(v) = d["encryptUin"].as_str().filter(|s| !s.is_empty()) {
+            cred.encrypt_uin = v.to_string();
+        }
+        if let Some(v) = d["unionid"].as_str().filter(|s| !s.is_empty()) {
+            cred.union_id = v.to_string();
+        }
+        if let Some(exp) = d["expired_at"].as_i64().filter(|&n| n > 0) {
+            cred.expired_at = exp;
+        }
         let lt = d["loginType"].as_i64().unwrap_or(0) as i32;
-        cred.login_type = if lt != 0 { lt } else { fallback_login_type };
+        if lt != 0 {
+            cred.login_type = lt;
+        } else if cred.login_type == 0 {
+            cred.login_type = fallback_login_type;
+        }
         cred.created_at = chrono::Utc::now().timestamp();
         Ok(())
     }
@@ -1071,7 +1108,17 @@ impl QQMusicProvider {
         if self.cred.read().is_expired() {
             let _ = self.refresh_token().await;
         }
-        self.api_request_raw(module, method, params).await
+        match self.api_request_raw(module, method, params.clone()).await {
+            Ok(val) => Ok(val),
+            Err(MiaosicError::ExternalApi { ref message, .. })
+                if message.contains("code 2001") =>
+            {
+                tracing::warn!(module, method, "QQ API returned code 2001; rotating QIMEI36 and retrying once");
+                self.rotate_qimei36();
+                self.api_request_raw(module, method, params).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn api_request_raw(
@@ -1420,68 +1467,182 @@ impl QQMusicProvider {
         Ok((title, medias))
     }
 
-    fn decode_lyric_field(raw: &str) -> Option<String> {
+    fn decrypt_lyric_raw(raw: &str) -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
         // 1. Try QRC encrypted hex decryption (crypt=1)
         if let Ok(decrypted) = decode_qrc_hex(trimmed) {
-            let normalized = normalize_qrc_to_lrc(&decrypted);
-            if !normalized.trim().is_empty() {
-                return Some(normalized);
+            if !decrypted.trim().is_empty() {
+                return Some(decrypted);
             }
         }
-        // 2. Fallback: Base64-encoded LRC (crypt=0)
+        // 2. Fallback: Base64-encoded LRC/QRC (crypt=0)
         if let Ok(bytes) = BASE64.decode(trimmed) {
             if let Ok(s) = String::from_utf8(bytes) {
-                let normalized = normalize_qrc_to_lrc(&s);
-                if !normalized.trim().is_empty() {
-                    return Some(normalized);
+                if !s.trim().is_empty() {
+                    return Some(s);
                 }
             }
         }
-        // 3. Plain text LRC fallback
+        // 3. Plain text LRC/QRC fallback
         if trimmed.contains('[') {
-            return Some(normalize_qrc_to_lrc(trimmed));
+            return Some(trimmed.to_string());
         }
         None
     }
-}
 
-#[async_trait]
-impl MediaProvider for QQMusicProvider {
-    fn name(&self) -> &'static str {
-        "qq"
+    fn decode_lyric_field(raw: &str) -> Option<String> {
+        let decrypted = Self::decrypt_lyric_raw(raw)?;
+        let normalized = normalize_qrc_to_lrc(&decrypted);
+        if normalized.trim().is_empty() {
+            None
+        } else {
+            Some(normalized)
+        }
     }
 
-    fn display_name(&self) -> &'static str {
-        "QQ音乐"
-    }
+    fn attach_roma_words_to_primary(primary: &mut Lyrics, roma: &Lyrics) {
+        if primary.lines.is_empty() || !roma.has_word_timings() {
+            return;
+        }
+        const MAX_TOL: f64 = 0.50;
+        let times: Vec<f64> = primary.lines.iter().map(|l| l.time).collect();
+        let total = times.len();
 
-    fn qualities(&self) -> Vec<Quality> {
-        vec![Quality::Standard, Quality::K128, Quality::K320, Quality::Sq]
+        for (idx, line) in primary.lines.iter_mut().enumerate() {
+            if !line.roma_words.is_empty() || line.text.trim().is_empty() {
+                continue;
+            }
+            let now_t = times[idx];
+            let prev_tol = if idx > 0 {
+                ((now_t - times[idx - 1]).max(0.0) * 0.45).min(MAX_TOL)
+            } else {
+                MAX_TOL
+            };
+            let next_tol = if idx + 1 < total {
+                ((times[idx + 1] - now_t).max(0.0) * 0.45).min(MAX_TOL)
+            } else {
+                MAX_TOL
+            };
+            let min_t = now_t - prev_tol;
+            let max_t = now_t + next_tol;
+            let start = roma.lines.partition_point(|l| l.time < min_t);
+            let mut best: Option<(f64, &crate::lyric::LyricLine)> = None;
+            for cand in &roma.lines[start..] {
+                if cand.time > max_t {
+                    break;
+                }
+                if cand.words.is_empty() || cand.text.trim().is_empty() {
+                    continue;
+                }
+                let dist = (cand.time - now_t).abs();
+                if best.map(|(bd, _)| dist < bd).unwrap_or(true) {
+                    best = Some((dist, cand));
+                }
+            }
+            if let Some((_, rl)) = best {
+                let validated = validate_roma_words(rl.words.clone());
+                if !validated.is_empty() {
+                    line.roma_words = validated;
+                }
+            }
+        }
     }
+    async fn search_desktop(
+        &self,
+        keyword: &str,
+        page: usize,
+        size: usize,
+    ) -> Result<serde_json::Value> {
+        let cred = self.cred.read().clone();
+        let mut comm = serde_json::json!({
+            "ct": "19",
+            "cv": 1859,
+            "format": "json",
+            "inCharset": "utf-8",
+            "outCharset": "utf-8",
+            "platform": "yqq.json",
+            "uin": if cred.is_valid() { cred.uin.as_str() } else { "0" },
+            "needNewCode": 0,
+        });
+        let mut cookie_parts = Vec::new();
+        if cred.is_valid() {
+            let lt = cred.formatted_login_type().to_string();
+            if let Some(obj) = comm.as_object_mut() {
+                obj.insert(
+                    "authst".into(),
+                    serde_json::Value::String(cred.music_key.clone()),
+                );
+                obj.insert("tmeLoginType".into(), serde_json::Value::String(lt.clone()));
+            }
+            cookie_parts.push(format!("uin={}", cred.uin));
+            cookie_parts.push(format!("qqmusic_key={}", cred.music_key));
+            cookie_parts.push(format!("qm_keyst={}", cred.music_key));
+            cookie_parts.push(format!("tmeLoginType={lt}"));
+        }
 
-    async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
-        let data = self
-            .api_request(
-                "music.search.SearchCgiService",
-                "DoSearchForQQMusicMobile",
-                serde_json::json!({
-                    "searchid": random_search_id(),
-                    "query": keyword,
-                    "search_type": "item_song",
+        let module = "music.search.SearchCgiService";
+        let method = "DoSearchForQQMusicDesktop";
+        let module_key = format!("{module}.{method}");
+        let mut req_map = serde_json::Map::new();
+        req_map.insert("comm".into(), comm);
+        req_map.insert(
+            module_key.clone(),
+            serde_json::json!({
+                "module": module,
+                "method": method,
+                "param": {
+                    "grp": 1,
                     "num_per_page": size.clamp(1, 30),
                     "page_num": page.max(1),
-                    "highlight": 1,
-                    "grp": 1,
-                }),
-            )
-            .await?;
+                    "query": keyword,
+                    "remoteplace": "txt.newclient.top",
+                    "search_type": 0,
+                    "searchid": random_search_id(),
+                },
+            }),
+        );
 
+        let body_str = serde_json::to_string(&serde_json::Value::Object(req_map))?;
+        let sign = qq_sign_str(&body_str);
+        let url = format!("{QQ_ENDPOINT}?sign={}", urlencoding::encode(&sign));
+        let mut req = self
+            .client
+            .post(&url)
+            .header("Referer", "https://y.qq.com/")
+            .header("Content-Type", "application/json")
+            .body(body_str);
+        if !cookie_parts.is_empty() {
+            req = req.header("Cookie", cookie_parts.join("; "));
+        }
+
+        let json: serde_json::Value = req.send().await?.json().await?;
+        let inner = json.get(&module_key).ok_or_else(|| MiaosicError::ExternalApi {
+            provider: self.name().into(),
+            message: format!("missing module response key {module_key}"),
+        })?;
+        let code = inner["code"].as_i64().unwrap_or(-1);
+        if code != 0 {
+            return Err(MiaosicError::ExternalApi {
+                provider: self.name().into(),
+                message: format!(
+                    "QQ Desktop search returned code {code}: {}",
+                    inner["msg"].as_str().unwrap_or_default()
+                ),
+            });
+        }
+        Ok(inner.clone())
+    }
+
+    fn parse_search_items(&self, data: &serde_json::Value) -> Vec<MediaInfo> {
         let mut results = Vec::new();
-        if let Some(items) = data["data"]["body"]["item_song"].as_array() {
+        let items = data["data"]["body"]["song"]["list"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .or_else(|| data["data"]["body"]["item_song"].as_array());
+        if let Some(items) = items {
             for info in items {
                 let mid = info["mid"].as_str().unwrap_or_default();
                 if mid.is_empty() {
@@ -1503,7 +1664,51 @@ impl MediaProvider for QQMusicProvider {
                 });
             }
         }
-        Ok(results)
+        results
+    }
+}
+
+#[async_trait]
+impl MediaProvider for QQMusicProvider {
+    fn name(&self) -> &'static str {
+        "qq"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "QQ音乐"
+    }
+
+    fn qualities(&self) -> Vec<Quality> {
+        vec![Quality::Standard, Quality::K128, Quality::K320, Quality::Sq]
+    }
+
+    async fn search(&self, keyword: &str, page: usize, size: usize) -> Result<Vec<MediaInfo>> {
+        // Primary: QQ Music Desktop search CGI (`ct=19, cv=1859`) — immune to guest Mobile `code 2001` throttling.
+        if let Ok(desktop_data) = self.search_desktop(keyword, page, size).await {
+            let parsed = self.parse_search_items(&desktop_data);
+            if !parsed.is_empty() {
+                return Ok(parsed);
+            }
+        }
+
+        // Fallback: Mobile search CGI (especially useful when logged in with mobile musickey).
+        let data = self
+            .api_request(
+                "music.search.SearchCgiService",
+                "DoSearchForQQMusicMobile",
+                serde_json::json!({
+                    "searchid": random_search_id(),
+                    "query": keyword,
+                    "search_type": 0,
+                    "num_per_page": size.clamp(1, 30),
+                    "page_num": page.max(1),
+                    "highlight": 1,
+                    "grp": 1,
+                }),
+            )
+            .await?;
+
+        Ok(self.parse_search_items(&data))
     }
 
     fn match_media(&self, input: &str) -> Option<MediaMeta> {
@@ -1637,30 +1842,72 @@ impl MediaProvider for QQMusicProvider {
             )
             .await?;
 
-        let mut out = Vec::new();
+        let mut primary: Option<Lyrics> = None;
         if let Some(raw) = resp["data"]["lyric"].as_str() {
-            if let Some(text) = Self::decode_lyric_field(raw) {
-                let parsed = parse_lrc_auto_lang(&text);
-                if !parsed.lines.is_empty() {
-                    out.push(parsed);
+            if let Some(decrypted) = Self::decrypt_lyric_raw(raw) {
+                if let Some(rich_lines) = parse_qrc_rich(&decrypted) {
+                    if !rich_lines.is_empty() {
+                        let lang = detect_lyric_lang_from_lines(&rich_lines);
+                        primary = Some(Lyrics {
+                            lang,
+                            lines: rich_lines,
+                        });
+                    }
+                }
+                if primary.is_none() {
+                    let normalized = normalize_qrc_to_lrc(&decrypted);
+                    let parsed = parse_lrc_auto_lang(&normalized);
+                    if !parsed.lines.is_empty() {
+                        primary = Some(parsed);
+                    }
                 }
             }
         }
+
+        let mut trans: Option<Lyrics> = None;
         if let Some(raw) = resp["data"]["trans"].as_str() {
             if let Some(text) = Self::decode_lyric_field(raw) {
                 let parsed = parse_trans_lrc("trans", &text);
                 if !parsed.lines.is_empty() {
-                    out.push(parsed);
+                    trans = Some(parsed);
                 }
             }
         }
+
+        let mut roma: Option<Lyrics> = None;
         if let Some(raw) = resp["data"]["roma"].as_str() {
-            if let Some(text) = Self::decode_lyric_field(raw) {
-                let parsed = parse_lrc("roma", &text);
-                if !parsed.lines.is_empty() {
-                    out.push(parsed);
+            if let Some(decrypted) = Self::decrypt_lyric_raw(raw) {
+                if let Some(rich_lines) = parse_qrc_rich(&decrypted) {
+                    if !rich_lines.is_empty() {
+                        roma = Some(Lyrics {
+                            lang: "roma".to_string(),
+                            lines: rich_lines,
+                        });
+                    }
+                }
+                if roma.is_none() {
+                    let normalized = normalize_qrc_to_lrc(&decrypted);
+                    let parsed = parse_lrc("roma", &normalized);
+                    if !parsed.lines.is_empty() {
+                        roma = Some(parsed);
+                    }
                 }
             }
+        }
+
+        if let (Some(p), Some(r)) = (primary.as_mut(), roma.as_ref()) {
+            Self::attach_roma_words_to_primary(p, r);
+        }
+
+        let mut out = Vec::new();
+        if let Some(p) = primary {
+            out.push(p);
+        }
+        if let Some(t) = trans {
+            out.push(t);
+        }
+        if let Some(r) = roma {
+            out.push(r);
         }
         Ok(out)
     }
@@ -1692,8 +1939,7 @@ impl MediaProvider for QQMusicProvider {
         let Some(url) = crate::extract_first_http_url(input) else {
             return Ok(None);
         };
-        let lower = url.to_ascii_lowercase();
-        if !lower.contains("y.qq.com") && !lower.contains("url.cn") {
+        if !crate::url_host_matches(&url, &["y.qq.com", "url.cn"]) {
             return Ok(None);
         }
 
@@ -1901,7 +2147,7 @@ impl MediaProvider for QQMusicProvider {
     }
 
     async fn set_cookie(&self, cookie: &str) -> Result<()> {
-        let mut cred = self.cred.write();
+        let mut next = QQCredential::default();
         for part in cookie.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
                 let key = k.trim();
@@ -1910,18 +2156,19 @@ impl MediaProvider for QQMusicProvider {
                     "uin" | "p_uin" => {
                         let cleaned = val.trim_start_matches(|c: char| !c.is_ascii_digit());
                         if !cleaned.is_empty() {
-                            cred.uin = cleaned.to_string();
+                            next.uin = cleaned.to_string();
                         }
                     }
                     "qm_keyst" | "qqmusic_key" => {
                         if !val.is_empty() {
-                            cred.music_key = val.to_string();
+                            next.music_key = val.to_string();
                         }
                     }
                     _ => {}
                 }
             }
         }
+        *self.cred.write() = next;
         Ok(())
     }
 
@@ -1955,16 +2202,27 @@ impl MediaProvider for QQMusicProvider {
             *self.cred.write() = parsed;
             return Ok(());
         }
-        let mut cred = self.cred.write();
+        let mut cred = QQCredential::default();
         for part in session.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
+                let val = v.trim();
                 match k.trim() {
-                    "uin" => cred.uin = v.trim().to_string(),
-                    "qm_keyst" | "qqmusic_key" => cred.music_key = v.trim().to_string(),
+                    "uin" | "p_uin" => {
+                        let cleaned = val.trim_start_matches(|c: char| !c.is_ascii_digit());
+                        if !cleaned.is_empty() {
+                            cred.uin = cleaned.to_string();
+                        }
+                    }
+                    "qm_keyst" | "qqmusic_key" => {
+                        if !val.is_empty() {
+                            cred.music_key = val.to_string();
+                        }
+                    }
                     _ => {}
                 }
             }
         }
+        *self.cred.write() = cred;
         Ok(())
     }
 }

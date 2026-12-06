@@ -37,6 +37,7 @@ impl Storage {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS kv_store (
                 k TEXT PRIMARY KEY,
                 v TEXT NOT NULL
@@ -86,7 +87,7 @@ impl Storage {
         for (k, v) in defaults.diange.sources {
             cfg.diange.sources.entry(k).or_insert(v);
         }
-        cfg.sanitize_privileged_uids();
+        cfg.sanitize();
         cfg
     }
 
@@ -172,7 +173,7 @@ impl Storage {
 
     pub fn load_saved_playlists(&self) -> Vec<SavedPlaylist> {
         let conn = self.conn.lock();
-        let mut playlists: Vec<SavedPlaylist> = match conn
+        let mut playlists: Vec<SavedPlaylist> = conn
             .prepare("SELECT payload FROM saved_playlists ORDER BY pos ASC")
             .and_then(|mut stmt| {
                 let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
@@ -180,10 +181,8 @@ impl Storage {
                     .flatten()
                     .filter_map(|raw| serde_json::from_str::<SavedPlaylist>(&raw).ok())
                     .collect())
-            }) {
-            Ok(v) => v,
-            Err(_) => Vec::new(),
-        };
+            })
+            .unwrap_or_default();
         drop(conn);
 
         if playlists.is_empty() {
@@ -198,8 +197,9 @@ impl Storage {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM saved_playlists", [])?;
         {
-            let mut stmt =
-                tx.prepare("INSERT INTO saved_playlists (pos, id, payload) VALUES (?1, ?2, ?3)")?;
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO saved_playlists (pos, id, payload) VALUES (?1, ?2, ?3)",
+            )?;
             for (idx, pl) in playlists.iter().enumerate() {
                 let raw = serde_json::to_string(pl)?;
                 stmt.execute(params![idx as i64, pl.id, raw])?;
@@ -230,7 +230,7 @@ impl Storage {
         let tx = conn.transaction()?;
         tx.execute(&format!("DELETE FROM {table}"), [])?;
         {
-            let sql = format!("INSERT INTO {table} (pos, id, payload) VALUES (?1, ?2, ?3)");
+            let sql = format!("INSERT OR REPLACE INTO {table} (pos, id, payload) VALUES (?1, ?2, ?3)");
             let mut stmt = tx.prepare(&sql)?;
             for (idx, item) in items.iter().enumerate() {
                 let raw = serde_json::to_string(item)?;
@@ -261,7 +261,8 @@ impl Storage {
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM blacklist", [])?;
         {
-            let mut stmt = tx.prepare("INSERT INTO blacklist (id, payload) VALUES (?1, ?2)")?;
+            let mut stmt =
+                tx.prepare("INSERT OR REPLACE INTO blacklist (id, payload) VALUES (?1, ?2)")?;
             for entry in entries {
                 let raw = serde_json::to_string(entry)?;
                 stmt.execute(params![entry.id, raw])?;

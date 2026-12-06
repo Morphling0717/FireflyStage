@@ -59,11 +59,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onCheckUpdate,
 }) => {
   const connectedCount = rooms.filter((r) => r.state === "connected").length;
+  const anyConnecting =
+    rooms.some((r) => r.state === "connecting" || r.state === "reconnecting") ||
+    roomState === "connecting" ||
+    roomState === "reconnecting";
   const effectiveConnected = connectedCount > 0 || roomState === "connected";
 
   const statusDot = effectiveConnected
     ? "bg-emerald-400 shadow-[0_0_10px_#34d399]"
-    : roomState === "connecting" || roomState === "reconnecting"
+    : anyConnecting
     ? "bg-amber-400 animate-pulse"
     : "bg-slate-600";
 
@@ -72,14 +76,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
       ? `已挂载 ${connectedCount} 个直播间`
       : effectiveConnected
       ? `直播间 ${roomId || rooms.find((r) => r.state === "connected")?.room_id || "已连接"}`
-      : roomState === "connecting" || roomState === "reconnecting"
+      : anyConnecting
       ? "弹幕重连中..."
       : "未连接直播间";
 
   return (
-    <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.07] bg-[#0a0d18]/92 px-3.5 py-5 backdrop-blur-xl">
+    <aside className="flex w-52 shrink-0 flex-col overflow-hidden border-r border-white/[0.07] bg-[#0a0d18]/92 px-3 py-4 backdrop-blur-xl xl:w-60 xl:px-3.5 xl:py-5">
       {/* Brand Header */}
-      <div className="mb-6 flex items-center gap-3 px-2">
+      <div className="mb-5 flex shrink-0 items-center gap-3 px-2">
         <div className="relative flex h-10 w-10 items-center justify-center rounded-2xl border border-amber-300/30 bg-gradient-to-br from-amber-300/25 via-amber-500/20 to-sky-400/20 shadow-[0_0_24px_rgba(245,185,95,0.22)]">
           <Sparkles className="h-5 w-5 text-amber-300" />
           <span className="animate-firefly absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-amber-300 shadow-[0_0_10px_#fcd34d]" />
@@ -94,7 +98,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </div>
 
       {/* Navigation */}
-      <nav className="flex-1 space-y-1.5">
+      <nav className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
         {NAV_ITEMS.map((item) => {
           const Icon = item.icon;
           const isActive = active === item.id;
@@ -140,7 +144,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
       </nav>
 
       {/* Bottom Live Status & Version Pill */}
-      <div className="mt-4 space-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3">
+      <div className="mt-4 shrink-0 space-y-2 rounded-2xl border border-white/[0.07] bg-white/[0.03] p-3">
         <div className="flex items-center gap-2 text-xs">
           <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`} />
           <span className="truncate font-medium text-slate-200">{roomLabel}</span>

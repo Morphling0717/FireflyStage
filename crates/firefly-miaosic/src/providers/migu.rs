@@ -1,5 +1,5 @@
 use crate::error::{MiaosicError, Result};
-use crate::lyric::{parse_lrc_auto_lang, parse_trans_lrc, Lyrics};
+use crate::lyric::{parse_lrc_auto_lang, Lyrics};
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
     ProviderAuthStatus, Quality,
@@ -39,6 +39,11 @@ fn migu_playlist_url_regex() -> &'static Regex {
         Regex::new(r"(?:music\.migu\.cn/.*(?:playlist|songlist)/|(?:playlistId|musicListId)=)(\d+)")
             .expect("valid migu playlist regex")
     })
+}
+
+fn migu_trc_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<\d+(?:,\d+)*>").expect("valid migu trc tag regex"))
 }
 
 impl Default for MiguProvider {
@@ -301,7 +306,10 @@ impl MediaProvider for MiguProvider {
         }
 
         let target_tone = Self::map_tone_flag(quality);
-        let (resource_type, format_type) = if !rt_raw.is_empty() && !ft_raw.is_empty() {
+        let (resource_type, format_type) = if !rt_raw.is_empty()
+            && !ft_raw.is_empty()
+            && (quality == Quality::Any || ft_raw.eq_ignore_ascii_case(target_tone))
+        {
             (rt_raw.to_string(), ft_raw.to_string())
         } else {
             let item = self.fetch_resource_info(content_id).await?;
@@ -310,7 +318,13 @@ impl MediaProvider for MiguProvider {
                 .filter(|a| !a.is_empty())
                 .or_else(|| item["audioFormats"].as_array());
             pick_best_format(formats, target_tone)
-                .unwrap_or_else(|| ("2".into(), "PQ".into()))
+                .unwrap_or_else(|| {
+                    if !rt_raw.is_empty() && !ft_raw.is_empty() {
+                        (rt_raw.to_string(), ft_raw.to_string())
+                    } else {
+                        ("2".into(), "PQ".into())
+                    }
+                })
         };
 
         let cookie = self.cookie.read().clone();
@@ -333,7 +347,9 @@ impl MediaProvider for MiguProvider {
             .send()
             .await?;
 
-        let mime = if format_type.eq_ignore_ascii_case("SQ") {
+        let mime = if format_type.eq_ignore_ascii_case("SQ")
+            || format_type.eq_ignore_ascii_case("ZQ")
+        {
             Some("audio/flac".into())
         } else {
             Some("audio/mpeg".into())
@@ -413,19 +429,24 @@ impl MediaProvider for MiguProvider {
             }
         }
 
-        if let Some(url) = trc_url {
-            if let Ok(resp) = self
-                .client
-                .get(url.replace("http://", "https://"))
-                .header("Referer", "https://y.migu.cn/")
-                .send()
-                .await
-            {
-                if let Ok(raw) = resp.text().await {
-                    if !raw.trim().is_empty() {
-                        let parsed = parse_trans_lrc("trans", &raw);
-                        if !parsed.lines.is_empty() {
-                            out.push(parsed);
+        // Note: Migu `trcUrl` is word-timed karaoke markup (`<200>word`), NOT a translation track!
+        // Only fall back to `trcUrl` (stripping `<digits>` tags) when `lrcUrl` produced no lyrics.
+        if out.is_empty() {
+            if let Some(url) = trc_url {
+                if let Ok(resp) = self
+                    .client
+                    .get(url.replace("http://", "https://"))
+                    .header("Referer", "https://y.migu.cn/")
+                    .send()
+                    .await
+                {
+                    if let Ok(raw) = resp.text().await {
+                        if !raw.trim().is_empty() {
+                            let stripped = migu_trc_tag_regex().replace_all(&raw, "");
+                            let parsed = parse_lrc_auto_lang(&stripped);
+                            if !parsed.lines.is_empty() {
+                                out.push(parsed);
+                            }
                         }
                     }
                 }
@@ -449,7 +470,7 @@ impl MediaProvider for MiguProvider {
         let Some(url) = crate::extract_first_http_url(input) else {
             return Ok(None);
         };
-        if !url.to_ascii_lowercase().contains("migu.cn") {
+        if !crate::url_host_matches(&url, &["migu.cn"]) {
             return Ok(None);
         }
         let resp = match self

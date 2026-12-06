@@ -53,9 +53,11 @@ export const App: React.FC = () => {
               now_playing: {
                 ...prev.now_playing,
                 position_secs: ev.data.position_secs,
+                position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
                 duration_secs: ev.data.duration_secs,
                 lyric_now: ev.data.lyric_now,
                 lyric_trans: ev.data.lyric_trans,
+                lyric_roma: ev.data.lyric_roma,
               },
             };
           });
@@ -134,12 +136,27 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Streamer convenience keyboard shortcuts (inactive while typing in input/textarea/select)
+  // Streamer convenience keyboard shortcuts (inactive while typing in text inputs/textarea/select)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+      if (tag === "textarea" || tag === "select" || target?.isContentEditable) {
+        return;
+      }
+      if (tag === "input") {
+        const inputType = ((target as HTMLInputElement).type || "text").toLowerCase();
+        const nonTextTypes = new Set(["range", "checkbox", "radio", "button", "submit", "reset", "color"]);
+        if (!nonTextTypes.has(inputType)) {
+          return;
+        }
+        // Let native buttons/checkboxes/radios handle Space themselves so we don't double-trigger
+        if (e.code === "Space" && inputType !== "range") {
+          return;
+        }
+      }
+      if (tag === "button" && e.code === "Space") {
         return;
       }
       const snap = snapshotRef.current;
@@ -245,13 +262,14 @@ export const App: React.FC = () => {
           )}
 
         <div className="relative min-h-0 flex-1 overflow-hidden">
-          {tab === "stage" && (
+          {/* Keep StageDashboard mounted across tab switches so backstage <video> playback & audio never get killed */}
+          <div className={tab === "stage" ? "h-full" : "hidden"}>
             <StageDashboard
               snapshot={snapshot}
               videoSeekSignal={videoSeekSignal}
               onOpenPlaylists={() => setTab("playlists")}
             />
-          )}
+          </div>
           {tab === "search" && (
             <SearchRequestPanel snapshot={snapshot} onOpenPlaylists={() => setTab("playlists")} />
           )}
@@ -267,7 +285,7 @@ export const App: React.FC = () => {
 
         {/* Floating Toast Stack */}
         {toasts.length > 0 && (
-          <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-80 flex-col gap-2">
+          <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex w-80 max-w-[calc(100vw-2.5rem)] flex-col gap-2">
             {toasts.map((t) => {
               const tone =
                 t.level === "error"
@@ -322,24 +340,22 @@ export const App: React.FC = () => {
 
               <div className="mt-5 flex items-center justify-end gap-2">
                 {updateModal.html_url && (
-                  <a
-                    href={updateModal.html_url}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    onClick={() => fireflyApi.openExternalUrl(updateModal.html_url!).catch(() => {})}
                     className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-200 hover:bg-white/10"
                   >
                     <ExternalLink className="h-3.5 w-3.5" /> Release 页面
-                  </a>
+                  </button>
                 )}
                 {updateModal.has_update && updateModal.asset_download_url && (
-                  <a
-                    href={updateModal.asset_download_url}
-                    target="_blank"
-                    rel="noreferrer"
+                  <button
+                    onClick={() =>
+                      fireflyApi.openExternalUrl(updateModal.asset_download_url!).catch(() => {})
+                    }
                     className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
                   >
                     <Download className="h-3.5 w-3.5" /> 下载 Windows 安装包
-                  </a>
+                  </button>
                 )}
                 <button
                   onClick={() => setUpdateModal(null)}

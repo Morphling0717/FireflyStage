@@ -112,7 +112,7 @@ pub fn list_system_fonts() -> Vec<String> {
     let mut cjk: Vec<String> = Vec::new();
     let mut latin: Vec<String> = Vec::new();
     for name in set {
-        if name.chars().any(|c| !c.is_ascii()) {
+        if !name.is_ascii() {
             cjk.push(name);
         } else {
             latin.push(name);

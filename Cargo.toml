@@ -3,13 +3,14 @@ resolver = "2"
 members = [
     "crates/firefly-miaosic",
     "crates/firefly-liveroom",
+    "crates/firefly-audiocap",
     "crates/firefly-core",
     "crates/firefly-server",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["Morphling0717"]
@@ -70,6 +71,7 @@ lofty = "0.22"
 # Internal crates
 firefly-miaosic = { path = "crates/firefly-miaosic" }
 firefly-liveroom = { path = "crates/firefly-liveroom" }
+firefly-audiocap = { path = "crates/firefly-audiocap" }
 firefly-core = { path = "crates/firefly-core" }
 firefly-server = { path = "crates/firefly-server" }
 

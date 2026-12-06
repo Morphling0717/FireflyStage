@@ -1,0 +1,12 @@
+[package]
+name = "firefly-audiocap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-external-FFT pure Rust real-time audio spectrum engine (512-pt Radix-2 FFT + EMA-AGC + Drop-Oldest hub)"
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true

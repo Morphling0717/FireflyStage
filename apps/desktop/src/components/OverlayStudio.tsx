@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  Activity,
   AlignCenter,
   AlignLeft,
   AlignRight,
@@ -24,12 +25,14 @@ import {
 import { fireflyApi } from "../api/bridge";
 import {
   resolveLyricsWidget,
+  resolveSpectrumWidget,
   resolveVideoWidget,
   type LyricsWidgetConfig,
   type NowPlaying,
   type ObsProbeStatus,
   type OverlayConfig,
   type QueueItem,
+  type SpectrumWidgetConfig,
   type StageSnapshot,
   type VideoWidgetConfig,
 } from "../types";
@@ -67,6 +70,54 @@ const LYRICS_THEMES = [
   { id: "sakura", name: "樱花和风", desc: "柔粉字幕底 + 飘落花瓣", accent: "#f472b6" },
 ];
 
+const LYRICS_EFFECT_PRESETS = [
+  {
+    id: "karaoke_sweep",
+    name: "卡拉OK渐进扫光",
+    desc: "60fps 逐字平滑填色，经典流畅",
+    needsWordTiming: true,
+  },
+  {
+    id: "spring_glow",
+    name: "逐字弹跳发光",
+    desc: "当前唱到的字轻盈跃起并伴随辉光",
+    needsWordTiming: true,
+  },
+  {
+    id: "apple_depth",
+    name: "Apple Music 景深",
+    desc: "5 行纵深微虚化滚动，沉浸感拉满（全曲通用）",
+    needsWordTiming: false,
+  },
+  {
+    id: "neon_stroke",
+    name: "霓虹渐变描边",
+    desc: "高饱和双层发光，夜场/赛博风绝配",
+    needsWordTiming: true,
+  },
+  {
+    id: "clean_broadcast",
+    name: "高对比清晰字幕",
+    desc: "锐利描边零干扰，适合高动态游戏画面（全曲通用）",
+    needsWordTiming: false,
+  },
+] as const;
+
+const SPECTRUM_STYLES = [
+  { id: "mirror", name: "居中镜面对称（默认）", desc: "低频居中向两侧与上下优雅对称扩散" },
+  { id: "bars", name: "经典律动频谱柱", desc: "32 段对数听觉能量柱 + 缓慢下落峰值帽" },
+  { id: "wave", name: "丝滑能量声波", desc: "双面对称贝塞尔声波丝带，柔和不刺眼" },
+  { id: "ring", name: "圆形脉冲星环", desc: "360° 放射光环随重低音呼吸律动" },
+] as const;
+
+const SPECTRUM_THEMES = [
+  { id: "transparent", name: "纯透明悬浮（推荐）", desc: "无背景纯频谱直浮直播画面", accent: "#f5b95f" },
+  { id: "firefly", name: "萤火微光底板", desc: "深靛玻璃圆角底框", accent: "#f5b95f" },
+  { id: "glass", name: "极简毛玻璃", desc: "通透雾面玻璃卡片", accent: "#e2e8f0" },
+  { id: "cyber", name: "赛博霓虹", desc: "电光青冷色扫描底框", accent: "#22d3ee" },
+  { id: "sakura", name: "樱夜绯云", desc: "粉紫柔光底框", accent: "#f472b6" },
+] as const;
+
 const ACCENT_PRESETS = ["#f5b95f", "#38bdf8", "#f472b6", "#34d399", "#a78bfa", "#fb7185", "#ffffff"];
 
 const DEMO_AUDIO_NOW_PLAYING: NowPlaying = {
@@ -80,7 +131,7 @@ const DEMO_AUDIO_NOW_PLAYING: NowPlaying = {
       cover: { url: "" },
       duration_secs: 261,
       media_kind: "audio",
-      meta: { provider: "netease", identifier: "1409311773" },
+      meta: { provider: "qq", identifier: "000akynZ2Rbro5" },
     },
     requester: { uid: "1", name: "萤火舰长", is_admin: false, guard_level: 3 },
     playback_mode: "audio_only",
@@ -90,16 +141,86 @@ const DEMO_AUDIO_NOW_PLAYING: NowPlaying = {
   },
   effective_mode: "audio_only",
   duration_secs: 261,
-  position_secs: 94,
+  position_secs: 94.0,
   lyrics: [],
   lyric_now: {
-    now: { time: 94, text: "騒がしい日々に笑えない君に" },
+    now: {
+      time: 94.0,
+      end_time: 97.6,
+      text: "騒がしい日々に笑えない君に",
+      words: [
+        { start: 94.0, duration: 0.35, text: "騒" },
+        { start: 94.35, duration: 0.25, text: "が" },
+        { start: 94.6, duration: 0.25, text: "し" },
+        { start: 94.85, duration: 0.22, text: "い" },
+        { start: 95.07, duration: 0.28, text: "日" },
+        { start: 95.35, duration: 0.28, text: "々" },
+        { start: 95.63, duration: 0.22, text: "に" },
+        { start: 95.85, duration: 0.35, text: "笑" },
+        { start: 96.2, duration: 0.25, text: "え" },
+        { start: 96.45, duration: 0.25, text: "な" },
+        { start: 96.7, duration: 0.25, text: "い" },
+        { start: 96.95, duration: 0.38, text: "君" },
+        { start: 97.33, duration: 0.27, text: "に" },
+      ],
+      roma_words: [
+        { start: 94.0, duration: 0.35, text: "sawa" },
+        { start: 94.35, duration: 0.25, text: "ga" },
+        { start: 94.6, duration: 0.25, text: "shi" },
+        { start: 94.85, duration: 0.22, text: "i " },
+        { start: 95.07, duration: 0.28, text: "hi" },
+        { start: 95.35, duration: 0.28, text: "bi " },
+        { start: 95.63, duration: 0.22, text: "ni " },
+        { start: 95.85, duration: 0.35, text: "wara" },
+        { start: 96.2, duration: 0.25, text: "e" },
+        { start: 96.45, duration: 0.25, text: "na" },
+        { start: 96.7, duration: 0.25, text: "i " },
+        { start: 96.95, duration: 0.38, text: "kimi " },
+        { start: 97.33, duration: 0.27, text: "ni" },
+      ],
+      furigana: [
+        { text: "騒", ruby: "さわ" },
+        { text: "がしい" },
+        { text: "日々", ruby: "ひび" },
+        { text: "に" },
+        { text: "笑", ruby: "わら" },
+        { text: "えない" },
+        { text: "君", ruby: "きみ" },
+        { text: "に" },
+      ],
+    },
     index: 12,
     total: 40,
-    prev: [{ time: 90, text: "沈むように溶けてゆくように" }],
-    next: [{ time: 98, text: "思い付く限り眩しい明日を" }],
+    prev: [
+      { time: 86, text: "二人だけの空が広がる夜に" },
+      { time: 90, text: "沈むように溶けてゆくように" },
+    ],
+    next: [
+      { time: 98, text: "思い付く限り眩しい明日を" },
+      { time: 102, text: "明けない夜に落ちてゆく前に" },
+    ],
   },
-  lyric_trans: { time: 94, text: "向着喧嚣日常里无法展露笑颜的你" },
+  lyric_trans: { time: 94.0, text: "向着喧嚣日常里无法展露笑颜的你" },
+  lyric_roma: {
+    time: 94.0,
+    end_time: 97.6,
+    text: "sawagashii hibi ni waraenai kimi ni",
+    words: [
+      { start: 94.0, duration: 0.35, text: "sawa" },
+      { start: 94.35, duration: 0.25, text: "ga" },
+      { start: 94.6, duration: 0.25, text: "shi" },
+      { start: 94.85, duration: 0.22, text: "i " },
+      { start: 95.07, duration: 0.28, text: "hi" },
+      { start: 95.35, duration: 0.28, text: "bi " },
+      { start: 95.63, duration: 0.22, text: "ni " },
+      { start: 95.85, duration: 0.35, text: "wara" },
+      { start: 96.2, duration: 0.25, text: "e" },
+      { start: 96.45, duration: 0.25, text: "na" },
+      { start: 96.7, duration: 0.25, text: "i " },
+      { start: 96.95, duration: 0.38, text: "kimi " },
+      { start: 97.33, duration: 0.27, text: "ni" },
+    ],
+  },
 };
 
 const DEMO_VIDEO_NOW_PLAYING: NowPlaying = {
@@ -303,8 +424,8 @@ const FontFamilyPicker: React.FC<FontFamilyPickerProps> = ({
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
-        <div className="relative flex-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <div className="relative min-w-[160px] flex-1">
           <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-500" />
           <input
             value={filter}
@@ -370,7 +491,7 @@ const FontFamilyPicker: React.FC<FontFamilyPickerProps> = ({
 
 export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [useDemoData, setUseDemoData] = useState(true);
-  const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics">("board");
+  const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics" | "spectrum">("board");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
@@ -386,6 +507,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [injectBoard, setInjectBoard] = useState(true);
   const [injectVideo, setInjectVideo] = useState(true);
   const [injectLyrics, setInjectLyrics] = useState(snapshot.config.overlay.lyrics_mode === "separate");
+  const [injectSpectrum, setInjectSpectrum] = useState(true);
   const [injectingObs, setInjectingObs] = useState(false);
   const [refreshingObs, setRefreshingObs] = useState(false);
   const [obsActionMsg, setObsActionMsg] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
@@ -429,6 +551,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     if (injectBoard) widgets.push("board");
     if (injectVideo) widgets.push("video");
     if (injectLyrics) widgets.push("lyrics");
+    if (injectSpectrum) widgets.push("spectrum");
     if (widgets.length === 0) {
       setObsActionMsg({ tone: "err", text: "请至少勾选一个要添加的 OBS 源" });
       return;
@@ -472,6 +595,20 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   };
 
   useEffect(() => {
+    setObsHost(snapshot.config.obs_ws?.host || "127.0.0.1");
+    setObsPort(String(snapshot.config.obs_ws?.port || 4455));
+    setObsPassword(snapshot.config.obs_ws?.password || "");
+  }, [
+    snapshot.config.obs_ws?.host,
+    snapshot.config.obs_ws?.port,
+    snapshot.config.obs_ws?.password,
+  ]);
+
+  useEffect(() => {
+    setInjectLyrics(snapshot.config.overlay.lyrics_mode === "separate");
+  }, [snapshot.config.overlay.lyrics_mode]);
+
+  useEffect(() => {
     loadSystemFonts();
     runProbeObs({
       host: snapshot.config.obs_ws?.host || "127.0.0.1",
@@ -483,11 +620,13 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const overlay = snapshot.config.overlay;
   const videoCfg = resolveVideoWidget(overlay);
   const lyricsCfg = resolveLyricsWidget(overlay);
+  const spectrumCfg = resolveSpectrumWidget(overlay);
 
   const baseUrl = `http://127.0.0.1:${snapshot.config.server_port}/overlay.html`;
   const boardUrl = `${baseUrl}?widget=board`;
   const videoUrl = `${baseUrl}?widget=video`;
   const lyricsUrl = `${baseUrl}?widget=lyrics`;
+  const spectrumUrl = `${baseUrl}?widget=spectrum`;
 
   const separateVideo = overlay.separate_video_source !== false;
   const lyricsSeparate = overlay.lyrics_mode === "separate";
@@ -521,21 +660,66 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     });
   };
 
+  const updateSpectrum = (patch: Partial<SpectrumWidgetConfig>) => {
+    fireflyApi.updateConfig({
+      ...snapshot.config,
+      overlay: {
+        ...overlay,
+        spectrum: { ...spectrumCfg, ...patch },
+      },
+    });
+  };
+
   const copyUrl = async (key: string, url: string) => {
-    await navigator.clipboard.writeText(url);
-    setCopiedKey(key);
-    setTimeout(() => setCopiedKey(null), 1800);
+    let ok = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch {
+      // Fallback for non-HTTPS LAN browsers
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = url;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    }
   };
 
   const demoNow = activeWidget === "video" ? DEMO_VIDEO_NOW_PLAYING : DEMO_AUDIO_NOW_PLAYING;
-  const previewNowPlaying = useDemoData && !snapshot.now_playing ? demoNow : snapshot.now_playing;
+  const needVideoDemoFallback =
+    useDemoData &&
+    activeWidget === "video" &&
+    snapshot.now_playing?.effective_mode !== "video_stage";
+  const previewNowPlaying =
+    (useDemoData && !snapshot.now_playing) || needVideoDemoFallback
+      ? demoNow
+      : snapshot.now_playing;
   const previewQueue = useDemoData && snapshot.queue.length === 0 ? DEMO_QUEUE : snapshot.queue;
-  const previewStatus = useDemoData && !snapshot.now_playing ? "playing" : snapshot.status;
+  const previewStatus =
+    (useDemoData && !snapshot.now_playing) || needVideoDemoFallback ? "playing" : snapshot.status;
   const effectivePreviewWidget: ObsWidgetMode =
     activeWidget === "board" && !separateVideo ? "all" : activeWidget;
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       {/* Multi-Source OBS URL Cards */}
       <div className="glass-panel space-y-4 rounded-3xl p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -716,6 +900,15 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   />
                   独立歌词源
                 </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={injectSpectrum}
+                    onChange={(e) => setInjectSpectrum(e.target.checked)}
+                    className="accent-fuchsia-400"
+                  />
+                  音频频谱源
+                </label>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -764,12 +957,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-4">
           {[
             {
               key: "board" as const,
               title: "1. 点歌板源（核心）",
-              desc: `推荐画布 ${Math.round((overlay.card_width ?? 540) * (overlay.scale || 1) + 40)} × 700 · 独立主题/字号/标题/走马灯`,
+              desc: `推荐画布 ${Math.round((overlay.card_width ?? 540) * (overlay.scale || 1) + 40)} × 700 · 独立主题/封面流光/真频谱微条`,
               url: separateVideo ? boardUrl : baseUrl,
               activeTone: "border-amber-300/60 bg-amber-400/[0.12] ring-1 ring-amber-300/30",
               idleTone: "border-amber-300/25 bg-amber-400/[0.04] hover:border-amber-300/45",
@@ -780,8 +973,8 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               key: "video" as const,
               title: "2. 独立 BV 视频源（联动）",
               desc: videoCfg.fill_canvas
-                ? "推荐画布 1280 × 720（铺满适配）· 勾选「通过 OBS 控制音频」· 无视频 100% 透明"
-                : `固定宽度 ${Math.round(videoCfg.width * videoCfg.scale + 40)}px · 独立边框/HUD 字号`,
+                ? "推荐画布 1280 × 720（铺满适配）· 勾选「通过 OBS 控制音频」"
+                : `固定宽度 ${Math.round(videoCfg.width * videoCfg.scale + 40)}px · 独立边框/HUD`,
               url: videoUrl,
               activeTone: "border-sky-400/60 bg-sky-400/[0.12] ring-1 ring-sky-400/30",
               idleTone: "border-sky-400/25 bg-sky-400/[0.04] hover:border-sky-400/45",
@@ -790,13 +983,23 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             },
             {
               key: "lyrics" as const,
-              title: "3. 独立滚动歌词源（可选）",
-              desc: `推荐画布 ${Math.round(lyricsCfg.width * lyricsCfg.scale + 40)} × 240 · 独立主题/字号/对齐/配色`,
+              title: "3. 60fps 特效歌词源",
+              desc: `推荐画布 ${Math.round(lyricsCfg.width * lyricsCfg.scale + 40)} × 260 · 5 套卡拉OK特效 + 振假名/音译`,
               url: lyricsUrl,
               activeTone: "border-emerald-400/60 bg-emerald-400/[0.12] ring-1 ring-emerald-400/30",
               idleTone: "border-emerald-400/25 bg-emerald-400/[0.04] hover:border-emerald-400/45",
               btnCls: "bg-emerald-400 text-slate-950 hover:bg-emerald-300",
               tagCls: "bg-emerald-400/20 text-emerald-200",
+            },
+            {
+              key: "spectrum" as const,
+              title: "4. 真音频 FFT 频谱源",
+              desc: `推荐画布 ${Math.round(spectrumCfg.width * spectrumCfg.scale + 32)} × ${Math.round(spectrumCfg.height * spectrumCfg.scale + 32)} · 默认 mirror 镜面`,
+              url: spectrumUrl,
+              activeTone: "border-fuchsia-400/60 bg-fuchsia-400/[0.12] ring-1 ring-fuchsia-400/30",
+              idleTone: "border-fuchsia-400/25 bg-fuchsia-400/[0.04] hover:border-fuchsia-400/45",
+              btnCls: "bg-fuchsia-400 text-slate-950 hover:bg-fuchsia-300",
+              tagCls: "bg-fuchsia-400/20 text-fuchsia-200",
             },
           ].map((src) => {
             const selected = activeWidget === src.key;
@@ -847,13 +1050,13 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
       </div>
 
       {/* WYSIWYG Studio Split */}
-      <div className="grid flex-1 grid-cols-1 gap-5 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Live Transparent Preview Canvas */}
-        <div className="glass-panel flex flex-col rounded-3xl p-5 xl:col-span-7">
+        <div className="glass-panel flex min-w-0 flex-col rounded-3xl p-5 xl:col-span-7">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <span className="text-sm font-semibold text-white">所见即所得实时预览（棋盘格 = 100% 透明）</span>
-            <div className="flex items-center gap-3">
-              <div className="inline-flex rounded-lg border border-white/10 bg-black/30 p-0.5 text-[11px]">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="inline-flex flex-wrap rounded-lg border border-white/10 bg-black/30 p-0.5 text-[11px]">
                 <button
                   onClick={() => setActiveWidget("board")}
                   className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
@@ -876,7 +1079,15 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     activeWidget === "lyrics" ? "bg-emerald-400/20 font-medium text-emerald-200" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  <Music2 className="h-3 w-3" /> 独立歌词源
+                  <Music2 className="h-3 w-3" /> 特效歌词
+                </button>
+                <button
+                  onClick={() => setActiveWidget("spectrum")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
+                    activeWidget === "spectrum" ? "bg-fuchsia-400/20 font-medium text-fuchsia-200" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Activity className="h-3 w-3" /> 音频频谱
                 </button>
               </div>
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
@@ -891,7 +1102,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             </div>
           </div>
 
-          <div className="checkerboard-bg flex min-h-[500px] flex-1 items-start justify-start overflow-auto rounded-2xl border border-white/10 p-6">
+          <div className="checkerboard-bg flex min-h-[420px] flex-1 items-start justify-start overflow-auto rounded-2xl border border-white/10 p-5">
             <ObsOverlayView
               widget={effectivePreviewWidget}
               status={previewStatus}
@@ -902,6 +1113,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               qiege={snapshot.config.qiege}
               volume={snapshot.config.volume}
               muted={true}
+              pauseFadeEnabled={snapshot.config.pause_fade_enabled !== false}
+              pauseFadeMs={snapshot.config.pause_fade_ms ?? 450}
+              videoPlaybackRate={snapshot.config.video_playback_rate ?? 1}
+              lyricOffsetMs={snapshot.config.lyric_offset_ms ?? 0}
+              serverPort={snapshot.config.server_port}
+              demoClockLoop={
+                useDemoData &&
+                ((activeWidget === "lyrics" && !snapshot.now_playing) ||
+                  (activeWidget === "spectrum" && snapshot.status !== "playing"))
+              }
               isLiveObs={false}
               audioEnabled={false}
             />
@@ -909,39 +1130,49 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
         </div>
 
         {/* Independent Per-Source Customization Inspector */}
-        <div className="glass-panel flex flex-col gap-4 overflow-y-auto rounded-3xl p-5 xl:col-span-5">
+        <div className="glass-panel flex min-w-0 flex-col gap-4 rounded-3xl p-5 xl:col-span-5">
           {/* Inspector Active Widget Header & Isolation Notice */}
           <div className="space-y-2.5">
-            <div className="grid grid-cols-3 gap-1.5 rounded-2xl border border-white/10 bg-black/30 p-1 text-xs">
+            <div className="grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1 text-[11px] sm:grid-cols-4 sm:text-xs">
               <button
                 onClick={() => setActiveWidget("board")}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
                   activeWidget === "board"
                     ? "bg-amber-400/20 text-amber-200 shadow-inner"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Layout className="h-3.5 w-3.5" /> 点歌板源
+                <Layout className="h-3.5 w-3.5" /> 点歌板
               </button>
               <button
                 onClick={() => setActiveWidget("video")}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
                   activeWidget === "video"
                     ? "bg-sky-400/20 text-sky-200 shadow-inner"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Film className="h-3.5 w-3.5" /> 独立视频源
+                <Film className="h-3.5 w-3.5" /> 视频源
               </button>
               <button
                 onClick={() => setActiveWidget("lyrics")}
-                className={`inline-flex items-center justify-center gap-1.5 rounded-xl py-2 font-semibold transition-all ${
+                className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
                   activeWidget === "lyrics"
                     ? "bg-emerald-400/20 text-emerald-200 shadow-inner"
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Music2 className="h-3.5 w-3.5" /> 独立歌词源
+                <Music2 className="h-3.5 w-3.5" /> 歌词源
+              </button>
+              <button
+                onClick={() => setActiveWidget("spectrum")}
+                className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
+                  activeWidget === "spectrum"
+                    ? "bg-fuchsia-400/20 text-fuchsia-200 shadow-inner"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Activity className="h-3.5 w-3.5" /> 频谱源
               </button>
             </div>
 
@@ -951,15 +1182,19 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   ? "border-amber-300/30 bg-amber-400/10 text-amber-100"
                   : activeWidget === "video"
                   ? "border-sky-400/30 bg-sky-400/10 text-sky-100"
-                  : "border-emerald-400/30 bg-emerald-400/10 text-emerald-100"
+                  : activeWidget === "lyrics"
+                  ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-100"
+                  : "border-fuchsia-400/30 bg-fuchsia-400/10 text-fuchsia-100"
               }`}
             >
               <span>
                 {activeWidget === "board"
-                  ? "当前仅修改【点歌板源】，不会影响独立视频源与独立歌词源"
+                  ? "当前仅修改【点歌板源】，不影响视频 / 歌词 / 频谱源"
                   : activeWidget === "video"
-                  ? "当前仅修改【独立视频源】，不会影响点歌板与独立歌词源"
-                  : "当前仅修改【独立歌词源】，不会影响点歌板与独立视频源"}
+                  ? "当前仅修改【独立视频源】，不影响点歌板 / 歌词 / 频谱源"
+                  : activeWidget === "lyrics"
+                  ? "当前仅修改【特效歌词源】，同时同步应用于桌面提词窗"
+                  : "当前仅修改【音频频谱源】，2048点真 FFT + EMA-AGC 实时驱动"}
               </span>
               {activeWidget !== "board" && (
                 <button
@@ -969,8 +1204,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                         theme: overlay.theme === "bar" ? "firefly" : overlay.theme,
                         accent_color: overlay.accent_color,
                       });
-                    } else {
+                    } else if (activeWidget === "lyrics") {
                       updateLyrics({
+                        accent_color: overlay.accent_color,
+                      });
+                    } else {
+                      updateSpectrum({
                         accent_color: overlay.accent_color,
                       });
                     }
@@ -1112,7 +1351,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               {/* Board Accent Color */}
               <div>
                 <div className="mb-2 text-xs font-semibold text-slate-300">点歌板强调色</div>
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   {ACCENT_PRESETS.map((c) => (
                     <button
                       key={c}
@@ -1235,6 +1474,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   { key: "queue_auto_scroll" as const, label: "队列超限自动滚动" },
                   { key: "show_requester" as const, label: "显示点歌人" },
                   { key: "enable_animations" as const, label: "微粒与切歌动效" },
+                  { key: "cover_ambient_glow" as const, label: "封面主色动态流光" },
                 ].map((item) => (
                   <label
                     key={item.key}
@@ -1248,6 +1488,8 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                           ? overlay.enable_animations !== false
                           : item.key === "queue_auto_scroll"
                           ? overlay.queue_auto_scroll !== false
+                          : item.key === "cover_ambient_glow"
+                          ? overlay.cover_ambient_glow !== false
                           : Boolean(overlay[item.key])
                       }
                       onChange={(e) => updateBoard({ [item.key]: e.target.checked })}
@@ -1302,7 +1544,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               {/* Video Accent Color */}
               <div>
                 <div className="mb-2 text-xs font-semibold text-slate-300">视频源 HUD 强调色（进度条与标签）</div>
-                <div className="flex items-center gap-2.5">
+                <div className="flex flex-wrap items-center gap-2.5">
                   {ACCENT_PRESETS.map((c) => (
                     <button
                       key={c}
@@ -1463,6 +1705,44 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                 onChange={(font_family) => updateLyrics({ font_family })}
               />
 
+              {/* 60fps Karaoke & Stage Effect Presets */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-emerald-300">
+                  60fps 特效字幕模式（5 套实机引擎预设）
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {LYRICS_EFFECT_PRESETS.map((ef) => {
+                    const active = (lyricsCfg.effect_style || "karaoke_sweep") === ef.id;
+                    return (
+                      <button
+                        key={ef.id}
+                        onClick={() => updateLyrics({ effect_style: ef.id })}
+                        className={`rounded-2xl border p-2.5 text-left transition-all ${
+                          active
+                            ? "border-emerald-400/55 bg-emerald-400/18 text-white shadow-[0_0_16px_rgba(52,211,153,0.14)]"
+                            : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1.5">
+                          <span className="text-xs font-semibold">{ef.name}</span>
+                          {ef.needsWordTiming && (
+                            <span className="shrink-0 rounded-full border border-amber-300/35 bg-amber-400/12 px-1.5 py-0.2 text-[9px] font-medium text-amber-200">
+                              需逐字词源
+                            </span>
+                          )}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">{ef.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-2 rounded-xl border border-amber-300/25 bg-amber-400/[0.07] px-3 py-2 text-[11px] leading-relaxed text-amber-100/90">
+                  <span className="font-semibold text-amber-200">逐字特效适用说明：</span>
+                  「卡拉OK渐进扫光」「逐字弹跳发光」等逐字动效依赖歌曲的<strong>逐字时间轴歌词</strong>
+                  （QQ QRC / 网易云 YRC / 酷狗 KRC，切歌时也会自动尝试跨平台补全）。若个别歌曲仅提供普通逐行 LRC 歌词（无逐字时间戳），系统会自动平滑降级为<strong>整行高亮切换</strong>，不影响正常显示。
+                </div>
+              </div>
+
               {/* Lyrics Themes */}
               <div>
                 <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
@@ -1493,7 +1773,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
                 <div>
                   <div className="mb-2 text-xs font-semibold text-slate-300">当前高亮歌词颜色</div>
-                  <div className="flex items-center gap-2.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
                     {ACCENT_PRESETS.map((c) => (
                       <button
                         key={c}
@@ -1611,6 +1891,46 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     className="w-full accent-emerald-400"
                   />
                 </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>文字描边粗细</span>
+                    <span className="font-mono text-emerald-300">{lyricsCfg.stroke_width ?? 2}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={6}
+                    step={1}
+                    value={lyricsCfg.stroke_width ?? 2}
+                    onChange={(e) => updateLyrics({ stroke_width: Number(e.target.value) })}
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>歌词提前量（全局）</span>
+                    <span className="font-mono text-emerald-300">
+                      {(snapshot.config.lyric_offset_ms ?? 0) >= 0
+                        ? `+${snapshot.config.lyric_offset_ms ?? 0}`
+                        : snapshot.config.lyric_offset_ms ?? 0}
+                      ms
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={-2000}
+                    max={2000}
+                    step={50}
+                    value={snapshot.config.lyric_offset_ms ?? 0}
+                    onChange={(e) =>
+                      fireflyApi.updateConfig({
+                        ...snapshot.config,
+                        lyric_offset_ms: Number(e.target.value),
+                      })
+                    }
+                    className="w-full accent-emerald-400"
+                  />
+                </div>
                 {lyricsCfg.theme !== "transparent" && (
                   <div className="col-span-2">
                     <div className="mb-1 flex justify-between text-xs text-slate-300">
@@ -1633,9 +1953,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               {/* Lyrics Toggles */}
               <div className="grid grid-cols-2 gap-2 text-xs">
                 {[
-                  { key: "show_prev_next" as const, label: "显示上下句歌词" },
+                  { key: "show_furigana" as const, label: "日语振假名 (<ruby>)" },
+                  { key: "show_roma" as const, label: "显示逐字/逐行音译" },
                   { key: "show_translation" as const, label: "显示双语翻译" },
-                  { key: "enable_animations" as const, label: "歌词切换动效" },
+                  { key: "show_prev_next" as const, label: "显示上下句歌词" },
+                  { key: "active_glow" as const, label: "激活高亮柔光晕" },
+                  { key: "enable_animations" as const, label: "逐字弹跳与切行动画" },
                 ].map((item) => (
                   <label
                     key={item.key}
@@ -1644,7 +1967,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     <span>{item.label}</span>
                     <input
                       type="checkbox"
-                      checked={Boolean(lyricsCfg[item.key])}
+                      checked={lyricsCfg[item.key] !== false}
                       onChange={(e) => updateLyrics({ [item.key]: e.target.checked })}
                       className="accent-emerald-400"
                     />
@@ -1653,7 +1976,229 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               </div>
             </div>
           )}
+
+          {/* ======================== 4. SPECTRUM INSPECTOR ======================== */}
+          {activeWidget === "spectrum" && (
+            <div className="space-y-4">
+              {/* 4 Visual Spectrum Styles */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-fuchsia-300">
+                  频谱波形形态（4 套 60fps 真实 2048 点 FFT 渲染）
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {SPECTRUM_STYLES.map((st) => {
+                    const active = (spectrumCfg.style || "mirror") === st.id;
+                    return (
+                      <button
+                        key={st.id}
+                        onClick={() => updateSpectrum({ style: st.id })}
+                        className={`rounded-2xl border p-2.5 text-left transition-all ${
+                          active
+                            ? "border-fuchsia-400/55 bg-fuchsia-400/18 text-white shadow-[0_0_16px_rgba(232,121,249,0.16)]"
+                            : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                        }`}
+                      >
+                        <div className="text-xs font-semibold">{st.name}</div>
+                        <div className="mt-0.5 text-[11px] text-slate-400">{st.desc}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-2 rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/[0.07] px-3 py-2 text-[11px] leading-relaxed text-fuchsia-100/90">
+                  <span className="font-semibold text-fuchsia-200">频谱音源说明：</span>
+                  实时 2048 点真 FFT 频谱直接采集内置音频引擎（网易云 / QQ / 酷狗 / 酷我 / 咪咕 / 本地曲库 / B站仅音频模式），预览窗与 OBS 同步随节奏跳动；若当前在播 <strong>B站独立视频画面（OBS 内播）</strong> 或已切换为<strong>外部 mpv 后端</strong>，音频不经过内置管线，频谱会保持安静待命。
+                </div>
+              </div>
+
+              {/* Color Mode & Palette */}
+              <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.025] p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-200">配色驱动模式</span>
+                  <div className="inline-flex rounded-xl border border-white/10 bg-black/35 p-0.5 text-[11px]">
+                    {[
+                      { id: "accent", label: "双色渐变" },
+                      { id: "cover_auto", label: "封面取色" },
+                      { id: "rainbow", label: "炫彩流光" },
+                    ].map((cm) => (
+                      <button
+                        key={cm.id}
+                        onClick={() => updateSpectrum({ color_mode: cm.id })}
+                        className={`rounded-lg px-2.5 py-1 transition-all ${
+                          (spectrumCfg.color_mode || "accent") === cm.id
+                            ? "bg-fuchsia-400/25 font-medium text-fuchsia-100"
+                            : "text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {cm.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {spectrumCfg.color_mode !== "rainbow" && (
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-slate-300">主色</span>
+                      <input
+                        type="color"
+                        value={spectrumCfg.accent_color}
+                        onChange={(e) => updateSpectrum({ accent_color: e.target.value })}
+                        className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-xs text-slate-300">副色渐变</span>
+                      <input
+                        type="color"
+                        value={spectrumCfg.secondary_color}
+                        onChange={(e) => updateSpectrum({ secondary_color: e.target.value })}
+                        className="h-7 w-9 cursor-pointer rounded bg-transparent"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {ACCENT_PRESETS.slice(0, 5).map((c) => (
+                        <button
+                          key={c}
+                          onClick={() => updateSpectrum({ accent_color: c })}
+                          className="h-5 w-5 rounded-full border border-white/25 transition-transform hover:scale-110"
+                          style={{ backgroundColor: c }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Container Theme */}
+              <div>
+                <div className="mb-2 text-xs font-semibold tracking-wider uppercase text-slate-400">
+                  频谱源底板风格
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {SPECTRUM_THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      onClick={() => updateSpectrum({ theme: t.id })}
+                      className={`rounded-2xl border p-2.5 text-left transition-all ${
+                        spectrumCfg.theme === t.id
+                          ? "border-fuchsia-400/50 bg-fuchsia-400/15 text-white"
+                          : "border-white/10 bg-white/[0.03] text-slate-300 hover:bg-white/[0.06]"
+                      }`}
+                    >
+                      <div className="text-xs font-semibold">{t.name}</div>
+                      <div className="mt-0.5 text-[11px] text-slate-400">{t.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Spectrum Sliders */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>频谱宽度</span>
+                    <span className="font-mono text-fuchsia-300">{spectrumCfg.width}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={280}
+                    max={1600}
+                    step={20}
+                    value={spectrumCfg.width}
+                    onChange={(e) => updateSpectrum({ width: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>频谱高度</span>
+                    <span className="font-mono text-fuchsia-300">{spectrumCfg.height}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={60}
+                    max={420}
+                    step={10}
+                    value={spectrumCfg.height}
+                    onChange={(e) => updateSpectrum({ height: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>频段柱数量</span>
+                    <span className="font-mono text-fuchsia-300">{spectrumCfg.bar_count} 根</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={16}
+                    max={64}
+                    step={4}
+                    value={spectrumCfg.bar_count}
+                    onChange={(e) => updateSpectrum({ bar_count: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>灵敏度增益</span>
+                    <span className="font-mono text-fuchsia-300">{spectrumCfg.sensitivity.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={spectrumCfg.sensitivity}
+                    onChange={(e) => updateSpectrum({ sensitivity: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>整体缩放</span>
+                    <span className="font-mono text-fuchsia-300">{spectrumCfg.scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={spectrumCfg.scale}
+                    onChange={(e) => updateSpectrum({ scale: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>不透明度</span>
+                    <span className="font-mono text-fuchsia-300">{Math.round(spectrumCfg.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.25}
+                    max={1}
+                    step={0.01}
+                    value={spectrumCfg.opacity}
+                    onChange={(e) => updateSpectrum({ opacity: Number(e.target.value) })}
+                    className="w-full accent-fuchsia-400"
+                  />
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                <span>启用频谱霓虹发光晕</span>
+                <input
+                  type="checkbox"
+                  checked={spectrumCfg.glow !== false}
+                  onChange={(e) => updateSpectrum({ glow: e.target.checked })}
+                  className="accent-fuchsia-400"
+                />
+              </label>
+            </div>
+          )}
         </div>
+      </div>
       </div>
     </div>
   );

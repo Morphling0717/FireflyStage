@@ -8,6 +8,7 @@ use crate::{
 use firefly_miaosic::wbi::WbiSigner;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, watch};
@@ -410,7 +411,10 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "SEND_GIFT" {
         let data = &val["data"];
-        let uid_num = data["uid"].as_u64().unwrap_or(0);
+        let uid_num = data["uid"]
+            .as_u64()
+            .or_else(|| data["uid"].as_str().and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(0);
         let uid = uid_num.to_string();
         let name = data["uname"].as_str().unwrap_or("观众").to_string();
         let gift_name = data["giftName"].as_str().unwrap_or("礼物").to_string();
@@ -420,6 +424,32 @@ pub fn parse_bilibili_command_with_anchor(
         let is_paid = coin_type == "gold";
         let guard_level = data["guard_level"].as_u64().unwrap_or(0) as u8;
         let is_anchor = anchor_uid > 0 && uid_num == anchor_uid;
+        let medal_name = data["medal_info"]["medal_name"].as_str().unwrap_or_default();
+        let medal_level = data["medal_info"]["medal_level"].as_u64().unwrap_or(0) as u32;
+        let medal_room_id = data["medal_info"]["anchor_roomid"]
+            .as_u64()
+            .filter(|&n| n > 0);
+        let medal_anchor_uid = data["medal_info"]["target_id"]
+            .as_u64()
+            .filter(|&n| n > 0);
+        let is_lighted = data["medal_info"]["is_lighted"]
+            .as_bool()
+            .or_else(|| data["medal_info"]["is_lighted"].as_u64().map(|n| n != 0))
+            .unwrap_or(true);
+        let is_current_room = (room_id > 0 && medal_room_id == Some(room_id))
+            || (anchor_uid > 0 && medal_anchor_uid == Some(anchor_uid));
+        let medal = if !medal_name.is_empty() && medal_level > 0 {
+            Some(FanMedal {
+                name: medal_name.to_string(),
+                level: medal_level,
+                is_lighted,
+                is_current_room,
+                room_id: medal_room_id,
+                anchor_uid: medal_anchor_uid,
+            })
+        } else {
+            None
+        };
 
         return Some(LiveRoomEvent::Gift(GiftEvent {
             room_id,
@@ -429,7 +459,7 @@ pub fn parse_bilibili_command_with_anchor(
                 is_anchor,
                 is_admin: is_anchor,
                 guard_level,
-                medal: None,
+                medal,
             },
             gift_name,
             num,
@@ -441,7 +471,10 @@ pub fn parse_bilibili_command_with_anchor(
 
     if cmd == "GUARD_BUY" {
         let data = &val["data"];
-        let uid_num = data["uid"].as_u64().unwrap_or(0);
+        let uid_num = data["uid"]
+            .as_u64()
+            .or_else(|| data["uid"].as_str().and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(0);
         let uid = uid_num.to_string();
         let name = data["username"].as_str().unwrap_or("大航海").to_string();
         let guard_level = data["guard_level"].as_u64().unwrap_or(3) as u8;
@@ -540,7 +573,20 @@ pub fn parse_bilibili_command_with_anchor(
 pub fn spawn_bilibili_room_task(
     target: BilibiliRoomTarget,
     tx: broadcast::Sender<LiveRoomEvent>,
+    stop_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let slot_gen = Arc::new(AtomicU64::new(1));
+    let shared_room_id = Arc::new(AtomicU64::new(target.room_id));
+    spawn_bilibili_room_task_with_meta(target, tx, stop_rx, slot_gen, 1, shared_room_id)
+}
+
+pub(crate) fn spawn_bilibili_room_task_with_meta(
+    target: BilibiliRoomTarget,
+    tx: broadcast::Sender<LiveRoomEvent>,
     mut stop_rx: watch::Receiver<bool>,
+    slot_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    shared_room_id: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let client = reqwest::Client::builder()
@@ -552,28 +598,43 @@ pub fn spawn_bilibili_room_task(
         let mut backoff_secs = 2u64;
         let mut host_attempt = 0usize;
 
+        let is_active_gen = || slot_gen.load(Ordering::Acquire) == my_gen;
+        let emit_status = |room_id: u64, state: ConnectionState, message: Option<String>| {
+            if is_active_gen() {
+                let _ = tx.send(LiveRoomEvent::StatusChanged {
+                    slot_id: target.slot_id.clone(),
+                    room_id,
+                    state,
+                    message,
+                });
+            }
+        };
+
         loop {
-            if *stop_rx.borrow() {
+            if *stop_rx.borrow() || !is_active_gen() {
                 break;
             }
 
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: target.room_id,
-                state: ConnectionState::Connecting,
-                message: Some("正在获取直播间弹幕服务器...".into()),
-            });
+            emit_status(
+                target.room_id,
+                ConnectionState::Connecting,
+                Some("正在获取直播间弹幕服务器...".into()),
+            );
 
-            let info = match resolve_danmu_server(&client, &wbi, &target).await {
+            let resolve_res = tokio::select! {
+                res = resolve_danmu_server(&client, &wbi, &target) => res,
+                _ = stop_rx.changed() => break,
+            };
+
+            let info = match resolve_res {
                 Ok(i) => i,
                 Err(err) => {
                     tracing::warn!(room_id = target.room_id, %err, "Failed to resolve danmu server");
-                    let _ = tx.send(LiveRoomEvent::StatusChanged {
-                        slot_id: target.slot_id.clone(),
-                        room_id: target.room_id,
-                        state: ConnectionState::Reconnecting,
-                        message: Some(format!("连接失败，{backoff_secs}s 后重试: {err}")),
-                    });
+                    emit_status(
+                        target.room_id,
+                        ConnectionState::Reconnecting,
+                        Some(format!("连接失败，{backoff_secs}s 后重试: {err}")),
+                    );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         _ = stop_rx.changed() => break,
@@ -582,14 +643,20 @@ pub fn spawn_bilibili_room_task(
                     continue;
                 }
             };
+            shared_room_id.store(info.real_room_id, Ordering::Release);
 
             let ws_url = info.ws_urls[host_attempt % info.ws_urls.len()].clone();
             host_attempt = host_attempt.wrapping_add(1);
             let mut req = match ws_url.as_str().into_client_request() {
                 Ok(r) => r,
                 Err(e) => {
-                    tracing::error!(%e, "Invalid WS URL");
-                    break;
+                    tracing::warn!(%ws_url, %e, "Invalid WS URL in host_list; retrying next host");
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                        _ = stop_rx.changed() => break,
+                    }
+                    backoff_secs = (backoff_secs * 2).min(30);
+                    continue;
                 }
             };
             req.headers_mut()
@@ -597,16 +664,22 @@ pub fn spawn_bilibili_room_task(
             req.headers_mut()
                 .insert("Origin", "https://live.bilibili.com".parse().unwrap());
 
-            let ws_stream = match tokio_tungstenite::connect_async(req).await {
+            let conn_res = tokio::select! {
+                res = tokio_tungstenite::connect_async(req) => Some(res),
+                _ = stop_rx.changed() => None,
+            };
+            let Some(ws_res) = conn_res else {
+                break;
+            };
+            let ws_stream = match ws_res {
                 Ok((stream, _)) => stream,
                 Err(err) => {
                     tracing::warn!(room_id = info.real_room_id, %ws_url, %err, "WebSocket handshake failed");
-                    let _ = tx.send(LiveRoomEvent::StatusChanged {
-                        slot_id: target.slot_id.clone(),
-                        room_id: target.room_id,
-                        state: ConnectionState::Reconnecting,
-                        message: Some(format!("WSS 握手失败，{backoff_secs}s 后切换节点重试")),
-                    });
+                    emit_status(
+                        target.room_id,
+                        ConnectionState::Reconnecting,
+                        Some(format!("WSS 握手失败，{backoff_secs}s 后切换节点重试")),
+                    );
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                         _ = stop_rx.changed() => break,
@@ -632,6 +705,16 @@ pub fn spawn_bilibili_room_task(
                 .await
             {
                 tracing::warn!(%err, "Failed to send auth packet");
+                emit_status(
+                    info.real_room_id,
+                    ConnectionState::Reconnecting,
+                    Some(format!("发送鉴权包失败，{backoff_secs}s 后重试")),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                    _ = stop_rx.changed() => break,
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
                 continue;
             }
 
@@ -655,12 +738,11 @@ pub fn spawn_bilibili_room_task(
                 tokio::select! {
                     _ = stop_rx.changed() => {
                         let _ = write.close().await;
-                        let _ = tx.send(LiveRoomEvent::StatusChanged {
-                            slot_id: target.slot_id.clone(),
-                            room_id: target.room_id,
-                            state: ConnectionState::Disconnected,
-                            message: Some("已手动断开连接".into()),
-                        });
+                        emit_status(
+                            target.room_id,
+                            ConnectionState::Disconnected,
+                            Some("已手动断开连接".into()),
+                        );
                         return;
                     }
                     _ = hb_interval.tick() => {
@@ -681,6 +763,9 @@ pub fn spawn_bilibili_room_task(
                                 for pkt in decode_packets(&bin) {
                                     match pkt {
                                         DecodedPacket::JsonCommand(json) => {
+                                            if !is_active_gen() {
+                                                break;
+                                            }
                                             if let Some(ev) = parse_bilibili_command_with_anchor(
                                                 info.real_room_id,
                                                 info.anchor_uid,
@@ -696,15 +781,14 @@ pub fn spawn_bilibili_room_task(
                                                                 room_id,
                                                                 message,
                                                             });
-                                                            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                                                                slot_id: target.slot_id.clone(),
-                                                                room_id: info.real_room_id,
-                                                                state: ConnectionState::Connected,
-                                                                message: Some(format!(
+                                                            emit_status(
+                                                                info.real_room_id,
+                                                                ConnectionState::Connected,
+                                                                Some(format!(
                                                                     "已连接直播间 {}（未登录·昵称/UID已脱敏，建议扫码登录B站）",
                                                                     info.real_room_id
                                                                 )),
-                                                            });
+                                                            );
                                                         }
                                                     }
                                                     other => {
@@ -719,21 +803,19 @@ pub fn spawn_bilibili_room_task(
                                                     auth_confirmed = true;
                                                     backoff_secs = 2;
                                                     tracing::info!(room_id = info.real_room_id, %ws_url, is_logged_in = info.is_logged_in, "Bilibili WSS auth succeeded");
-                                                    let _ = tx.send(LiveRoomEvent::StatusChanged {
-                                                        slot_id: target.slot_id.clone(),
-                                                        room_id: info.real_room_id,
-                                                        state: ConnectionState::Connected,
-                                                        message: Some(connected_msg.clone()),
-                                                    });
+                                                    emit_status(
+                                                        info.real_room_id,
+                                                        ConnectionState::Connected,
+                                                        Some(connected_msg.clone()),
+                                                    );
                                                 }
                                             } else {
                                                 tracing::warn!(room_id = info.real_room_id, code, "Bilibili WSS auth rejected");
-                                                let _ = tx.send(LiveRoomEvent::StatusChanged {
-                                                    slot_id: target.slot_id.clone(),
-                                                    room_id: info.real_room_id,
-                                                    state: ConnectionState::Reconnecting,
-                                                    message: Some(format!("直播间鉴权失败 (code={code})，正在重试")),
-                                                });
+                                                emit_status(
+                                                    info.real_room_id,
+                                                    ConnectionState::Reconnecting,
+                                                    Some(format!("直播间鉴权失败 (code={code})，正在重试")),
+                                                );
                                                 auth_failed = true;
                                                 break;
                                             }
@@ -743,7 +825,7 @@ pub fn spawn_bilibili_room_task(
                                         }
                                     }
                                 }
-                                if auth_failed {
+                                if auth_failed || !is_active_gen() {
                                     break;
                                 }
                             }
@@ -764,15 +846,14 @@ pub fn spawn_bilibili_room_task(
                 }
             }
 
-            if *stop_rx.borrow() {
+            if *stop_rx.borrow() || !is_active_gen() {
                 break;
             }
-            let _ = tx.send(LiveRoomEvent::StatusChanged {
-                slot_id: target.slot_id.clone(),
-                room_id: target.room_id,
-                state: ConnectionState::Reconnecting,
-                message: Some(format!("连接断开，{backoff_secs}s 后自动重连")),
-            });
+            emit_status(
+                target.room_id,
+                ConnectionState::Reconnecting,
+                Some(format!("连接断开，{backoff_secs}s 后自动重连")),
+            );
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
                 _ = stop_rx.changed() => break,
@@ -780,12 +861,7 @@ pub fn spawn_bilibili_room_task(
             backoff_secs = (backoff_secs * 2).min(30);
         }
 
-        let _ = tx.send(LiveRoomEvent::StatusChanged {
-            slot_id: target.slot_id.clone(),
-            room_id: target.room_id,
-            state: ConnectionState::Disconnected,
-            message: None,
-        });
+        emit_status(target.room_id, ConnectionState::Disconnected, None);
     })
 }
 

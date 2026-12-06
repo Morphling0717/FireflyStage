@@ -52,7 +52,7 @@ impl SmtcController {
             match ev {
                 MediaControlEvent::Play => {
                     let st = eng_for_cb.snapshot().status;
-                    if st == PlayerStatus::Idle {
+                    if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
                         let e = Arc::clone(&eng_for_cb);
                         tauri::async_runtime::spawn(async move {
                             let _ = e.play_next().await;
@@ -64,7 +64,7 @@ impl SmtcController {
                 MediaControlEvent::Pause => eng_for_cb.pause(),
                 MediaControlEvent::Toggle => {
                     let st = eng_for_cb.snapshot().status;
-                    if st == PlayerStatus::Idle {
+                    if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
                         let e = Arc::clone(&eng_for_cb);
                         tauri::async_runtime::spawn(async move {
                             let _ = e.play_next().await;
@@ -123,12 +123,19 @@ impl SmtcController {
                             s.config.smtc_enabled,
                             status,
                             s.now_playing.as_ref(),
-                            true,
+                            false,
                         );
                     }
                     Ok(EngineEvent::NowPlayingChanged(np)) => {
                         let s = eng_for_loop.snapshot();
                         ctrl_for_loop.sync_state(s.config.smtc_enabled, s.status, np.as_ref(), true);
+                    }
+                    Ok(EngineEvent::VideoSeek { position_secs, .. }) => {
+                        let s = eng_for_loop.snapshot();
+                        if s.config.smtc_enabled {
+                            *ctrl_for_loop.last_progress_push.lock() = Instant::now();
+                            ctrl_for_loop.push_playback_only(s.status, position_secs);
+                        }
                     }
                     Ok(EngineEvent::ProgressTick { position_secs, .. }) => {
                         let should_push = {
@@ -156,7 +163,15 @@ impl SmtcController {
                             true,
                         );
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let s = eng_for_loop.snapshot();
+                        ctrl_for_loop.sync_state(
+                            s.config.smtc_enabled,
+                            s.status,
+                            s.now_playing.as_ref(),
+                            false,
+                        );
+                    }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}
                 }
@@ -187,6 +202,8 @@ impl SmtcController {
     ) {
         let mut ctrl = self.controls.lock();
         if !enabled {
+            *self.last_track_id.lock() = None;
+            let _ = ctrl.set_metadata(MediaMetadata::default());
             let _ = ctrl.set_playback(MediaPlayback::Stopped);
             return;
         }

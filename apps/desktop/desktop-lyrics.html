@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN" data-desktop-lyrics="true">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>萤幕 · 桌面悬浮提词窗</title>
+    <style>
+      :root, html, body, #desktop-lyrics-root {
+        margin: 0 !important;
+        padding: 0 !important;
+        width: 100%;
+        height: 100%;
+        background: transparent !important;
+        background-color: rgba(0, 0, 0, 0) !important;
+        background-image: none !important;
+        overflow: hidden;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="desktop-lyrics-root"></div>
+    <script type="module" src="/src/desktop-lyrics-main.tsx"></script>
+  </body>
+</html>

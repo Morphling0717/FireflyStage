@@ -2,11 +2,16 @@ mod commands;
 mod single_instance;
 mod smtc;
 
-use commands::AppState;
+use commands::{
+    current_desktop_lyrics_status, set_desktop_lyrics_click_through_state,
+    toggle_desktop_lyrics_window, AppState, DESKTOP_LYRICS_LABEL, DESKTOP_LYRICS_STATE_EVENT,
+};
 use firefly_core::event::EngineEvent;
 use firefly_core::logging::DailyLogWriter;
+use firefly_core::model::PlayerStatus;
 use firefly_core::FireflyEngine;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -70,6 +75,7 @@ pub fn run() {
 
             // Forward core EngineEvents directly to the Tauri frontend window
             let app_handle = app.handle().clone();
+            let ev_engine = Arc::clone(&engine);
             let mut ev_rx = engine.events.subscribe();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -82,22 +88,61 @@ pub fn run() {
                             }
                         }
                         Ok(ev) => {
-                            let _ = app_handle.emit("firefly://event", &ev);
+                            // Emit exclusively to `"main"` — `"desktop-lyrics"` consumes events directly
+                            // via local WebSocket `/ws` (same zero-stall transport as OBS, avoiding UI-thread
+                            // WebView2 ExecuteScript contention across windows!).
+                            let _ = app_handle.emit_to("main", "firefly://event", &ev);
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                skipped,
+                                "Tauri event forwarder lagged; pushing fresh Snapshot to resync main UI"
+                            );
+                            let fresh = EngineEvent::Snapshot(ev_engine.snapshot());
+                            let _ = app_handle.emit_to("main", "firefly://event", &fresh);
+                        }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     }
                 }
             });
 
+            let desktop_lyrics_click_through = Arc::new(AtomicBool::new(false));
+            let desktop_lyrics_lock = Arc::new(parking_lot::Mutex::new(()));
+
             // Setup native system tray for Windows/macOS streamers
             let show_i = MenuItem::with_id(app, "show", "打开萤幕 FireflyStage", true, None::<&str>)?;
+            let lyrics_i = MenuItem::with_id(
+                app,
+                "toggle_desktop_lyrics",
+                "显示 / 隐藏桌面提词窗",
+                true,
+                None::<&str>,
+            )?;
+            let unlock_lyrics_i = MenuItem::with_id(
+                app,
+                "unlock_desktop_lyrics",
+                "解锁提词窗鼠标穿透",
+                true,
+                None::<&str>,
+            )?;
             let pause_i = MenuItem::with_id(app, "toggle_pause", "播放 / 暂停", true, None::<&str>)?;
             let next_i = MenuItem::with_id(app, "play_next", "切下一首", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "退出程序", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_i, &pause_i, &next_i, &quit_i])?;
+            let tray_menu = Menu::with_items(
+                app,
+                &[
+                    &show_i,
+                    &lyrics_i,
+                    &unlock_lyrics_i,
+                    &pause_i,
+                    &next_i,
+                    &quit_i,
+                ],
+            )?;
 
             let tray_engine = Arc::clone(&engine);
+            let tray_click_through = Arc::clone(&desktop_lyrics_click_through);
+            let tray_lyrics_lock = Arc::clone(&desktop_lyrics_lock);
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&tray_menu)
                 .tooltip("萤幕 FireflyStage — 左键还原窗口 / 右键快捷控制")
@@ -124,7 +169,43 @@ pub fn run() {
                             let _ = w.set_focus();
                         }
                     }
-                    "toggle_pause" => tray_engine.toggle_pause(),
+                    "toggle_desktop_lyrics" => {
+                        let app_handle = app.clone();
+                        let ct = Arc::clone(&tray_click_through);
+                        let lock = Arc::clone(&tray_lyrics_lock);
+                        std::thread::spawn(move || {
+                            if let Err(err) = toggle_desktop_lyrics_window(&app_handle, &ct, &lock)
+                            {
+                                tracing::warn!(%err, "Tray toggle desktop-lyrics failed");
+                            }
+                        });
+                    }
+                    "unlock_desktop_lyrics" => {
+                        let app_handle = app.clone();
+                        let ct = Arc::clone(&tray_click_through);
+                        let lock = Arc::clone(&tray_lyrics_lock);
+                        std::thread::spawn(move || {
+                            if let Err(err) = set_desktop_lyrics_click_through_state(
+                                &app_handle,
+                                &ct,
+                                &lock,
+                                false,
+                            ) {
+                                tracing::warn!(%err, "Tray unlock desktop-lyrics failed");
+                            }
+                        });
+                    }
+                    "toggle_pause" => {
+                        let st = tray_engine.snapshot().status;
+                        if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
+                            let eng = Arc::clone(&tray_engine);
+                            tauri::async_runtime::spawn(async move {
+                                let _ = eng.play_next().await;
+                            });
+                        } else {
+                            tray_engine.toggle_pause();
+                        }
+                    }
                     "play_next" => {
                         let eng = Arc::clone(&tray_engine);
                         tauri::async_runtime::spawn(async move {
@@ -132,6 +213,9 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        if let Some(w) = app.get_webview_window(DESKTOP_LYRICS_LABEL) {
+                            let _ = w.destroy();
+                        }
                         tray_engine.prepare_shutdown();
                         app.exit(0);
                     }
@@ -156,16 +240,33 @@ pub fn run() {
                 app.manage(smtc_ctrl);
             }
 
-            app.manage(AppState { engine });
+            app.manage(AppState {
+                engine,
+                desktop_lyrics_click_through,
+                desktop_lyrics_lock,
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
+                if window.label() == DESKTOP_LYRICS_LABEL {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let status = current_desktop_lyrics_status(
+                        window.app_handle(),
+                        &state.desktop_lyrics_click_through,
+                    );
+                    let _ = window.app_handle().emit(DESKTOP_LYRICS_STATE_EVENT, status);
+                    return;
+                }
                 if state.engine.snapshot().config.close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {
+                    if let Some(w) = window.app_handle().get_webview_window(DESKTOP_LYRICS_LABEL) {
+                        let _ = w.destroy();
+                    }
                     state.engine.prepare_shutdown();
                 }
             }
@@ -235,7 +336,20 @@ pub fn run() {
             commands::import_backup,
             commands::open_logs_dir,
             commands::open_data_dir,
+            commands::toggle_desktop_lyrics,
+            commands::set_desktop_lyrics_click_through,
+            commands::get_desktop_lyrics_state,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running FireflyStage desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building FireflyStage desktop application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(w) = app_handle.get_webview_window(DESKTOP_LYRICS_LABEL) {
+                    let _ = w.destroy();
+                }
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    state.engine.prepare_shutdown();
+                }
+            }
+        });
 }

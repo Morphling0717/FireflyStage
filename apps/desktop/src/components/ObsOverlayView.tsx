@@ -1,10 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Disc3, Film, Music2, User } from "lucide-react";
+import { LyricStage } from "./LyricStage";
+import { ScaledStageBox } from "./ScaledStageBox";
+import { MiniSpectrumBars, SpectrumStage } from "./SpectrumStage";
+import { useCoverColors } from "../utils/coverColor";
+import { resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
 import {
   formatTime,
   getPriorityBadge,
   providerBadge,
   resolveLyricsWidget,
+  resolveSpectrumWidget,
   resolveVideoWidget,
   type DiangeConfig,
   type NowPlaying,
@@ -14,7 +20,7 @@ import {
   type QueueItem,
 } from "../types";
 
-export type ObsWidgetMode = "auto" | "all" | "board" | "video" | "lyrics";
+export type ObsWidgetMode = "auto" | "all" | "board" | "video" | "lyrics" | "spectrum";
 
 interface ObsOverlayViewProps {
   /** Which OBS widget surface to render (`board` / `video` / `lyrics` / `all` / `auto`) */
@@ -27,8 +33,17 @@ interface ObsOverlayViewProps {
   qiege?: QiegeConfig;
   volume: number;
   muted: boolean;
+  /** Smooth raised-cosine pause fade-out toggle & duration */
+  pauseFadeEnabled?: boolean;
+  pauseFadeMs?: number;
   /** Video playback speed multiplier (`0.5` .. `2.0`, default `1.0`) */
   videoPlaybackRate?: number;
+  /** Global lyric lead/lag fine-tuning offset in milliseconds */
+  lyricOffsetMs?: number;
+  /** Local backend HTTP/WS port (used by /ws/spectrum & /proxy/image inside Tauri preview) */
+  serverPort?: number;
+  /** Loop synthetic 60fps karaoke/spectrum preview clock in OverlayStudio demo mode */
+  demoClockLoop?: boolean;
   /** Monotonic seek command signal from host scrubber */
   videoSeekSignal?: { seq: number; trackId: string; secs: number } | null;
   /** True when mounted in real OBS Browser Source; false in Desktop preview */
@@ -169,7 +184,12 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   qiege,
   volume,
   muted,
+  pauseFadeEnabled = true,
+  pauseFadeMs = 450,
   videoPlaybackRate = 1,
+  lyricOffsetMs = 0,
+  serverPort = 29580,
+  demoClockLoop = false,
   videoSeekSignal = null,
   isLiveObs = false,
   audioEnabled = true,
@@ -177,59 +197,122 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   onVideoEnded,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const videoContainerRef = useRef<HTMLDivElement | null>(null);
+  const [videoHudScale, setVideoHudScale] = useState(1);
+  const fadeCtrlRef = useRef<VideoFadeController>(new VideoFadeController());
+  const prevStatusRef = useRef<PlayerStatus>(status);
+  const errorRetryTimerRef = useRef<number | null>(null);
   const lastReportRef = useRef<number>(0);
   const appliedInitialSeekRef = useRef<string | null>(null);
   const [videoRetry, setVideoRetry] = useState(0);
 
   const separateVideo = overlay.separate_video_source !== false;
-  const effectiveWidget: "all" | "board" | "video" | "lyrics" =
+  const effectiveWidget: "all" | "board" | "video" | "lyrics" | "spectrum" =
     widget === "auto" ? (separateVideo ? "board" : "all") : widget;
 
+  const resolvedProxyUrl = resolveMediaProxyUrl(nowPlaying?.proxy_url);
   const isVideoStage =
     Boolean(nowPlaying) &&
     nowPlaying?.effective_mode === "video_stage" &&
-    (Boolean(nowPlaying?.proxy_url) || !isLiveObs);
+    (Boolean(resolvedProxyUrl) || !isLiveObs);
 
   const shouldRenderVideoPlayer =
     effectiveWidget === "video" || (effectiveWidget === "all" && isVideoStage);
 
   const safeVideoRate = Math.max(0.5, Math.min(2.0, Number(videoPlaybackRate) || 1.0));
+  const effectivePauseFadeMs = pauseFadeEnabled
+    ? Math.max(0, Math.min(1500, Math.round(pauseFadeMs || 0)))
+    : 0;
 
-  // Reset retry counter whenever a fresh track or quality stream URL arrives
+  useEffect(() => {
+    return () => {
+      fadeCtrlRef.current.cancel();
+      if (errorRetryTimerRef.current) window.clearTimeout(errorRetryTimerRef.current);
+    };
+  }, []);
+
+  // Scale down video corner HUD proportionally when video frame is shrunk small so text/badges never overlap
+  useEffect(() => {
+    const box = videoContainerRef.current;
+    if (!box || !shouldRenderVideoPlayer) {
+      setVideoHudScale(1);
+      return;
+    }
+    const updateHudScale = () => {
+      const w = box.clientWidth;
+      const h = box.clientHeight;
+      if (w <= 0 || h <= 0) return;
+      const next = Math.min(1, Math.max(0.55, Math.min(w / 640, h / 360)));
+      const rounded = Math.round(next * 100) / 100;
+      setVideoHudScale((prev) => (Math.abs(prev - rounded) > 0.02 ? rounded : prev));
+    };
+    updateHudScale();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(updateHudScale);
+    ro.observe(box);
+    return () => ro.disconnect();
+  }, [shouldRenderVideoPlayer, isVideoStage]);
+
+  // Reset retry counter & fade controller whenever a fresh track or quality stream URL arrives
   useEffect(() => {
     setVideoRetry(0);
     appliedInitialSeekRef.current = null;
-  }, [nowPlaying?.item.id, nowPlaying?.proxy_url]);
+    fadeCtrlRef.current.cancel();
+    if (errorRetryTimerRef.current) {
+      window.clearTimeout(errorRetryTimerRef.current);
+      errorRetryTimerRef.current = null;
+    }
+  }, [nowPlaying?.item.id, resolvedProxyUrl]);
 
-  // Sync play/pause, volume & playbackRate to HTML5 <video> with autoplay fallback
+  // 1) Volume / mute / playbackRate sync (decoupled from play/pause fade!)
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !shouldRenderVideoPlayer || !isVideoStage || !nowPlaying?.proxy_url) return;
+    if (!el || !shouldRenderVideoPlayer || !isVideoStage || !resolvedProxyUrl) return;
     const wantMuted = muted || !audioEnabled;
-    el.volume = wantMuted ? 0 : Math.max(0, Math.min(1, volume));
-    el.muted = wantMuted;
+    const clampedVol = Math.max(0, Math.min(1, Number(volume) || 0));
+    fadeCtrlRef.current.setTargetVolume(el, clampedVol, wantMuted);
     if (Math.abs(el.playbackRate - safeVideoRate) > 0.01) {
       el.playbackRate = safeVideoRate;
     }
-    if (status === "paused") {
-      el.pause();
-    } else if (status === "playing") {
-      el.play().catch((err) => {
-        if (!el.muted && err && String(err.name) === "NotAllowedError") {
-          el.muted = true;
-          el.play().catch(() => {});
-        }
-      });
-    }
   }, [
-    status,
     volume,
     muted,
     audioEnabled,
     safeVideoRate,
     shouldRenderVideoPlayer,
     isVideoStage,
-    nowPlaying?.proxy_url,
+    resolvedProxyUrl,
+    videoRetry,
+  ]);
+
+  // 2) Play / Pause / Smooth Raised-Cosine Fade-Out & Resume Fade-In sync
+  useEffect(() => {
+    const el = videoRef.current;
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = status;
+    if (!el || !shouldRenderVideoPlayer || !isVideoStage || !resolvedProxyUrl) return;
+    const wantMuted = muted || !audioEnabled;
+    const clampedVol = Math.max(0, Math.min(1, Number(volume) || 0));
+    if (status === "paused") {
+      fadeCtrlRef.current.fadeOutAndPause(el, audioEnabled ? effectivePauseFadeMs : 0);
+    } else if (status === "playing") {
+      const isResuming = prevStatus === "paused" || fadeCtrlRef.current.isFadingOut();
+      fadeCtrlRef.current.playWithOptionalFadeIn(
+        el,
+        clampedVol,
+        wantMuted,
+        isResuming && audioEnabled ? effectivePauseFadeMs : 0,
+        true,
+      );
+    } else {
+      fadeCtrlRef.current.cancel();
+      el.pause();
+    }
+  }, [
+    status,
+    shouldRenderVideoPlayer,
+    isVideoStage,
+    resolvedProxyUrl,
     videoRetry,
   ]);
 
@@ -252,23 +335,49 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   }, [videoSeekSignal?.seq, nowPlaying?.item.id]);
 
   // OBS live video blank-frame / stall recovery watchdog:
-  // If OBS CEF fails to paint frames (`readyState < 2` or `videoWidth === 0` while playing) or hits an error,
-  // automatically remount & retry the local proxy stream (which fails over across Bilibili CDN mirrors!).
+  // Only retries on fatal error, blank decode (`videoWidth === 0`), or 2 consecutive stalled ticks
+  // (~7s without buffering/advancing), preventing false reloads on normal 1080p buffering or pause fades.
   useEffect(() => {
-    if (!isLiveObs || !shouldRenderVideoPlayer || !isVideoStage || !nowPlaying?.proxy_url || status !== "playing") {
+    if (
+      !isLiveObs ||
+      !shouldRenderVideoPlayer ||
+      !isVideoStage ||
+      !resolvedProxyUrl ||
+      status !== "playing"
+    ) {
       return;
     }
     if (videoRetry >= 4) return;
+    let lastTime = -1;
+    let stuckTicks = 0;
     const timer = window.setInterval(() => {
       const el = videoRef.current;
-      if (!el) return;
-      const broken = Boolean(el.error) || el.readyState < 2 || (el.currentTime > 0.8 && el.videoWidth === 0);
-      if (broken) {
+      if (!el || fadeCtrlRef.current.isFadingOut()) {
+        stuckTicks = 0;
+        return;
+      }
+      const fatalBroken =
+        Boolean(el.error) || (el.currentTime > 0.8 && el.videoWidth === 0);
+      if (fatalBroken) {
         setVideoRetry((n) => (n < 4 ? n + 1 : n));
+        return;
+      }
+      const notAdvancing =
+        el.readyState < 2 ||
+        (lastTime >= 0 && Math.abs(el.currentTime - lastTime) < 0.05 && !el.paused);
+      lastTime = el.currentTime;
+      if (notAdvancing) {
+        stuckTicks += 1;
+        if (stuckTicks >= 2) {
+          stuckTicks = 0;
+          setVideoRetry((n) => (n < 4 ? n + 1 : n));
+        }
+      } else {
+        stuckTicks = 0;
       }
     }, 3500);
     return () => window.clearInterval(timer);
-  }, [isLiveObs, shouldRenderVideoPlayer, isVideoStage, nowPlaying?.proxy_url, status, videoRetry]);
+  }, [isLiveObs, shouldRenderVideoPlayer, isVideoStage, resolvedProxyUrl, status, videoRetry]);
 
   // Board-specific visual settings (isolated from Video & Lyrics widgets)
   const theme = overlay.theme || "firefly";
@@ -289,6 +398,17 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   // Independent Video & Lyrics widget configs
   const videoCfg = resolveVideoWidget(overlay);
   const lyricsCfg = resolveLyricsWidget(overlay);
+  const spectrumCfg = resolveSpectrumWidget(overlay);
+
+  const coverAmbientEnabled = overlay.cover_ambient_glow !== false;
+  const needCoverPalette =
+    (effectiveWidget === "spectrum" && spectrumCfg.color_mode === "cover_auto") ||
+    ((effectiveWidget === "board" || effectiveWidget === "all") && coverAmbientEnabled);
+  const coverPalette = useCoverColors(
+    nowPlaying?.item.media.cover.url,
+    needCoverPalette,
+    serverPort,
+  );
 
   // Helper that actually applies a widget's own `fontScale` cleanly in px so scaling ALWAYS works!
   const scalePx = (basePx: number, factor: number) => `${Math.round(basePx * factor * 10) / 10}px`;
@@ -310,133 +430,46 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   const visibleQueue = queue.slice(0, overlay.max_visible_queue || 5);
 
   // =========================================================================
+  // 0. STANDALONE REAL-TIME AUDIO SPECTRUM OBS SOURCE (`?widget=spectrum`)
+  //    Default style: `mirror` (centered symmetric FFT bars via Drop-Oldest `/ws/spectrum`)
+  // =========================================================================
+  if (effectiveWidget === "spectrum") {
+    const sTheme = spectrumCfg.theme || "transparent";
+    const sSurface = getThemeSurface(sTheme, isLiveObs);
+    return (
+      <SpectrumStage
+        config={spectrumCfg}
+        isPlaying={status === "playing"}
+        coverPalette={coverPalette}
+        serverPort={serverPort}
+        isLiveObs={isLiveObs}
+        demoPreview={!isLiveObs && demoClockLoop}
+        surfaceClassName={sSurface}
+      />
+    );
+  }
+
+  // =========================================================================
   // 1. STANDALONE SCROLLING LYRICS OBS SOURCE (`?widget=lyrics`)
-  //    100% independent theme, colors, font scale, alignment, width & opacity!
+  //    Driven by 60fps LyricStage (5 effect presets + <ruby> furigana + roma + trans)!
   // =========================================================================
   if (effectiveWidget === "lyrics") {
     const lTheme = lyricsCfg.theme || "transparent";
-    const lAccent = lyricsCfg.accent_color || "#f5b95f";
-    const lText = lyricsCfg.text_color || "#ffffff";
-    const lWidth = Math.max(360, Math.min(1400, lyricsCfg.width ?? 780));
-    const lScale = Math.max(0.5, Math.min(2.0, lyricsCfg.scale ?? 1.0));
-    const lFontScale = Math.max(0.65, Math.min(2.4, lyricsCfg.font_scale ?? 1.2));
-    const lOpacity = Math.max(0.2, Math.min(1, lyricsCfg.opacity ?? 0.98));
-    const lRadius = `${lyricsCfg.corner_radius ?? 18}px`;
-    const lAnim = lyricsCfg.enable_animations !== false;
-    const lAlignCls =
-      lyricsCfg.align === "left"
-        ? "text-left"
-        : lyricsCfg.align === "right"
-        ? "text-right"
-        : "text-center";
-    const lFs = (basePx: number) => scalePx(basePx, lFontScale);
-    const lIsTransparent = lTheme === "transparent";
     const lSurface = getThemeSurface(lTheme, isLiveObs);
-    const lShadowCls = lIsTransparent ? "obs-lyric-shadow" : "";
     const lFontFamily = buildFontStack(lyricsCfg.font_family);
 
-    const lyricNow = nowPlaying?.lyric_now;
-    const prevLine = lyricsCfg.show_prev_next ? lyricNow?.prev?.[lyricNow.prev.length - 1]?.text || "" : "";
-    const curLine = lyricNow?.now?.text || "";
-    const transLine =
-      lyricsCfg.show_translation && curLine.trim() ? nowPlaying?.lyric_trans?.text || "" : "";
-    const nextLine = lyricsCfg.show_prev_next ? lyricNow?.next?.[0]?.text || "" : "";
-
-    if (!nowPlaying || (!curLine && !nextLine && !prevLine)) {
-      if (isLiveObs) {
-        // 100% pure transparent when no lyrics are playing!
-        return null;
-      }
-      return (
-        <div
-          className={`select-none ${lAlignCls} ${
-            lIsTransparent ? "px-4 py-2" : `relative overflow-hidden border px-6 py-4 ${lSurface}`
-          }`}
-          style={{
-            width: `${lWidth}px`,
-            maxWidth: "100%",
-            transform: `scale(${lScale})`,
-            transformOrigin: "top left",
-            opacity: lOpacity,
-            borderRadius: lIsTransparent ? undefined : lRadius,
-            background: lIsTransparent ? "transparent" : undefined,
-            fontFamily: lFontFamily,
-          }}
-        >
-          <div className={`${lShadowCls} font-semibold text-slate-300/80`} style={{ fontSize: lFs(24) }}>
-            等待歌曲歌词滚动中 ♪
-          </div>
-        </div>
-      );
-    }
-
     return (
-      <div
-        className={`relative select-none ${lAlignCls} ${
-          lIsTransparent ? "px-4 py-2" : `overflow-hidden border px-6 py-4 ${lSurface}`
-        }`}
-        style={{
-          width: `${lWidth}px`,
-          maxWidth: "100%",
-          transform: `scale(${lScale})`,
-          transformOrigin: "top left",
-          opacity: lOpacity,
-          borderRadius: lIsTransparent ? undefined : lRadius,
-          background: lIsTransparent ? "transparent" : undefined,
-          fontFamily: lFontFamily,
-        }}
-      >
-        {lTheme === "cyber" && (
-          <div className="cyber-scanlines pointer-events-none absolute inset-0 opacity-70" />
-        )}
-        {lTheme === "sakura" && lAnim && (
-          <span className="animate-petal pointer-events-none absolute right-8 top-2 h-2 w-3 rounded-full bg-pink-300/75" />
-        )}
-        {lTheme === "firefly" && lAnim && (
-          <span
-            className="animate-firefly pointer-events-none absolute right-6 top-3 h-1.5 w-1.5 rounded-full"
-            style={{ backgroundColor: lAccent }}
-          />
-        )}
-
-        {prevLine && (
-          <div
-            className={`relative ${lShadowCls} truncate font-medium opacity-60 transition-all duration-300`}
-            style={{ color: lText, fontSize: lFs(16), lineHeight: 1.45 }}
-          >
-            {prevLine}
-          </div>
-        )}
-        <div
-          key={`${nowPlaying.item.id}-${lyricNow?.index ?? 0}`}
-          className={`relative ${lShadowCls} mt-1 font-extrabold tracking-wide transition-all duration-300 ${
-            lAnim ? "animate-track-enter" : ""
-          }`}
-          style={{
-            color: lAccent,
-            fontSize: lFs(30),
-            lineHeight: 1.35,
-          }}
-        >
-          {curLine || "♪ 间奏中 ♪"}
-        </div>
-        {transLine && (
-          <div
-            className={`relative ${lShadowCls} mt-1 font-semibold opacity-95`}
-            style={{ color: lText, fontSize: lFs(19), lineHeight: 1.4 }}
-          >
-            {transLine}
-          </div>
-        )}
-        {nextLine && (
-          <div
-            className={`relative ${lShadowCls} mt-1.5 truncate font-medium opacity-70`}
-            style={{ color: lText, fontSize: lFs(16), lineHeight: 1.45 }}
-          >
-            {nextLine}
-          </div>
-        )}
-      </div>
+      <LyricStage
+        status={status}
+        nowPlaying={nowPlaying}
+        lyricsCfg={lyricsCfg}
+        lyricOffsetMs={lyricOffsetMs}
+        videoPlaybackRate={videoPlaybackRate}
+        isLiveObs={isLiveObs}
+        demoClockLoop={demoClockLoop}
+        fontFamily={lFontFamily}
+        surfaceClassName={lSurface}
+      />
     );
   }
 
@@ -464,10 +497,10 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
     const vIsMinimal = vTheme === "minimal";
     const vSurface = getThemeSurface(vTheme, isLiveObs);
     const vFontFamily = buildFontStack(isDedicatedVideo ? videoCfg.font_family : overlay.font_family);
-    const effectiveVideoSrc = nowPlaying?.proxy_url
+    const effectiveVideoSrc = resolvedProxyUrl
       ? videoRetry > 0
-        ? `${nowPlaying.proxy_url}?r=${videoRetry}`
-        : nowPlaying.proxy_url
+        ? `${resolvedProxyUrl}${resolvedProxyUrl.includes("?") ? "&" : "?"}r=${videoRetry}`
+        : resolvedProxyUrl
       : undefined;
 
     if (!isVideoStage || !nowPlaying) {
@@ -475,62 +508,55 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         // 100% pure transparent when no BV video is active!
         return null;
       }
+      const placeholderW = Math.min(vWidth, 720);
       return (
-        <div
-          className={`flex aspect-video max-w-full flex-col items-center justify-center ${
-            vIsMinimal ? "border border-dashed border-white/25 bg-black/75" : `border ${vSurface}`
-          }`}
-          style={{
-            width: `${Math.min(vWidth, 720)}px`,
-            borderRadius: vRadius,
-            opacity: vOpacity,
-            transform: `scale(${vScale})`,
-            transformOrigin: "top left",
-            fontFamily: vFontFamily,
-          }}
-        >
-          <Film className="h-12 w-12" style={{ color: vAccent }} />
-          <div className="mt-2 font-semibold text-slate-200" style={{ fontSize: vFs(16) }}>
-            独立 BV 视频舞台源（无视频播放时在 OBS 中 100% 透明隐藏）
+        <ScaledStageBox widthPx={placeholderW} scale={vScale} fitViewport={false}>
+          <div
+            className={`flex aspect-video flex-col items-center justify-center px-6 text-center ${
+              vIsMinimal ? "border border-dashed border-white/25 bg-black/75" : `border ${vSurface}`
+            }`}
+            style={{
+              width: `${placeholderW}px`,
+              borderRadius: vRadius,
+              opacity: vOpacity,
+              fontFamily: vFontFamily,
+            }}
+          >
+            <Film className="h-12 w-12" style={{ color: vAccent }} />
+            <div className="mt-2 font-semibold text-slate-200" style={{ fontSize: vFs(16) }}>
+              独立 BV 视频舞台源（无视频播放时在 OBS 中 100% 透明隐藏）
+            </div>
+            <div className="mt-1 text-slate-400" style={{ fontSize: vFs(12) }}>
+              主题、字体、字号、圆角与大小均与点歌板/歌词源完全独立调试
+            </div>
           </div>
-          <div className="mt-1 text-slate-400" style={{ fontSize: vFs(12) }}>
-            主题、字体、字号、圆角与大小均与点歌板/歌词源完全独立调试
-          </div>
-        </div>
+        </ScaledStageBox>
       );
     }
 
     const isFullscreen = (isDedicatedVideo && vFillCanvas && isLiveObs) || (!isDedicatedVideo && overlay.video_layout === "fullscreen");
     const isPip = !isDedicatedVideo && overlay.video_layout === "pip";
+    const vHudFs = (basePx: number) => scalePx(basePx, vFontScale * videoHudScale);
 
     // IMPORTANT for OBS CEF GPU stability: avoid CSS transform keyframes (`animate-track-enter`)
     // directly on a live OBS `<video>` container, which can cause blank/black compositing frames on some GPUs.
     const applyOuterAnim = vAnim && !(isLiveObs && isDedicatedVideo);
+    const fixedVideoWidth = isPip ? 480 : isDedicatedVideo ? vWidth : 760;
+    const useFluidWidth = isFullscreen || (isDedicatedVideo && vFillCanvas);
 
-    return (
+    const videoInner = (
       <div
         className={`relative select-none ${applyOuterAnim ? "animate-track-enter" : ""} ${
-          isFullscreen ? "h-full w-full" : isPip ? "w-[480px]" : "max-w-full"
+          isFullscreen ? "h-full w-full" : useFluidWidth ? "w-full" : ""
         }`}
-        style={
-          isFullscreen
-            ? { opacity: vOpacity, fontFamily: vFontFamily }
-            : isDedicatedVideo && vFillCanvas
-            ? {
-                width: "100%",
-                opacity: vOpacity,
-                fontFamily: vFontFamily,
-              }
-            : {
-                width: isDedicatedVideo ? `${vWidth}px` : "760px",
-                transform: `scale(${vScale})`,
-                transformOrigin: "top left",
-                opacity: vOpacity,
-                fontFamily: vFontFamily,
-              }
-        }
+        style={{
+          width: useFluidWidth ? "100%" : `${fixedVideoWidth}px`,
+          opacity: vOpacity,
+          fontFamily: vFontFamily,
+        }}
       >
         <div
+          ref={videoContainerRef}
           className={`relative overflow-hidden ${
             isFullscreen
               ? vIsMinimal
@@ -549,9 +575,9 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
           {effectiveVideoSrc ? (
             <video
               ref={videoRef}
-              key={`${nowPlaying.item.id}-${nowPlaying.proxy_url}-${videoRetry}`}
+              key={`${nowPlaying.item.id}-${resolvedProxyUrl}-${videoRetry}`}
               src={effectiveVideoSrc}
-              autoPlay
+              autoPlay={status === "playing"}
               playsInline
               preload="auto"
               muted={muted || !audioEnabled}
@@ -563,7 +589,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                 const v = e.currentTarget;
                 v.playbackRate = safeVideoRate;
                 const initSeek = nowPlaying.initial_seek_secs ?? 0;
-                const seekKey = `${nowPlaying.item.id}-${nowPlaying.proxy_url}-${videoRetry}`;
+                const seekKey = `${nowPlaying.item.id}-${resolvedProxyUrl}-${videoRetry}`;
                 if (initSeek > 0.8 && appliedInitialSeekRef.current !== seekKey) {
                   appliedInitialSeekRef.current = seekKey;
                   try {
@@ -581,7 +607,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                 if (Math.abs(v.playbackRate - safeVideoRate) > 0.01) {
                   v.playbackRate = safeVideoRate;
                 }
-                if (status !== "playing") return;
+                if (status !== "playing" || fadeCtrlRef.current.isFadingOut()) return;
                 if (v.paused) {
                   v.play().catch((err) => {
                     if (!v.muted && err && String(err.name) === "NotAllowedError") {
@@ -592,34 +618,39 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                 }
               }}
               onPlaying={(e) => {
+                if (fadeCtrlRef.current.isFadingOut()) return;
                 const v = e.currentTarget;
                 const wantMuted = muted || !audioEnabled;
                 if (!wantMuted && v.muted) {
                   v.muted = false;
-                  v.volume = Math.max(0, Math.min(1, volume));
+                  v.volume = Math.max(0, Math.min(1, Number(volume) || 0));
                 }
               }}
               onError={() => {
                 if (isLiveObs && videoRetry < 4) {
-                  window.setTimeout(() => {
+                  if (errorRetryTimerRef.current) window.clearTimeout(errorRetryTimerRef.current);
+                  errorRetryTimerRef.current = window.setTimeout(() => {
+                    errorRetryTimerRef.current = null;
                     setVideoRetry((n) => (n < 4 ? n + 1 : n));
                   }, 900);
                 }
               }}
               onTimeUpdate={(e) => {
-                if (!isLiveObs || !onVideoProgress) return;
+                if (!isLiveObs || !onVideoProgress || fadeCtrlRef.current.isFadingOut()) return;
+                if (status !== "playing") return;
                 const now = performance.now();
                 if (now - lastReportRef.current > 400) {
                   lastReportRef.current = now;
                   const v = e.currentTarget;
-                  onVideoProgress(
-                    nowPlaying.item.id,
-                    v.currentTime,
-                    v.duration || nowPlaying.duration_secs,
-                  );
+                  const safeDur =
+                    Number.isFinite(v.duration) && v.duration > 0
+                      ? v.duration
+                      : nowPlaying.duration_secs;
+                  onVideoProgress(nowPlaying.item.id, v.currentTime, safeDur);
                 }
               }}
               onEnded={() => {
+                if (fadeCtrlRef.current.isFadingOut()) return;
                 if (isLiveObs && onVideoEnded) {
                   onVideoEnded(nowPlaying.item.id);
                 }
@@ -639,26 +670,34 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
             </div>
           )}
 
-          {/* Video Corner HUD (independently styled & toggleable) */}
+          {/* Video Corner HUD (independently styled & responsively scaled when frame shrinks!) */}
           {vShowHud && (
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/88 via-black/48 to-transparent px-5 pb-3.5 pt-10">
-              <div className="flex items-end justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="mb-1 flex items-center gap-2">
+            <div
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/88 via-black/48 to-transparent"
+              style={{
+                paddingLeft: `${Math.round(20 * videoHudScale)}px`,
+                paddingRight: `${Math.round(20 * videoHudScale)}px`,
+                paddingBottom: `${Math.round(14 * videoHudScale)}px`,
+                paddingTop: `${Math.round(32 * videoHudScale)}px`,
+              }}
+            >
+              <div className="flex items-end justify-between gap-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="mb-1 flex flex-wrap items-center gap-1.5">
                     <span
-                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-semibold text-slate-950"
-                      style={{ backgroundColor: vAccent, fontSize: vFs(11) }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-semibold text-slate-950"
+                      style={{ backgroundColor: vAccent, fontSize: vHudFs(11) }}
                     >
-                      <Film className="h-3.5 w-3.5" />
+                      <Film className="h-3 w-3" />
                       BV 视频点播
                     </span>
                     {vShowRequester && (
                       <span
-                        className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-slate-100"
-                        style={{ fontSize: vFs(11) }}
+                        className="inline-flex max-w-[160px] items-center gap-1 truncate rounded-full bg-white/15 px-2 py-0.5 text-slate-100"
+                        style={{ fontSize: vHudFs(11) }}
                       >
-                        <User className="h-3.5 w-3.5 opacity-85" />
-                        {nowPlaying.item.requester.name}
+                        <User className="h-3 w-3 shrink-0 opacity-85" />
+                        <span className="truncate">{nowPlaying.item.requester.name}</span>
                       </span>
                     )}
                     {(() => {
@@ -669,30 +708,30 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                       if (!prioBadge) return null;
                       return (
                         <span
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 ${prioBadge.className}`}
-                          style={{ fontSize: vFs(11) }}
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 ${prioBadge.className}`}
+                          style={{ fontSize: vHudFs(11) }}
                         >
                           {prioBadge.shortLabel}
                         </span>
                       );
                     })()}
                   </div>
-                  <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: vFs(18) }}>
+                  <div className="truncate font-bold text-white drop-shadow" style={{ fontSize: vHudFs(18) }}>
                     {nowPlaying.item.media.title}
                   </div>
-                  <div className="truncate text-slate-300" style={{ fontSize: vFs(13) }}>
+                  <div className="truncate text-slate-300" style={{ fontSize: vHudFs(13) }}>
                     UP主：{nowPlaying.item.media.artist || "Bilibili"} · {nowPlaying.item.media.meta.identifier}
                   </div>
                 </div>
                 <div
                   className="shrink-0 font-mono tabular-nums text-slate-200"
-                  style={{ fontSize: vFs(13) }}
+                  style={{ fontSize: vHudFs(13) }}
                 >
                   {formatTime(nowPlaying.position_secs)} / {formatTime(nowPlaying.duration_secs)}
                 </div>
               </div>
               {vShowProgress && (
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/20">
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-white/20">
                   <div
                     className="h-full rounded-full transition-all duration-300"
                     style={{ width: `${pct}%`, backgroundColor: vAccent }}
@@ -712,13 +751,21 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
             <span className="shrink-0 font-semibold" style={{ color: accent }}>
               下一首
             </span>
-            <span className="truncate font-medium text-white">{visibleQueue[0].media.title}</span>
+            <span className="min-w-0 flex-1 truncate font-medium text-white">{visibleQueue[0].media.title}</span>
             <span className="ml-auto shrink-0 text-slate-400" style={{ fontSize: fs(12) }}>
               待播 {queue.length} 项
             </span>
           </div>
         )}
       </div>
+    );
+
+    return useFluidWidth ? (
+      videoInner
+    ) : (
+      <ScaledStageBox widthPx={fixedVideoWidth} scale={vScale} fitViewport={isLiveObs}>
+        {videoInner}
+      </ScaledStageBox>
     );
   }
 
@@ -729,24 +776,45 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   const showEmbeddedLyrics = overlay.show_lyrics && !lyricsSeparate;
 
   if (theme === "bar") {
-    const barWidth = Math.max(cardWidth, 720);
+    const barWidth = Math.max(cardWidth, 480);
     return (
-      <div
-        className="relative max-w-full select-none text-slate-100"
-        style={{
-          width: `${barWidth}px`,
-          transform: `scale(${overlay.scale || 1})`,
-          transformOrigin: "top left",
-          opacity: overlay.opacity ?? 0.92,
-          fontFamily: boardFontFamily,
-        }}
+      <ScaledStageBox
+        widthPx={barWidth}
+        scale={overlay.scale || 1}
+        fitViewport={isLiveObs}
       >
         <div
-          key={nowPlaying?.item.id ?? "idle"}
-          className={`relative overflow-hidden border px-4 py-3 ${animOn ? "animate-track-enter" : ""} ${themeSurface}`}
-          style={{ borderRadius: radius }}
+          className="relative select-none text-slate-100"
+          style={{
+            width: `${barWidth}px`,
+            opacity: overlay.opacity ?? 0.92,
+            fontFamily: boardFontFamily,
+          }}
         >
-          <div className="flex items-center gap-3.5">
+          <div
+            key={nowPlaying?.item.id ?? "idle"}
+            className={`relative overflow-hidden border px-4 pb-3.5 pt-3 transition-all duration-500 ${animOn ? "animate-track-enter" : ""} ${themeSurface}`}
+          style={{
+            borderRadius: radius,
+            boxShadow:
+              coverAmbientEnabled && coverPalette
+                ? `0 10px 34px -10px ${coverPalette.primary}45, inset 0 1px 0 rgba(255,255,255,0.08)`
+                : undefined,
+          }}
+        >
+          {coverAmbientEnabled && coverPalette && (
+            <>
+              <div
+                className="pointer-events-none absolute -left-10 -top-10 h-32 w-40 rounded-full opacity-25 blur-3xl transition-colors duration-700"
+                style={{ backgroundColor: coverPalette.primary }}
+              />
+              <div
+                className="pointer-events-none absolute -bottom-12 -right-10 h-32 w-40 rounded-full opacity-20 blur-3xl transition-colors duration-700"
+                style={{ backgroundColor: coverPalette.secondary }}
+              />
+            </>
+          )}
+          <div className="relative flex items-center gap-3.5">
             <div className="h-12 w-12 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-slate-900">
               {nowPlaying?.item.media.cover.url ? (
                 <img
@@ -762,11 +830,11 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               )}
             </div>
 
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1 overflow-hidden">
+              <div className="flex min-w-0 items-center gap-2">
                 {boardTitle && (
                   <span
-                    className="shrink-0 font-extrabold tracking-wide"
+                    className="max-w-[35%] shrink-0 truncate font-extrabold tracking-wide"
                     style={{ color: accent, fontSize: fs(16 * Math.min(1.4, titleFontScale)) }}
                   >
                     {boardTitle}
@@ -780,14 +848,16 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     {badge.label}
                   </span>
                 )}
-                <span className="truncate font-bold text-white" style={{ fontSize: fs(16) }}>
+                <span className="min-w-0 flex-1 truncate font-bold text-white" style={{ fontSize: fs(16) }}>
                   {nowPlaying ? nowPlaying.item.media.title : "等待弹幕点歌中..."}
                 </span>
-                <span className="truncate text-slate-400" style={{ fontSize: fs(13) }}>
-                  {nowPlaying?.item.media.artist ? `· ${nowPlaying.item.media.artist}` : ""}
-                </span>
+                {nowPlaying?.item.media.artist && (
+                  <span className="max-w-[28%] shrink-0 truncate text-slate-400" style={{ fontSize: fs(13) }}>
+                    · {nowPlaying.item.media.artist}
+                  </span>
+                )}
                 {overlay.show_requester && nowPlaying && (
-                  <span className="ml-auto shrink-0 text-slate-300" style={{ fontSize: fs(12) }}>
+                  <span className="ml-auto max-w-[110px] shrink-0 truncate text-slate-300" style={{ fontSize: fs(12) }}>
                     点播：{nowPlaying.item.requester.name}
                   </span>
                 )}
@@ -810,6 +880,17 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                 </div>
               ) : null}
             </div>
+
+            {status === "playing" && animOn && (
+              <div className="flex shrink-0 items-center">
+                <MiniSpectrumBars
+                  accent={coverAmbientEnabled && coverPalette ? coverPalette.primary : accent}
+                  isPlaying={status === "playing"}
+                  isLiveObs={isLiveObs}
+                  serverPort={serverPort}
+                />
+              </div>
+            )}
 
             {nowPlaying && (
               <div
@@ -848,6 +929,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
           )}
         </div>
       </div>
+      </ScaledStageBox>
     );
   }
 
@@ -855,20 +937,43 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   // 4. STANDARD SONG BOARD CARD (`?widget=board` / Firefly / Glass / Vinyl / Cyber / Sakura)
   // =========================================================================
   return (
+    <ScaledStageBox
+      widthPx={cardWidth}
+      scale={overlay.scale || 1}
+      fitViewport={isLiveObs}
+    >
     <div
-      className="relative max-w-full select-none text-slate-100"
+      className="relative select-none text-slate-100"
       style={{
         width: `${cardWidth}px`,
-        transform: `scale(${overlay.scale || 1})`,
-        transformOrigin: "top left",
         opacity: overlay.opacity ?? 0.92,
         fontFamily: boardFontFamily,
       }}
     >
       <div
         className={`relative overflow-hidden border p-5 transition-all duration-500 ${themeSurface}`}
-        style={{ borderRadius: radius }}
+        style={{
+          borderRadius: radius,
+          boxShadow:
+            coverAmbientEnabled && coverPalette
+              ? `0 12px 42px -12px ${coverPalette.primary}45, inset 0 1px 0 rgba(255,255,255,0.08)`
+              : undefined,
+        }}
       >
+        {/* Cover-extracted dynamic ambient color glow */}
+        {coverAmbientEnabled && coverPalette && (
+          <>
+            <div
+              className="pointer-events-none absolute -left-14 -top-14 h-48 w-48 rounded-full opacity-25 blur-3xl transition-colors duration-700"
+              style={{ backgroundColor: coverPalette.primary }}
+            />
+            <div
+              className="pointer-events-none absolute -bottom-16 -right-14 h-48 w-48 rounded-full opacity-20 blur-3xl transition-colors duration-700"
+              style={{ backgroundColor: coverPalette.secondary }}
+            />
+          </>
+        )}
+
         {/* Ambient firefly sparks (strictly clipped inside overflow-hidden card!) */}
         {theme === "firefly" && (
           <>
@@ -935,10 +1040,13 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               {boardTitle}
             </div>
             {status === "playing" && animOn && (
-              <div className="flex h-4 shrink-0 items-end gap-[3px]">
-                <span className="animate-eq-1 h-full w-[3.5px] origin-bottom rounded-full" style={{ backgroundColor: accent }} />
-                <span className="animate-eq-2 h-full w-[3.5px] origin-bottom rounded-full" style={{ backgroundColor: accent }} />
-                <span className="animate-eq-3 h-full w-[3.5px] origin-bottom rounded-full" style={{ backgroundColor: accent }} />
+              <div className="flex shrink-0 items-center">
+                <MiniSpectrumBars
+                  accent={coverAmbientEnabled && coverPalette ? coverPalette.primary : accent}
+                  isPlaying={status === "playing"}
+                  isLiveObs={isLiveObs}
+                  serverPort={serverPort}
+                />
               </div>
             )}
           </div>
@@ -973,8 +1081,8 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                 <>
                   <div className="pointer-events-none absolute left-1/2 top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border border-white/25 bg-[#121010]" />
                   <div
-                    className={`pointer-events-none absolute -right-1 -top-1 h-7 w-1 origin-top rounded-full bg-gradient-to-b from-amber-200 to-amber-500/60 transition-transform duration-500 ${
-                      status === "playing" ? "rotate-[28deg]" : "rotate-[6deg]"
+                    className={`pointer-events-none absolute right-0.5 top-0.5 h-6 w-1 origin-top rounded-full bg-gradient-to-b from-amber-200 to-amber-500/60 transition-transform duration-500 ${
+                      status === "playing" ? "rotate-[24deg]" : "rotate-[6deg]"
                     }`}
                   />
                 </>
@@ -1075,6 +1183,11 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
             >
               {nowPlaying.lyric_now.now.text || "♪ 间奏中 ♪"}
             </div>
+            {lyricsCfg.show_roma !== false && nowPlaying.lyric_now.now.text.trim() && nowPlaying.lyric_roma?.text && (
+              <div className="mt-0.5 truncate text-slate-300/80" style={{ fontSize: fs(12) }}>
+                {nowPlaying.lyric_roma.text}
+              </div>
+            )}
             {overlay.show_translation && nowPlaying.lyric_now.now.text.trim() && nowPlaying.lyric_trans?.text && (
               <div className="mt-1 text-slate-200/85" style={{ fontSize: fs(14) }}>
                 {nowPlaying.lyric_trans.text}
@@ -1092,14 +1205,14 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         {overlay.show_queue && (() => {
           const maxVisible = Math.max(1, overlay.max_visible_queue || 5);
           const shouldScrollQueue = queueAutoScroll && queue.length > maxVisible;
-          const estRowPx = Math.round(14 * fontScale * 1.45 + 24);
+          const estRowPx = Math.round(14 * fontScale * 1.55 + 26);
           const scrollViewportMaxH = Math.max(60, maxVisible * estRowPx);
           const scrollDurationSecs = Math.max(8, Math.round(queue.length * 2.6));
 
           const renderBoardQueueItem = (item: QueueItem, rankIdx: number, keyPrefix: string) => (
             <div
               key={`${keyPrefix}-${item.id}-${rankIdx}`}
-              className="mb-1.5 flex items-center gap-2.5 rounded-xl bg-white/[0.05] px-3 py-2"
+              className="flex items-center gap-2.5 rounded-xl bg-white/[0.05] px-3 py-2"
               style={{ fontSize: fs(14) }}
             >
               <span
@@ -1123,9 +1236,9 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                   </span>
                 );
               })()}
-              <span className="truncate font-medium text-white">{item.media.title}</span>
+              <span className="min-w-0 flex-1 truncate font-medium text-white">{item.media.title}</span>
               <span
-                className="ml-auto max-w-[120px] shrink-0 truncate text-slate-300/85"
+                className="ml-auto max-w-[110px] shrink-0 truncate text-slate-300/85"
                 style={{ fontSize: fs(12) }}
               >
                 {item.requester.name}
@@ -1157,16 +1270,16 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     className="firefly-queue-scroll-track"
                     style={{ animationDuration: `${scrollDurationSecs}s` }}
                   >
-                    <div>
+                    <div className="flex flex-col gap-1.5 pb-1.5">
                       {queue.map((item, idx) => renderBoardQueueItem(item, idx, "a"))}
                     </div>
-                    <div aria-hidden="true">
+                    <div className="flex flex-col gap-1.5 pb-1.5" aria-hidden="true">
                       {queue.map((item, idx) => renderBoardQueueItem(item, idx, "b"))}
                     </div>
                   </div>
                 </div>
               ) : (
-                <div>
+                <div className="flex flex-col gap-1.5">
                   {visibleQueue.map((item, idx) => renderBoardQueueItem(item, idx, "s"))}
                 </div>
               )}
@@ -1190,5 +1303,6 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         )}
       </div>
     </div>
+    </ScaledStageBox>
   );
 };

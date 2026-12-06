@@ -40,6 +40,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
 
   const [statuses, setStatuses] = useState<ProviderAuthStatus[]>([]);
   const [cookieInputs, setCookieInputs] = useState<Record<string, string>>({});
+  const [authActionError, setAuthActionError] = useState<string | null>(null);
   const [qrSession, setQrSession] = useState<QrLoginSession | null>(null);
   const [qrStatusMsg, setQrStatusMsg] = useState<string>("");
 
@@ -56,23 +57,32 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
     refreshAuth();
   }, []);
 
-  // Poll active QR session every 2.5s
+  // Poll active QR session every 2.5s (stops cleanly on success/expired/unmount and ignores stale responses)
   useEffect(() => {
     if (!qrSession) return;
     let active = true;
+    let inFlight = false;
     const timer = window.setInterval(async () => {
-      if (!active) return;
+      if (!active || inFlight) return;
+      inFlight = true;
       try {
         const res = await fireflyApi.qrLoginPoll(qrSession);
+        if (!active) return;
         setQrStatusMsg(res.message);
         if (res.status === "success") {
+          active = false;
+          window.clearInterval(timer);
           setQrSession(null);
           refreshAuth();
         } else if (res.status === "expired") {
-          setQrStatusMsg("二维码已过期，请关闭重新获取");
+          active = false;
+          window.clearInterval(timer);
+          setQrStatusMsg("二维码已过期，请关闭后重新获取");
         }
       } catch (e) {
-        setQrStatusMsg(String(e));
+        if (active) setQrStatusMsg(String(e));
+      } finally {
+        inFlight = false;
       }
     }, 2500);
     return () => {
@@ -110,55 +120,65 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
   const addAndConnectRoom = async () => {
     setRoomFormError(null);
     const id = `room_${Date.now().toString(36)}`;
-    if (roomMode === "direct") {
-      const rid = parseRoomIdInput(roomInput);
-      if (!rid) {
-        setRoomFormError("请输入有效的 B站纯数字房间号，或直接粘贴 live.bilibili.com/房间号 链接");
-        return;
+    try {
+      if (roomMode === "direct") {
+        const rid = parseRoomIdInput(roomInput);
+        if (!rid) {
+          setRoomFormError("请输入有效的 B站纯数字房间号，或直接粘贴 live.bilibili.com/房间号 链接");
+          return;
+        }
+        const profile: SavedRoomProfile = {
+          id,
+          label: roomLabel.trim() || `直播间 ${rid}`,
+          auto_connect: roomAutoConn,
+          target: {
+            kind: "bilibili_direct",
+            room_id: rid,
+            cookie_override: null,
+          },
+        };
+        await fireflyApi.connectRoomProfile(profile);
+        setRoomLabel("");
+        setRoomInput("");
+      } else {
+        const code = openCode.trim();
+        const rawAppId = openAppId.trim();
+        const appId = /^\d+$/.test(rawAppId) ? Number(rawAppId) : NaN;
+        if (!code || !Number.isSafeInteger(appId) || appId <= 0) {
+          setRoomFormError("请填写有效的主播身份码（code）和纯数字项目 App ID（安全整数范围内）");
+          return;
+        }
+        const profile: SavedRoomProfile = {
+          id,
+          label: roomLabel.trim() || `OpenBLive (${code.slice(0, 6)}…)`,
+          auto_connect: roomAutoConn,
+          target: {
+            kind: "bilibili_open_live",
+            auth_code: code,
+            app_id: appId,
+            access_key_id: openAk.trim(),
+            access_key_secret: openSk.trim(),
+            endpoint: openEndpoint.trim() || null,
+          },
+        };
+        await fireflyApi.connectRoomProfile(profile);
+        setRoomLabel("");
+        setOpenCode("");
       }
-      const profile: SavedRoomProfile = {
-        id,
-        label: roomLabel.trim() || `直播间 ${rid}`,
-        auto_connect: roomAutoConn,
-        target: {
-          kind: "bilibili_direct",
-          room_id: rid,
-          cookie_override: null,
-        },
-      };
-      await fireflyApi.connectRoomProfile(profile);
-      setRoomLabel("");
-      setRoomInput("");
-    } else {
-      const code = openCode.trim();
-      const appId = Number(openAppId.trim());
-      if (!code || !Number.isFinite(appId) || appId <= 0) {
-        setRoomFormError("请填写有效的主播身份码（code）和纯数字项目 App ID");
-        return;
-      }
-      const profile: SavedRoomProfile = {
-        id,
-        label: roomLabel.trim() || `OpenBLive (${code.slice(0, 6)}…)`,
-        auto_connect: roomAutoConn,
-        target: {
-          kind: "bilibili_open_live",
-          auth_code: code,
-          app_id: appId,
-          access_key_id: openAk.trim(),
-          access_key_secret: openSk.trim(),
-          endpoint: openEndpoint.trim() || null,
-        },
-      };
-      await fireflyApi.connectRoomProfile(profile);
-      setRoomLabel("");
-      setOpenCode("");
+    } catch (e) {
+      setRoomFormError(`连接直播间失败：${String(e)}`);
     }
   };
 
   const reconnectProfile = async (slotId: string) => {
     const saved = snapshot.config.saved_rooms?.find((r) => r.id === slotId);
     if (saved) {
-      await fireflyApi.connectRoomProfile(saved);
+      try {
+        setRoomFormError(null);
+        await fireflyApi.connectRoomProfile(saved);
+      } catch (e) {
+        setRoomFormError(`重连失败：${String(e)}`);
+      }
     }
   };
 
@@ -182,7 +202,8 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
   const connectedCount = rooms.filter((r) => r.state === "connected").length;
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       {/* Multi-Room & OpenBLive Manager Card */}
       <div className="glass-panel rounded-3xl p-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -260,14 +281,14 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                 }}
                 onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
                 placeholder="输入 B站直播间号或粘贴 live.bilibili.com 链接"
-                className="w-72 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
+                className="w-full rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45 sm:w-72"
               />
               <input
                 value={roomLabel}
                 onChange={(e) => setRoomLabel(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && addAndConnectRoom()}
                 placeholder="备注名称（可选，如 主直播间 / 联动房）"
-                className="w-56 rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45"
+                className="w-full rounded-2xl border border-white/10 bg-black/35 px-4 py-2.5 text-sm text-white outline-none focus:border-amber-300/45 sm:w-56"
               />
               <button
                 onClick={addAndConnectRoom}
@@ -333,7 +354,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                 value={openEndpoint}
                 onChange={(e) => setOpenEndpoint(e.target.value)}
                 placeholder="自定义 API 网关（可选，默认 https://live-open.biliapi.com）"
-                className="min-w-[260px] flex-1 rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 text-xs text-white outline-none focus:border-sky-400/50"
+                className="min-w-[200px] flex-1 rounded-xl border border-white/10 bg-black/40 px-3.5 py-2 text-xs text-white outline-none focus:border-sky-400/50"
               />
               <input
                 value={roomLabel}
@@ -348,6 +369,11 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                 <Shield className="h-3.5 w-3.5" /> 启动 OpenBLive 官方长连
               </button>
             </div>
+            {roomFormError && (
+              <div className="rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-200">
+                {roomFormError}
+              </div>
+            )}
           </div>
         )}
 
@@ -441,7 +467,13 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
           </button>
         </div>
 
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        {authActionError && (
+          <div className="mb-3 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3 py-2 text-xs text-rose-200">
+            {authActionError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {statuses
             .filter((s) => s.supports_qr_login || s.supports_cookie)
             .map((st) => {
@@ -485,8 +517,13 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                       {st.logged_in && (
                         <button
                           onClick={async () => {
-                            await fireflyApi.logoutProvider(st.provider);
-                            refreshAuth();
+                            try {
+                              setAuthActionError(null);
+                              await fireflyApi.logoutProvider(st.provider);
+                              refreshAuth();
+                            } catch (e) {
+                              setAuthActionError(`退出登录失败：${String(e)}`);
+                            }
                           }}
                           className="rounded-xl border border-white/10 bg-white/5 p-1.5 text-slate-400 hover:text-rose-300"
                           title="退出登录"
@@ -498,7 +535,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                   </div>
 
                   {st.supports_cookie && (
-                    <div className="mt-3 flex gap-2">
+                    <div className="mt-3 flex flex-wrap gap-2 sm:flex-nowrap">
                       <input
                         type="password"
                         value={cookieInputs[st.provider] ?? ""}
@@ -524,9 +561,14 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                         onClick={async () => {
                           const c = (cookieInputs[st.provider] ?? "").trim();
                           if (!c) return;
-                          await fireflyApi.setProviderCookie(st.provider, c);
-                          setCookieInputs((prev) => ({ ...prev, [st.provider]: "" }));
-                          refreshAuth();
+                          try {
+                            setAuthActionError(null);
+                            await fireflyApi.setProviderCookie(st.provider, c);
+                            setCookieInputs((prev) => ({ ...prev, [st.provider]: "" }));
+                            refreshAuth();
+                          } catch (e) {
+                            setAuthActionError(`保存 Cookie 失败：${String(e)}`);
+                          }
                         }}
                         className="inline-flex items-center gap-1 rounded-xl border border-white/10 bg-white/10 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/15"
                       >
@@ -567,6 +609,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 };

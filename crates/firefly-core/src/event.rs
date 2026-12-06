@@ -6,6 +6,10 @@ use firefly_miaosic::{LyricContext, LyricLine};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+fn default_playback_rate() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum EngineEvent {
@@ -17,6 +21,14 @@ pub enum EngineEvent {
         duration_secs: f64,
         lyric_now: Option<LyricContext>,
         lyric_trans: Option<LyricLine>,
+        #[serde(default)]
+        lyric_roma: Option<LyricLine>,
+        #[serde(default)]
+        server_ts_ms: i64,
+        #[serde(default)]
+        is_paused: bool,
+        #[serde(default = "default_playback_rate")]
+        playback_rate: f32,
     },
     QueueUpdated(Vec<QueueItem>),
     DanmakuReceived(DanmakuMessage),

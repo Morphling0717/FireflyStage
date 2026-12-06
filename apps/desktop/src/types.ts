@@ -214,9 +214,24 @@ export interface MediaInfo {
   meta: MediaMeta;
 }
 
+export interface LyricWord {
+  start: number;
+  duration: number;
+  text: string;
+}
+
+export interface FuriganaSegment {
+  text: string;
+  ruby?: string | null;
+}
+
 export interface LyricLine {
   time: number;
+  end_time?: number | null;
   text: string;
+  words?: LyricWord[];
+  roma_words?: LyricWord[];
+  furigana?: FuriganaSegment[];
 }
 
 export interface Lyrics {
@@ -284,6 +299,7 @@ export interface NowPlaying {
   proxy_url?: string | null;
   duration_secs: number;
   position_secs: number;
+  position_at_ms?: number;
   video_quality_label?: string | null;
   initial_seek_secs?: number;
   measured_lufs?: number | null;
@@ -291,6 +307,7 @@ export interface NowPlaying {
   lyrics: Lyrics[];
   lyric_now?: LyricContext | null;
   lyric_trans?: LyricLine | null;
+  lyric_roma?: LyricLine | null;
 }
 
 export interface SourceRule {
@@ -365,6 +382,13 @@ export interface VideoWidgetConfig {
   font_family?: string;
 }
 
+export type LyricEffectStyle =
+  | "karaoke_sweep"
+  | "spring_glow"
+  | "apple_depth"
+  | "neon_stroke"
+  | "clean_broadcast";
+
 export interface LyricsWidgetConfig {
   theme: "transparent" | "pill" | "firefly" | "glass" | "vinyl" | "cyber" | "sakura" | string;
   accent_color: string;
@@ -379,6 +403,39 @@ export interface LyricsWidgetConfig {
   show_translation: boolean;
   enable_animations: boolean;
   font_family?: string;
+  effect_style?: LyricEffectStyle | string;
+  show_roma?: boolean;
+  show_furigana?: boolean;
+  stroke_width?: number;
+  active_glow?: boolean;
+}
+
+export type SpectrumStyle = "mirror" | "bars" | "wave" | "ring";
+export type SpectrumColorMode = "accent" | "cover_auto" | "rainbow";
+
+export interface SpectrumWidgetConfig {
+  style: SpectrumStyle | string;
+  theme: "transparent" | "firefly" | "glass" | "cyber" | "sakura" | string;
+  width: number;
+  height: number;
+  bar_count: number;
+  color_mode: SpectrumColorMode | string;
+  accent_color: string;
+  secondary_color: string;
+  opacity: number;
+  scale: number;
+  sensitivity: number;
+  glow: boolean;
+  corner_radius: number;
+}
+
+export interface SpectrumFrame {
+  ts_ms: number;
+  bands: number[];
+  rms: number;
+  peak_l: number;
+  peak_r: number;
+  active: boolean;
 }
 
 export interface OverlayConfig {
@@ -409,6 +466,8 @@ export interface OverlayConfig {
   lyrics_width?: number;
   video?: VideoWidgetConfig;
   lyrics?: LyricsWidgetConfig;
+  spectrum?: SpectrumWidgetConfig;
+  cover_ambient_glow?: boolean;
 }
 
 export const DEFAULT_VIDEO_WIDGET: VideoWidgetConfig = {
@@ -441,6 +500,27 @@ export const DEFAULT_LYRICS_WIDGET: LyricsWidgetConfig = {
   show_translation: true,
   enable_animations: true,
   font_family: "",
+  effect_style: "karaoke_sweep",
+  show_roma: true,
+  show_furigana: true,
+  stroke_width: 2,
+  active_glow: true,
+};
+
+export const DEFAULT_SPECTRUM_WIDGET: SpectrumWidgetConfig = {
+  style: "mirror",
+  theme: "transparent",
+  width: 760,
+  height: 120,
+  bar_count: 32,
+  color_mode: "accent",
+  accent_color: "#f5b95f",
+  secondary_color: "#38bdf8",
+  opacity: 0.95,
+  scale: 1.0,
+  sensitivity: 1.0,
+  glow: true,
+  corner_radius: 16,
 };
 
 export function resolveVideoWidget(overlay: OverlayConfig): VideoWidgetConfig {
@@ -455,6 +535,13 @@ export function resolveLyricsWidget(overlay: OverlayConfig): LyricsWidgetConfig 
     ...DEFAULT_LYRICS_WIDGET,
     width: overlay.lyrics?.width ?? overlay.lyrics_width ?? DEFAULT_LYRICS_WIDGET.width,
     ...(overlay.lyrics ?? {}),
+  };
+}
+
+export function resolveSpectrumWidget(overlay: OverlayConfig): SpectrumWidgetConfig {
+  return {
+    ...DEFAULT_SPECTRUM_WIDGET,
+    ...(overlay.spectrum ?? {}),
   };
 }
 
@@ -500,6 +587,8 @@ export interface AppConfig {
   auto_connect_room: boolean;
   volume: number;
   muted: boolean;
+  pause_fade_enabled?: boolean;
+  pause_fade_ms?: number;
   audio_output_device?: string | null;
   play_order_mode: PlayOrderMode;
   active_playlist_id: string;
@@ -519,6 +608,9 @@ export interface AppConfig {
   auto_check_updates: boolean;
   close_to_tray?: boolean;
   preserve_queue_on_exit?: boolean;
+  auto_enrich_lyrics?: boolean;
+  upgrade_lrc_to_karaoke?: boolean;
+  lyric_offset_ms?: number;
   privileged_uids?: string[];
   privilege_notice_acknowledged?: boolean;
   diange: DiangeConfig;
@@ -582,6 +674,11 @@ export interface QrLoginPollResult {
   nickname?: string | null;
 }
 
+export interface DesktopLyricsStatus {
+  visible: boolean;
+  click_through: boolean;
+}
+
 export interface FireflyBackupBundle {
   format_version: number;
   app_version: string;
@@ -602,6 +699,10 @@ export type EngineEvent =
         duration_secs: number;
         lyric_now?: LyricContext | null;
         lyric_trans?: LyricLine | null;
+        lyric_roma?: LyricLine | null;
+        server_ts_ms?: number;
+        is_paused?: boolean;
+        playback_rate?: number;
       };
     }
   | { event: "queue_updated"; data: QueueItem[] }

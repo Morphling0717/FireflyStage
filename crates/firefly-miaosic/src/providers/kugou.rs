@@ -1,7 +1,7 @@
 use crate::error::{MiaosicError, Result};
 use crate::lyric::{
-    detect_lyric_lang, is_metadata_credit_line, parse_lrc_auto_lang, sanitize_translation_text,
-    LyricLine, Lyrics,
+    detect_lyric_lang_from_lines, parse_lrc_auto_lang, sanitize_translation_text,
+    validate_roma_words, LyricLine, LyricWord, Lyrics,
 };
 use crate::{
     MediaInfo, MediaKind, MediaMeta, MediaProvider, MediaUrl, Picture, Playlist,
@@ -93,13 +93,26 @@ fn krc_line_regex() -> &'static Regex {
 
 fn krc_word_tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"<-?\d+,-?\d+(?:,-?\d+)?>").expect("valid krc word regex"))
+    RE.get_or_init(|| Regex::new(r"<(-?\d+),(-?\d+),-?\d+>").expect("valid krc word regex"))
+}
+
+fn krc_offset_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\[offset\s*:\s*([+-]?\d+)\s*\]").expect("valid krc offset regex"))
+}
+
+fn krc_word_strip_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"<-?\d+,-?\d+(?:,-?\d+)?>").expect("valid krc word strip regex"))
 }
 
 fn krc_language_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"(?i)\[language:([^\]]+)\]").expect("valid krc lang regex"))
 }
+
+/// Base64 payload cap for KRC `[language:...]` header (512 KiB) to prevent OOM on corrupt/malicious files.
+const MAX_KRC_LANG_B64_BYTES: usize = 512 * 1024;
 
 /// Decrypt Kugou KRC binary format (`krc1` magic + 16-byte XOR key + zlib deflate).
 pub fn decode_krc_bytes(raw: &[u8]) -> Option<String> {
@@ -111,34 +124,67 @@ pub fn decode_krc_bytes(raw: &[u8]) -> Option<String> {
         .enumerate()
         .map(|(i, &b)| b ^ KUGOU_KRC_KEY[i % KUGOU_KRC_KEY.len()])
         .collect();
-    let mut decoder = ZlibDecoder::new(xored.as_slice());
-    let mut out = String::new();
-    decoder.read_to_string(&mut out).ok()?;
-    Some(out)
+    const MAX_KRC_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
+    let decoder = ZlibDecoder::new(xored.as_slice());
+    let mut raw_out = Vec::new();
+    decoder
+        .take(MAX_KRC_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut raw_out)
+        .ok()?;
+    if (raw_out.len() as u64) > MAX_KRC_DECOMPRESSED_BYTES {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw_out).into_owned())
 }
 
-/// Parse decrypted Kugou KRC lyrics into aligned original + Chinese translation tracks.
+/// Parse decrypted Kugou KRC lyrics into aligned original (word-timed karaoke), Chinese translation (`type == 1`),
+/// and word-level romanization (`type == 0`) tracks.
+///
+/// INVARIANT: `timed_idx` increments on EVERY matched `[start,dur]` line BEFORE any skip/filter
+/// so `[language:]` tracks (`type == 1` and `type == 0`) never drift out of alignment.
 pub fn parse_krc_lyrics(krc_text: &str) -> Vec<Lyrics> {
     let cleaned = krc_text.trim_start_matches('\u{FEFF}');
     let mut trans_rows: Vec<String> = Vec::new();
+    let mut roma_rows: Vec<Vec<String>> = Vec::new();
+
     if let Some(cap) = krc_language_regex().captures(cleaned) {
         if let Some(b64) = cap.get(1).map(|m| m.as_str().trim()) {
-            if let Ok(bytes) = BASE64.decode(b64) {
-                if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if let Some(arr) = json["content"].as_array() {
-                        if let Some(entry) = arr.iter().find(|e| e["type"].as_i64() == Some(1)) {
-                            if let Some(rows) = entry["lyricContent"].as_array() {
-                                for row in rows {
-                                    let joined = row
-                                        .as_array()
-                                        .map(|parts| {
-                                            parts
-                                                .iter()
-                                                .filter_map(|p| p.as_str())
-                                                .collect::<String>()
-                                        })
-                                        .unwrap_or_default();
-                                    trans_rows.push(joined);
+            if b64.len() <= MAX_KRC_LANG_B64_BYTES {
+                if let Ok(bytes) = BASE64.decode(b64) {
+                    if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(arr) = json["content"].as_array() {
+                            if let Some(entry) = arr.iter().find(|e| e["type"].as_i64() == Some(1))
+                            {
+                                if let Some(rows) = entry["lyricContent"].as_array() {
+                                    for row in rows {
+                                        let joined = row
+                                            .as_array()
+                                            .map(|parts| {
+                                                parts
+                                                    .iter()
+                                                    .filter_map(|p| p.as_str())
+                                                    .collect::<String>()
+                                            })
+                                            .unwrap_or_default();
+                                        trans_rows.push(joined);
+                                    }
+                                }
+                            }
+                            if let Some(entry) = arr.iter().find(|e| e["type"].as_i64() == Some(0))
+                            {
+                                if let Some(rows) = entry["lyricContent"].as_array() {
+                                    for row in rows {
+                                        let frags: Vec<String> = row
+                                            .as_array()
+                                            .map(|parts| {
+                                                parts
+                                                    .iter()
+                                                    .filter_map(|p| p.as_str().map(String::from))
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        roma_rows.push(frags);
+                                    }
                                 }
                             }
                         }
@@ -150,8 +196,17 @@ pub fn parse_krc_lyrics(krc_text: &str) -> Vec<Lyrics> {
 
     let line_re = krc_line_regex();
     let word_re = krc_word_tag_regex();
+    let strip_re = krc_word_strip_regex();
+    // Optional KRC [offset:±ms] header (positive offset shifts lyrics earlier per LRC/KRC convention)
+    let offset_secs: f64 = krc_offset_regex()
+        .captures(cleaned)
+        .and_then(|c| c.get(1)?.as_str().parse::<f64>().ok())
+        .filter(|ms| ms.is_finite())
+        .map(|ms| (-ms / 1000.0).clamp(-3600.0, 3600.0))
+        .unwrap_or(0.0);
     let mut primary_lines = Vec::new();
     let mut trans_lines = Vec::new();
+    let mut roma_lines = Vec::new();
     let mut timed_idx = 0usize;
 
     for raw_line in cleaned.lines() {
@@ -159,38 +214,148 @@ pub fn parse_krc_lyrics(krc_text: &str) -> Vec<Lyrics> {
         let Some(cap) = line_re.captures(trimmed) else {
             continue;
         };
+        // CRITICAL: Every `[start,dur]` line occupies a slot in `[language:]` `lyricContent`,
+        // even if the line has 0 words or empty text. Always claim `cur_idx` BEFORE any skip!
+        let cur_idx = timed_idx;
+        timed_idx += 1;
+
         let start_ms: u64 = cap
             .get(1)
             .and_then(|m| m.as_str().parse().ok())
             .unwrap_or(0);
-        let time = (start_ms as f64) / 1000.0;
+        let dur_ms: u64 = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let time = ((start_ms as f64) / 1000.0 + offset_secs).max(0.0);
         let body = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
-        let orig_text = word_re.replace_all(body, "").trim().to_string();
+
+        // Parse KRC word tags `<rel_offset_ms,dur_ms,0>text` (offset is RELATIVE to line start!)
+        // Preserve per-tag index alignment with `roma_rows` even if an intermediate tag has empty text.
+        let mut words = Vec::new();
+        let mut word_tag_indices = Vec::new();
+        let mut joined_words = String::new();
+        let matches: Vec<_> = word_re.captures_iter(body).collect();
+        for (idx, wcap) in matches.iter().enumerate() {
+            let m0 = wcap.get(0).unwrap();
+            let next_start = matches
+                .get(idx + 1)
+                .map(|nc| nc.get(0).unwrap().start())
+                .unwrap_or(body.len());
+            let seg = &body[m0.end()..next_start];
+            if seg.is_empty() {
+                continue;
+            }
+            let off_ms: i64 = wcap
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let w_dur_ms: i64 = wcap
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            let word_start_ms = (start_ms as i128).saturating_add(off_ms as i128).max(0) as f64;
+            let word_dur_secs = (w_dur_ms.max(0) as f64) / 1000.0;
+            joined_words.push_str(seg);
+            word_tag_indices.push(idx);
+            words.push(LyricWord {
+                start: (word_start_ms / 1000.0 + offset_secs).max(0.0),
+                duration: word_dur_secs,
+                text: seg.to_string(),
+            });
+        }
+
+        let orig_text = if !joined_words.is_empty() {
+            joined_words.trim().to_string()
+        } else {
+            strip_re.replace_all(body, "").trim().to_string()
+        };
+
+        if orig_text.is_empty() && words.is_empty() {
+            continue;
+        }
+
+        let end_time = if dur_ms > 0 {
+            Some((((start_ms.saturating_add(dur_ms)) as f64) / 1000.0 + offset_secs).max(time))
+        } else {
+            words.last().map(|w| w.start + w.duration)
+        };
+
+        // Build word-level roma when type=0 fragment count matches either non-empty words or total tags
+        let mut line_roma_words = Vec::new();
+        if let Some(frags) = roma_rows.get(cur_idx) {
+            let roma_joined = frags.concat();
+            let roma_trimmed = roma_joined.trim();
+            if !words.is_empty() && frags.len() == words.len() {
+                let paired: Vec<LyricWord> = words
+                    .iter()
+                    .zip(frags.iter())
+                    .map(|(w, frag)| LyricWord {
+                        start: w.start,
+                        duration: w.duration,
+                        text: frag.clone(),
+                    })
+                    .collect();
+                line_roma_words = validate_roma_words(paired);
+            } else if !words.is_empty() && frags.len() == matches.len() {
+                let paired: Vec<LyricWord> = words
+                    .iter()
+                    .zip(word_tag_indices.iter())
+                    .filter_map(|(w, &ti)| {
+                        frags.get(ti).map(|frag| LyricWord {
+                            start: w.start,
+                            duration: w.duration,
+                            text: frag.clone(),
+                        })
+                    })
+                    .collect();
+                line_roma_words = validate_roma_words(paired);
+            }
+            if !roma_trimmed.is_empty() && !sanitize_translation_text(roma_trimmed).is_empty() {
+                roma_lines.push(LyricLine {
+                    time,
+                    end_time,
+                    text: roma_trimmed.to_string(),
+                    words: line_roma_words.clone(),
+                    roma_words: line_roma_words.clone(),
+                    furigana: Vec::new(),
+                });
+            }
+        }
 
         primary_lines.push(LyricLine {
             time,
+            end_time,
             text: orig_text,
+            words,
+            roma_words: line_roma_words,
+            furigana: Vec::new(),
         });
 
-        if let Some(raw_tr) = trans_rows.get(timed_idx) {
+        if let Some(raw_tr) = trans_rows.get(cur_idx) {
             let tr = sanitize_translation_text(raw_tr);
             if !tr.is_empty() {
-                trans_lines.push(LyricLine { time, text: tr });
+                trans_lines.push(LyricLine::simple(time, tr));
             }
         }
-        timed_idx += 1;
     }
 
     if primary_lines.is_empty() {
         return Vec::new();
     }
 
-    let sung_sample: String = primary_lines
-        .iter()
-        .filter(|l| !is_metadata_credit_line(&l.text))
-        .map(|l| l.text.as_str())
-        .collect();
-    let lang = detect_lyric_lang(&sung_sample);
+    let sort_by_display = |lines: &mut Vec<LyricLine>| {
+        lines.sort_by(|a, b| {
+            a.display_start()
+                .total_cmp(&b.display_start())
+                .then_with(|| a.time.total_cmp(&b.time))
+        });
+    };
+    sort_by_display(&mut primary_lines);
+    sort_by_display(&mut trans_lines);
+    sort_by_display(&mut roma_lines);
+
+    let lang = detect_lyric_lang_from_lines(&primary_lines);
 
     let mut out = vec![Lyrics {
         lang,
@@ -200,6 +365,12 @@ pub fn parse_krc_lyrics(krc_text: &str) -> Vec<Lyrics> {
         out.push(Lyrics {
             lang: "trans".to_string(),
             lines: trans_lines,
+        });
+    }
+    if !roma_lines.is_empty() {
+        out.push(Lyrics {
+            lang: "roma".to_string(),
+            lines: roma_lines,
         });
     }
     out
@@ -870,7 +1041,7 @@ impl MediaProvider for KugouProvider {
         let Some(url) = crate::extract_first_http_url(input) else {
             return Ok(None);
         };
-        if !url.to_ascii_lowercase().contains("kugou.com") {
+        if !crate::url_host_matches(&url, &["kugou.com"]) {
             return Ok(None);
         }
         let resp = match self
@@ -942,7 +1113,10 @@ impl MediaProvider for KugouProvider {
             if json["error_code"].as_i64().unwrap_or(-1) != 0 {
                 break;
             }
-            let total = json["data"]["count"].as_u64().unwrap_or(0) as usize;
+            let total = json["data"]["count"]
+                .as_u64()
+                .or_else(|| json["data"]["count"].as_str().and_then(|s| s.parse().ok()))
+                .unwrap_or(0) as usize;
             let Some(songs) = json["data"]["songs"].as_array() else {
                 break;
             };
@@ -991,7 +1165,7 @@ impl MediaProvider for KugouProvider {
                     meta: MediaMeta::new(self.name(), hash.to_lowercase()),
                 });
             }
-            if (page + 1) * 100 >= total {
+            if (total > 0 && (page + 1) * 100 >= total) || songs.len() < 100 {
                 break;
             }
         }
@@ -1161,6 +1335,8 @@ impl MediaProvider for KugouProvider {
 
     async fn set_cookie(&self, cookie: &str) -> Result<()> {
         let mut sess = self.session.write();
+        sess.token.clear();
+        sess.userid.clear();
         for part in cookie.split(';') {
             if let Some((k, v)) = part.trim().split_once('=') {
                 match k.trim() {
@@ -1378,5 +1554,63 @@ mod tests {
         assert_eq!(tracks[1].lines[0].text, "要是这是场梦");
         assert!((tracks[1].lines[0].time - 1.134).abs() < 1e-4);
         assert_eq!(tracks[1].lines[1].text, "该有多好");
+    }
+
+    #[test]
+    fn krc_parses_word_timings_and_type0_roma_without_drift_on_empty_lines() {
+        let lang_json = serde_json::json!({
+            "content": [
+                { "type": 1, "lyricContent": [[" "], ["要是这是场梦"], ["该有多好"]] },
+                { "type": 0, "lyricContent": [[""], ["yu me ", "na ", "ra ", "ba"], ["do ", "re ", "ho ", "do"]] }
+            ]
+        });
+        let lang_b64 = BASE64.encode(lang_json.to_string());
+        // Line 0 is an empty [500,200] spacer line; timed_idx MUST still increment before skipping it!
+        let plain = format!(
+            "[language:{lang_b64}]\n[500,200]\n[1134,1246]<0,328,0>夢<328,272,0>な<600,168,0>ら<768,312,0>ば\n[2380,4002]<0,304,0>ど<304,352,0>れ<656,168,0>ほ<824,448,0>ど\n"
+        );
+        let tracks = parse_krc_lyrics(&plain);
+        assert_eq!(tracks.len(), 3, "expected primary + trans + roma");
+        let primary = &tracks[0];
+        let trans = &tracks[1];
+        let roma = &tracks[2];
+
+        assert_eq!(primary.lang, "ja");
+        assert_eq!(primary.lines.len(), 2);
+        assert_eq!(primary.lines[0].text, "夢ならば");
+        // Verify relative offset converted to absolute seconds (1134 + 328 = 1462ms)
+        assert_eq!(primary.lines[0].words.len(), 4);
+        assert!((primary.lines[0].words[1].start - 1.462).abs() < 1e-4);
+        assert!((primary.lines[0].words[1].duration - 0.272).abs() < 1e-4);
+        assert!((primary.lines[0].end_time.unwrap() - 2.380).abs() < 1e-4);
+
+        // Verify type=0 word-level roma aligned without drift despite skipped empty line 0!
+        assert_eq!(primary.lines[0].roma_words.len(), 4);
+        assert_eq!(primary.lines[0].roma_words[0].text, "yu me ");
+        assert!((primary.lines[0].roma_words[1].start - 1.462).abs() < 1e-4);
+        assert_eq!(primary.lines[1].roma_words[3].text, "do");
+
+        assert_eq!(trans.lines[0].text, "要是这是场梦");
+        assert_eq!(trans.lines[1].text, "该有多好");
+        assert_eq!(roma.lang, "roma");
+        assert_eq!(roma.lines[0].text, "yu me na ra ba");
+        assert_eq!(roma.lines[1].text, "do re ho do");
+
+        // Verify >512KiB [language:] tag is rejected safely without OOM while primary lyrics still parse
+        let huge = "A".repeat(MAX_KRC_LANG_B64_BYTES + 64);
+        let huge_krc = format!("[language:{huge}]\n[1000,1000]<0,500,0>夢<500,500,0>よ\n");
+        let safe_tracks = parse_krc_lyrics(&huge_krc);
+        assert_eq!(safe_tracks.len(), 1);
+        assert_eq!(safe_tracks[0].lines[0].words.len(), 2);
+
+        // KRC with [offset:500] and negative word tag must parse cleanly without overflow or dropping words
+        let offset_krc = "[offset:500]\n[5000,1000]<-50,250,0>早<200,300,0>安\n[2000,1000]<0,400,0>前奏\n";
+        let off_tracks = parse_krc_lyrics(offset_krc);
+        assert_eq!(off_tracks.len(), 1);
+        assert_eq!(off_tracks[0].lines.len(), 2);
+        // Sorted chronologically: 2000ms - 500ms = 1.5s comes before 5000ms - 500ms = 4.5s!
+        assert!((off_tracks[0].lines[0].time - 1.5).abs() < 1e-4);
+        assert!((off_tracks[0].lines[1].time - 4.5).abs() < 1e-4);
+        assert_eq!(off_tracks[0].lines[1].words.len(), 2);
     }
 }

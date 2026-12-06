@@ -2,6 +2,7 @@
 //! Algorithm faithfully matches QQ Music QRC specification / `goqrcdec`.
 
 use crate::error::{MiaosicError, Result};
+use crate::lyric::{FuriganaSegment, LyricLine, LyricWord};
 use flate2::read::ZlibDecoder;
 use regex::Regex;
 use std::io::Read;
@@ -389,11 +390,17 @@ pub fn decode_qrc_bytes(mut data: &[u8]) -> Result<String> {
         decrypted.extend_from_slice(&out[..chunk.len()]);
     }
 
-    let mut zr = ZlibDecoder::new(decrypted.as_slice());
+    const MAX_QRC_DECOMPRESSED_BYTES: u64 = 4 * 1024 * 1024;
+    let zr = ZlibDecoder::new(decrypted.as_slice());
     let mut plain = Vec::new();
-    zr.read_to_end(&mut plain).map_err(|e| {
-        MiaosicError::Crypto(format!("QRC zlib decompress failed: {e}"))
-    })?;
+    zr.take(MAX_QRC_DECOMPRESSED_BYTES + 1)
+        .read_to_end(&mut plain)
+        .map_err(|e| MiaosicError::Crypto(format!("QRC zlib decompress failed: {e}")))?;
+    if (plain.len() as u64) > MAX_QRC_DECOMPRESSED_BYTES {
+        return Err(MiaosicError::Crypto(
+            "QRC decompressed payload exceeds 4 MiB safety cap".into(),
+        ));
+    }
 
     let slice = if plain.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &plain[3..]
@@ -448,7 +455,387 @@ fn qrc_line_regex() -> &'static Regex {
 
 fn qrc_word_tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\(-?\d+,-?\d+(?:,-?\d+)?\)").expect("valid qrc word tag regex"))
+    RE.get_or_init(|| Regex::new(r"\((-?\d+),(-?\d+)(?:,-?\d+)?\)").expect("valid qrc word tag regex"))
+}
+
+fn qrc_offset_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^\[offset\s*:\s*([+-]?\d+)\s*\]$").expect("valid qrc offset regex"))
+}
+
+const MAX_KANA_TAG_BYTES: usize = 256 * 1024;
+const KANA_TAG_PREFIX: &str = "[kana:";
+const QRC_LYRIC_CONTENT_MARKER: &str = "LyricContent=\"";
+
+#[derive(Debug, Clone)]
+struct KanaEntry {
+    count: usize,
+    ruby: String,
+}
+
+#[derive(Debug, Clone)]
+struct SubToken {
+    text: String,
+    first: char,
+}
+
+#[derive(Default)]
+struct KanaCollector {
+    seen: bool,
+    invalid: bool,
+    total_bytes: usize,
+    items: Vec<KanaEntry>,
+}
+
+impl KanaCollector {
+    fn feed(&mut self, line: &str) -> bool {
+        let mut s = line.trim();
+        if s.starts_with('<') {
+            if let Some(idx) = s.find(QRC_LYRIC_CONTENT_MARKER) {
+                s = &s[idx + QRC_LYRIC_CONTENT_MARKER.len()..];
+            }
+        }
+        let Some(rest) = s.strip_prefix(KANA_TAG_PREFIX) else {
+            return false;
+        };
+        self.seen = true;
+        if self.invalid {
+            return true;
+        }
+        let Some(end) = rest.rfind(']') else {
+            self.fail();
+            return true;
+        };
+        let body = &rest[..end];
+        if body.len() > MAX_KANA_TAG_BYTES.saturating_sub(self.total_bytes) {
+            self.fail();
+            return true;
+        }
+        self.total_bytes += body.len();
+        match parse_kana_tag(body) {
+            Some(parsed) => self.items.extend(parsed),
+            None => self.fail(),
+        }
+        true
+    }
+
+    fn fail(&mut self) {
+        self.invalid = true;
+        self.items.clear();
+    }
+
+    fn entries(&self) -> Option<&[KanaEntry]> {
+        if self.invalid || self.items.is_empty() {
+            None
+        } else {
+            Some(&self.items)
+        }
+    }
+}
+
+fn is_kana_reading_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x3041..=0x30FE).contains(&cp)
+}
+
+fn skip_kana_timing(bytes: &[u8], mut i: usize) -> Option<usize> {
+    if i >= bytes.len() || bytes[i] != b'(' {
+        return None;
+    }
+    i += 1;
+    let start1 = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let d1 = i - start1;
+    if !(1..=9).contains(&d1) {
+        return None;
+    }
+    if i >= bytes.len() || bytes[i] != b',' {
+        return None;
+    }
+    i += 1;
+    let start2 = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    let d2 = i - start2;
+    if !(1..=9).contains(&d2) {
+        return None;
+    }
+    if i >= bytes.len() || bytes[i] != b')' {
+        return None;
+    }
+    Some(i + 1)
+}
+
+/// Parse a QQ QRC `[kana:...]` body into ordered `(kanji_count, ruby)` entries.
+/// Supports both plain `[kana:1ゆめ2かな]` and timed `[kana:1ゆ(100,200)め(300,200)]` forms,
+/// as well as bare skip digits (`1` followed directly by another digit or end-of-tag).
+fn parse_kana_tag(body: &str) -> Option<Vec<KanaEntry>> {
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    let bytes = body.as_bytes();
+    let mut entries = Vec::new();
+    let mut i = 0usize;
+
+    while i < body.len() {
+        let ch = body[i..].chars().next()?;
+        if !('1'..='9').contains(&ch) {
+            return None;
+        }
+        let count = (ch as u8 - b'0') as usize;
+        i += ch.len_utf8();
+
+        if i >= body.len() {
+            entries.push(KanaEntry {
+                count,
+                ruby: String::new(),
+            });
+            break;
+        }
+
+        let next = body[i..].chars().next()?;
+        if ('1'..='9').contains(&next) {
+            entries.push(KanaEntry {
+                count,
+                ruby: String::new(),
+            });
+            continue;
+        }
+        if !is_kana_reading_char(next) {
+            return None;
+        }
+
+        let mut ruby = String::new();
+        let after_first = i + next.len_utf8();
+        if after_first < bytes.len() && bytes[after_first] == b'(' {
+            while i < body.len() {
+                let kr = body[i..].chars().next()?;
+                if !is_kana_reading_char(kr) {
+                    break;
+                }
+                ruby.push(kr);
+                i += kr.len_utf8();
+                i = skip_kana_timing(bytes, i)?;
+            }
+        } else {
+            while i < body.len() {
+                let kr = body[i..].chars().next()?;
+                if !is_kana_reading_char(kr) {
+                    break;
+                }
+                ruby.push(kr);
+                i += kr.len_utf8();
+            }
+        }
+
+        if i < body.len() {
+            let tail = body[i..].chars().next()?;
+            if !('1'..='9').contains(&tail) {
+                return None;
+            }
+        }
+        entries.push(KanaEntry { count, ruby });
+    }
+
+    Some(entries)
+}
+
+fn is_sub_token_digit(c: char) -> bool {
+    c.is_ascii_digit() || ('\u{FF10}'..='\u{FF19}').contains(&c)
+}
+
+/// Target characters counted by QQ `[kana:]` cursor: `々`, fullwidth digits `０..９`,
+/// CJK Unified Ideographs (`U+4E00..=U+9FBB`), and CJK Extension A (`U+3400..=U+4DB5`).
+/// Halfwidth ASCII digits `'0'..='9'` are NOT targets.
+fn is_kana_target(c: char) -> bool {
+    let cp = c as u32;
+    cp == 0x3005
+        || (0xFF10..=0xFF19).contains(&cp)
+        || (0x4E00..=0x9FBB).contains(&cp)
+        || (0x3400..=0x4DB5).contains(&cp)
+}
+
+fn sub_tokenize(s: &str) -> Vec<SubToken> {
+    let mut toks = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((start, first)) = chars.next() {
+        let mut end = start + first.len_utf8();
+        if is_sub_token_digit(first) {
+            while let Some(&(idx, next_c)) = chars.peek() {
+                if !is_sub_token_digit(next_c) {
+                    break;
+                }
+                end = idx + next_c.len_utf8();
+                chars.next();
+            }
+        }
+        toks.push(SubToken {
+            text: s[start..end].to_string(),
+            first,
+        });
+    }
+    toks
+}
+
+fn same_target_sub_tokens(a: &[SubToken], b: &[SubToken]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    loop {
+        while i < a.len() && !is_kana_target(a[i].first) {
+            i += 1;
+        }
+        while j < b.len() && !is_kana_target(b[j].first) {
+            j += 1;
+        }
+        if i == a.len() || j == b.len() {
+            return i == a.len() && j == b.len();
+        }
+        if a[i].text != b[j].text {
+            return false;
+        }
+        i += 1;
+        j += 1;
+    }
+}
+
+fn is_qrc_xml_closing_tail(tail: &str) -> bool {
+    matches!(
+        tail.trim(),
+        "\"/>" | "\"/></LyricInfo>" | "\"/></LyricInfo></QrcInfos>"
+    )
+}
+
+/// Align `[kana:]` entries across all song lines with strict whole-song target cursor conservation.
+/// If any mismatch occurs anywhere in the song, leaves every line's `furigana` empty so misaligned
+/// ruby annotations are never rendered.
+fn attach_furigana(lines: &mut [LyricLine], entries: &[KanaEntry]) -> bool {
+    for l in lines.iter_mut() {
+        l.furigana.clear();
+    }
+    if entries.is_empty() || lines.is_empty() {
+        return entries.is_empty();
+    }
+
+    let mut candidates: Vec<Vec<FuriganaSegment>> = Vec::with_capacity(lines.len());
+    let mut cursor = 0usize;
+
+    for line in lines.iter() {
+        let (toks, effective_text) = if !line.words.is_empty() {
+            let words_text: String = line.words.iter().map(|w| w.text.as_str()).collect();
+            let trimmed_words = words_text.trim();
+            let effective = if trimmed_words != line.text
+                && line.text.starts_with(trimmed_words)
+                && is_qrc_xml_closing_tail(&line.text[trimmed_words.len()..])
+            {
+                trimmed_words.to_string()
+            } else {
+                line.text.clone()
+            };
+            let w_toks = sub_tokenize(&words_text);
+            let e_toks = sub_tokenize(&effective);
+            if trimmed_words != effective.as_str() && !same_target_sub_tokens(&w_toks, &e_toks) {
+                return false;
+            }
+            (e_toks, effective)
+        } else {
+            (sub_tokenize(&line.text), line.text.clone())
+        };
+
+        let mut segs: Vec<FuriganaSegment> = Vec::new();
+        let mut plain = String::new();
+        let mut line_has_ruby = false;
+
+        let flush_plain = |plain: &mut String, segs: &mut Vec<FuriganaSegment>| {
+            if !plain.is_empty() {
+                segs.push(FuriganaSegment {
+                    text: std::mem::take(plain),
+                    ruby: None,
+                });
+            }
+        };
+
+        let mut t_idx = 0usize;
+        while t_idx < toks.len() {
+            let tok = &toks[t_idx];
+            if !is_kana_target(tok.first) {
+                plain.push_str(&tok.text);
+                t_idx += 1;
+                continue;
+            }
+            if cursor >= entries.len() {
+                return false;
+            }
+            let ent = &entries[cursor];
+            cursor += 1;
+            if ent.count == 0 {
+                return false;
+            }
+
+            let mut base = String::new();
+            let mut matched = 0usize;
+            let mut cur = t_idx;
+            while matched < ent.count {
+                if cur >= toks.len() || !is_kana_target(toks[cur].first) {
+                    return false;
+                }
+                for ch in toks[cur].text.chars() {
+                    if is_kana_target(ch) {
+                        matched += 1;
+                    }
+                }
+                base.push_str(&toks[cur].text);
+                cur += 1;
+            }
+
+            if ent.ruby.is_empty() {
+                plain.push_str(&base);
+            } else {
+                flush_plain(&mut plain, &mut segs);
+                line_has_ruby = true;
+                segs.push(FuriganaSegment {
+                    text: base,
+                    ruby: Some(ent.ruby.clone()),
+                });
+            }
+            t_idx = cur;
+        }
+        flush_plain(&mut plain, &mut segs);
+
+        // Trim leading/trailing whitespace on boundary plain segments so concatenated text matches `effective_text`
+        if line_has_ruby {
+            let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+            if joined.trim() == effective_text.trim() {
+                if let Some(first) = segs.first_mut() {
+                    if first.ruby.is_none() {
+                        first.text = first.text.trim_start().to_string();
+                    }
+                }
+                if let Some(last) = segs.last_mut() {
+                    if last.ruby.is_none() {
+                        last.text = last.text.trim_end().to_string();
+                    }
+                }
+                segs.retain(|s| !s.text.is_empty());
+                candidates.push(segs);
+            } else {
+                candidates.push(Vec::new());
+            }
+        } else {
+            candidates.push(Vec::new());
+        }
+    }
+
+    if cursor != entries.len() {
+        return false;
+    }
+
+    for (line, segs) in lines.iter_mut().zip(candidates) {
+        line.furigana = segs;
+    }
+    true
 }
 
 fn unescape_xml_attr(s: &str) -> String {
@@ -459,6 +846,136 @@ fn unescape_xml_attr(s: &str) -> String {
         .replace("&amp;", "&")
         .replace("&#10;", "\n")
         .replace("&#13;", "")
+}
+
+/// Extract the decrypted QRC body text from XML `<QrcInfos>...LyricContent="..."` wrapper if present.
+pub fn extract_qrc_body(raw: &str) -> String {
+    let cleaned = raw.trim_start_matches('\u{FEFF}');
+    if let Some(cap) = xml_content_regex().captures(cleaned) {
+        unescape_xml_attr(cap.get(1).map(|m| m.as_str()).unwrap_or_default())
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Parse decrypted QQ QRC XML/karaoke text into rich `LyricLine`s preserving:
+/// - line `time` and `end_time`
+/// - absolute word-level karaoke timings (`word(start_ms,dur_ms)`)
+/// - `[kana:...]` Japanese furigana annotations (with whole-song target-char cursor conservation)
+///
+/// Returns `None` if no QRC `[start_ms,dur_ms]` lines were present (so caller can fall back to LRC).
+pub fn parse_qrc_rich(raw: &str) -> Option<Vec<LyricLine>> {
+    let body = extract_qrc_body(raw);
+    let line_re = qrc_line_regex();
+    let word_re = qrc_word_tag_regex();
+    let offset_re = qrc_offset_tag_regex();
+
+    let mut offset_secs = 0.0f64;
+    let mut kana_collector = KanaCollector::default();
+    let mut parsed_lines: Vec<LyricLine> = Vec::new();
+    let mut matched_any = false;
+
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if kana_collector.feed(trimmed) {
+            continue;
+        }
+        if let Some(cap) = offset_re.captures(trimmed) {
+            if let Ok(ms) = cap.get(1).map(|m| m.as_str()).unwrap_or("0").parse::<i64>() {
+                let clamped = ms.clamp(-600_000, 600_000);
+                offset_secs = -(clamped as f64) / 1000.0;
+            }
+            continue;
+        }
+        let Some(cap) = line_re.captures(trimmed) else {
+            continue;
+        };
+        matched_any = true;
+        let start_ms: u64 = cap
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let dur_ms: u64 = cap
+            .get(2)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let content = cap.get(3).map(|m| m.as_str()).unwrap_or_default();
+
+        let time = ((start_ms as f64) / 1000.0 + offset_secs).max(0.0);
+        let end_time = if dur_ms > 0 {
+            Some((((start_ms.saturating_add(dur_ms)) as f64) / 1000.0 + offset_secs).max(time))
+        } else {
+            None
+        };
+
+        let mut words = Vec::new();
+        let mut full_text = String::new();
+        let mut last_end = 0usize;
+
+        for word_cap in word_re.captures_iter(content) {
+            let full_match = word_cap.get(0).unwrap();
+            let seg = &content[last_end..full_match.start()];
+            last_end = full_match.end();
+
+            let w_start_ms: i64 = word_cap
+                .get(1)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(-1);
+            let w_dur_ms: i64 = word_cap
+                .get(2)
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(-1);
+
+            if !seg.is_empty() {
+                full_text.push_str(seg);
+                if w_start_ms >= 0 && w_dur_ms >= 0 {
+                    words.push(LyricWord {
+                        start: ((w_start_ms as f64) / 1000.0 + offset_secs).max(0.0),
+                        duration: (w_dur_ms as f64) / 1000.0,
+                        text: seg.to_string(),
+                    });
+                }
+            }
+        }
+
+        if last_end < content.len() {
+            let tail = &content[last_end..];
+            if !is_qrc_xml_closing_tail(tail) {
+                full_text.push_str(tail);
+            }
+        }
+
+        let clean_text = full_text.trim().to_string();
+        let final_end = end_time.or_else(|| words.last().map(|w| w.start + w.duration));
+
+        parsed_lines.push(LyricLine {
+            time,
+            end_time: final_end,
+            text: clean_text,
+            words,
+            roma_words: Vec::new(),
+            furigana: Vec::new(),
+        });
+    }
+
+    if !matched_any || parsed_lines.is_empty() {
+        return None;
+    }
+
+    if let Some(entries) = kana_collector.entries() {
+        let _ = attach_furigana(&mut parsed_lines, entries);
+    }
+
+    parsed_lines.sort_by(|a, b| {
+        a.display_start()
+            .total_cmp(&b.display_start())
+            .then_with(|| a.time.total_cmp(&b.time))
+    });
+
+    Some(parsed_lines)
 }
 
 /// Convert decrypted QRC XML or karaoke-timed lines into standard `[MM:SS.mmm]text` LRC format.
@@ -520,5 +1037,48 @@ mod tests {
         let lrc = normalize_qrc_to_lrc(xml);
         assert!(lrc.contains("[00:12.340]故事的小黄花"), "got: {lrc}");
         assert!(lrc.contains("[00:16.500]从出生那年就飘着"), "got: {lrc}");
+    }
+
+    #[test]
+    fn parse_qrc_rich_preserves_word_timings_and_kana_furigana() {
+        let xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<QrcInfos><LyricInfo LyricCount="1"><Lyric_1 LyricType="1" LyricContent="[kana:1ゆ(1000,150)め(1150,150)2かなし1]&#10;[1000,2000]夢(1000,300)な(1300,200)ら(1500,200)ば(1700,300)12&#10;[4000,2500]悲哀(4000,800)と(4800,200)星(5000,500)"/></LyricInfo></QrcInfos>"#;
+        let lines = parse_qrc_rich(xml).expect("rich qrc should parse");
+        assert_eq!(lines.len(), 2);
+
+        // Line 0: words + furigana (`夢` -> `ゆめ`, ASCII `12` NOT a kana target!)
+        assert_eq!(lines[0].text, "夢ならば12");
+        assert!((lines[0].time - 1.0).abs() < 1e-4);
+        assert!((lines[0].end_time.unwrap() - 3.0).abs() < 1e-4);
+        assert_eq!(lines[0].words.len(), 4);
+        assert_eq!(lines[0].words[0].text, "夢");
+        assert!((lines[0].words[0].start - 1.0).abs() < 1e-4);
+        assert!((lines[0].words[0].duration - 0.3).abs() < 1e-4);
+        assert_eq!(
+            lines[0].furigana,
+            vec![
+                FuriganaSegment { text: "夢".into(), ruby: Some("ゆめ".into()) },
+                FuriganaSegment { text: "ならば12".into(), ruby: None },
+            ]
+        );
+
+        // Line 1: `悲哀` -> `かなし`, `と星` -> plain (skip entry `1` consumed `星` without ruby!)
+        assert_eq!(
+            lines[1].furigana,
+            vec![
+                FuriganaSegment { text: "悲哀".into(), ruby: Some("かなし".into()) },
+                FuriganaSegment { text: "と星".into(), ruby: None },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_qrc_rich_degrades_safely_on_mismatched_kana_cursor() {
+        // Only 1 kana entry (`1ゆめ`) for 2 kanji targets (`夢`, `星`) -> cursor mismatch -> furigana cleared, words preserved!
+        let xml = "[kana:1ゆめ]\n[1000,2000]夢(1000,300)と(1300,200)星(1500,500)\n";
+        let lines = parse_qrc_rich(xml).expect("rich qrc should parse");
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].words.len(), 3);
+        assert!(lines[0].furigana.is_empty(), "mismatched kana cursor must safely drop furigana");
     }
 }

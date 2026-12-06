@@ -6,6 +6,7 @@ import type {
   AutoPlayMode,
   BlacklistEntry,
   BlacklistKind,
+  DesktopLyricsStatus,
   EngineEvent,
   FireflyBackupBundle,
   MediaInfo,
@@ -461,10 +462,22 @@ export const fireflyApi = {
     if (isTauriRuntime()) {
       return invoke("report_video_progress", { trackId, positionSecs, durationSecs });
     }
+    await apiJson("/api/player/video_progress", {
+      method: "POST",
+      body: JSON.stringify({
+        track_id: trackId,
+        position_secs: positionSecs,
+        duration_secs: durationSecs,
+      }),
+    }).catch(() => {});
   },
 
   async reportVideoEnded(trackId: string): Promise<void> {
     if (isTauriRuntime()) return invoke("report_video_ended", { trackId });
+    await apiJson("/api/player/video_ended", {
+      method: "POST",
+      body: JSON.stringify({ track_id: trackId }),
+    }).catch(() => {});
   },
 
   async listAudioDevices(): Promise<AudioDeviceInfo[]> {
@@ -613,13 +626,57 @@ export const fireflyApi = {
     await apiJson("/api/system/open_data_dir", { method: "POST" });
   },
 
+  async toggleDesktopLyrics(): Promise<DesktopLyricsStatus> {
+    if (isTauriRuntime()) return invoke<DesktopLyricsStatus>("toggle_desktop_lyrics");
+    return { visible: false, click_through: false };
+  },
+
+  async setDesktopLyricsClickThrough(ignore: boolean): Promise<DesktopLyricsStatus> {
+    if (isTauriRuntime()) {
+      return invoke<DesktopLyricsStatus>("set_desktop_lyrics_click_through", { ignore });
+    }
+    return { visible: false, click_through: false };
+  },
+
+  async getDesktopLyricsState(): Promise<DesktopLyricsStatus> {
+    if (isTauriRuntime()) return invoke<DesktopLyricsStatus>("get_desktop_lyrics_state");
+    return { visible: false, click_through: false };
+  },
+
+  subscribeDesktopLyricsState(onChange: (st: DesktopLyricsStatus) => void): () => void {
+    if (!isTauriRuntime()) return () => {};
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    listen<DesktopLyricsStatus>("firefly://desktop-lyrics-state", (e) => {
+      if (!disposed) onChange(e.payload);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  },
+
   subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {
     if (isTauriRuntime()) {
+      let disposed = false;
       let unlisten: (() => void) | null = null;
-      listen<EngineEvent>("firefly://event", (e) => onEvent(e.payload)).then((fn) => {
-        unlisten = fn;
+      listen<EngineEvent>("firefly://event", (e) => {
+        if (!disposed) onEvent(e.payload);
+      }).then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
       });
       return () => {
+        disposed = true;
         if (unlisten) unlisten();
       };
     }

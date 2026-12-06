@@ -202,11 +202,10 @@ pub fn check_permission(cfg: &DiangeConfig, user: &LiveUser) -> Result<(), Strin
     if cfg.allow_admin && user.is_admin {
         allowed = true;
     }
-    if !cfg.medal_name.is_empty() {
-        if let Some(medal) = &user.medal {
-            if medal.name == cfg.medal_name && medal.level >= cfg.medal_min_level {
-                allowed = true;
-            }
+    let medal_name = cfg.medal_name.trim();
+    if !medal_name.is_empty() {
+        if user.has_lighted_fan_medal(medal_name, cfg.medal_min_level) {
+            allowed = true;
         }
     } else if cfg.medal_min_level > 0 && user.has_lighted_fan_medal("", cfg.medal_min_level) {
         allowed = true;
@@ -487,16 +486,24 @@ pub fn insert_with_priority_and_sc(
 }
 
 fn is_user_blacklisted(blacklist: &[BlacklistEntry], uid: &str) -> bool {
+    let target = uid.trim();
+    if target.is_empty() {
+        return false;
+    }
     blacklist
         .iter()
-        .any(|b| b.kind == BlacklistKind::UserUid && b.value == uid)
+        .any(|b| b.kind == BlacklistKind::UserUid && !b.value.trim().is_empty() && b.value.trim() == target)
 }
 
 fn match_keyword_blacklist(blacklist: &[BlacklistEntry], keyword: &str) -> Option<String> {
     let kw_lower = keyword.to_lowercase();
     for b in blacklist {
         if b.kind == BlacklistKind::Keyword || b.kind == BlacklistKind::Bvid {
-            let val_lower = b.value.to_lowercase();
+            let val_trimmed = b.value.trim();
+            if val_trimmed.is_empty() {
+                continue;
+            }
+            let val_lower = val_trimmed.to_lowercase();
             let hit = if b.exact {
                 kw_lower == val_lower
             } else {
@@ -518,7 +525,11 @@ fn match_media_blacklist(blacklist: &[BlacklistEntry], media: &MediaInfo) -> Opt
     let title_lower = media.title.to_lowercase();
     let id_lower = media.meta.identifier.to_lowercase();
     for b in blacklist {
-        let val_lower = b.value.to_lowercase();
+        let val_trimmed = b.value.trim();
+        if val_trimmed.is_empty() {
+            continue;
+        }
+        let val_lower = val_trimmed.to_lowercase();
         let hit = match b.kind {
             BlacklistKind::Title | BlacklistKind::Keyword => {
                 if b.exact {
@@ -932,5 +943,58 @@ mod tests {
         assert_eq!(removed_by_admin.media.title, "晴天");
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].media.title, "夜曲");
+    }
+
+    #[test]
+    fn empty_blacklist_entry_is_ignored_and_unlighted_medal_rejected() {
+        let mut cfg = DiangeConfig::default();
+        cfg.allow_everyone = false;
+        cfg.medal_name = " 萤火牌 ".into();
+        cfg.medal_min_level = 5;
+
+        let unlighted_user = LiveUser {
+            uid: "777".into(),
+            name: "灰牌观众".into(),
+            is_anchor: false,
+            is_admin: false,
+            guard_level: 0,
+            medal: Some(firefly_liveroom::FanMedal {
+                name: "萤火牌".into(),
+                level: 10,
+                is_lighted: false,
+                is_current_room: true,
+                room_id: None,
+                anchor_uid: None,
+            }),
+        };
+        assert!(
+            check_permission(&cfg, &unlighted_user).is_err(),
+            "unlighted fan medal must NOT satisfy medal_name permission"
+        );
+
+        let lighted_user = LiveUser {
+            medal: Some(firefly_liveroom::FanMedal {
+                name: "萤火牌".into(),
+                level: 5,
+                is_lighted: true,
+                is_current_room: true,
+                room_id: None,
+                anchor_uid: None,
+            }),
+            ..unlighted_user.clone()
+        };
+        assert!(check_permission(&cfg, &lighted_user).is_ok());
+
+        // Blank blacklist entry must never block normal requests
+        let blank_bl = vec![BlacklistEntry::new(
+            BlacklistKind::Keyword,
+            "   ",
+            false,
+            "空规则",
+        )];
+        assert!(
+            check_pre_search_limits(&cfg, &lighted_user, "夜曲", &[], &blank_bl, &HashMap::new(), 100)
+                .is_ok()
+        );
     }
 }

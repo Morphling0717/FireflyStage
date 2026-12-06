@@ -16,6 +16,7 @@ import {
   Headphones,
   History,
   ListMusic,
+  Lock,
   MessageSquare,
   Music2,
   Pause,
@@ -29,11 +30,14 @@ import {
   SkipForward,
   Sparkles,
   Square,
+  Subtitles,
   Trash2,
+  Unlock,
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { fireflyApi } from "../api/bridge";
+import { fireflyApi, isTauriRuntime } from "../api/bridge";
+import { resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
 import {
   extractBilibiliVideoUrl,
   formatTime,
@@ -43,6 +47,7 @@ import {
   providerBadge,
   type AudioDeviceInfo,
   type AutoPlayMode,
+  type DesktopLyricsStatus,
   type PlayOrderMode,
   type QueueItem,
   type StageSnapshot,
@@ -102,24 +107,46 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const [mockText, setMockText] = useState("点歌 夜曲");
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [newPlName, setNewPlName] = useState("");
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
-  const [dragOverIndex, setDragOverIndex] = useState<number | null>(null);
+  const [dragItemId, setDragItemId] = useState<string | null>(null);
+  const [dragOverItemId, setDragOverItemId] = useState<string | null>(null);
   const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
   const [switchingQuality, setSwitchingQuality] = useState(false);
+  const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsStatus>({
+    visible: false,
+    click_through: false,
+  });
   const [rowFeedback, setRowFeedback] = useState<{
     id: string;
     label: string;
     kind: "copy" | "bv" | "err";
   } | null>(null);
   const feedbackTimerRef = useRef<number | null>(null);
+  const endedFallbackTimerRef = useRef<number | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const fadeCtrlRef = useRef<VideoFadeController>(new VideoFadeController());
+  const prevStatusRef = useRef(snapshot.status);
   const appliedInitialSeekRef = useRef<string | null>(null);
   const lastFallbackProgressRef = useRef<number>(0);
+  const lastExternalPosRef = useRef<number>(-1);
+  const lastExternalAdvancePerfRef = useRef<number>(performance.now());
+  const lastOwnFallbackPosRef = useRef<number>(-1);
+  const draggingSeekRef = useRef<number | null>(null);
+  draggingSeekRef.current = draggingSeek;
 
   const autoPlayMode: AutoPlayMode = getAutoPlayMode(snapshot.config.diange);
   const manualOnly = autoPlayMode === "manual_all";
   const deferVideos = autoPlayMode === "audio_only_auto";
   const deferredVideoCount = snapshot.queue.filter((q) => q.media.media_kind === "video").length;
+  const inTauri = isTauriRuntime();
+
+  useEffect(() => {
+    if (!inTauri) return;
+    fireflyApi
+      .getDesktopLyricsState()
+      .then(setDesktopLyrics)
+      .catch(() => {});
+    return fireflyApi.subscribeDesktopLyricsState(setDesktopLyrics);
+  }, [inTauri]);
 
   const showRowFeedback = (id: string, label: string, kind: "copy" | "bv" | "err") => {
     setRowFeedback({ id, label, kind });
@@ -182,29 +209,81 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   };
 
   const np = snapshot.now_playing;
+  const resolvedProxyUrl = resolveMediaProxyUrl(np?.proxy_url);
   const isVideoActive =
-    Boolean(np) && np?.effective_mode === "video_stage" && Boolean(np?.proxy_url);
+    Boolean(np) && np?.effective_mode === "video_stage" && Boolean(resolvedProxyUrl);
   const desktopOutputsVideoAudio =
     snapshot.config.video_audio_output === "desktop_preview";
   const videoPlaybackRate = Math.max(0.5, Math.min(2.0, snapshot.config.video_playback_rate ?? 1.0));
   const videoQualityPref = (snapshot.config.video_quality || "720p").toLowerCase();
+  const pauseFadeMs =
+    snapshot.config.pause_fade_enabled === false
+      ? 0
+      : Math.max(0, Math.min(1500, snapshot.config.pause_fade_ms ?? 450));
 
+  // Cleanup timers & fade animation frame on unmount
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+      if (endedFallbackTimerRef.current) window.clearTimeout(endedFallbackTimerRef.current);
+      fadeCtrlRef.current.cancel();
+    };
+  }, []);
+
+  // Reset per-track video timers, fade state, and seek drag on track/stream switch
   useEffect(() => {
     appliedInitialSeekRef.current = null;
+    fadeCtrlRef.current.cancel();
+    if (endedFallbackTimerRef.current) {
+      window.clearTimeout(endedFallbackTimerRef.current);
+      endedFallbackTimerRef.current = null;
+    }
+    setDraggingSeek(null);
+    lastExternalPosRef.current = np?.position_secs ?? -1;
+    lastExternalAdvancePerfRef.current = performance.now();
+    lastOwnFallbackPosRef.current = -1;
   }, [np?.item.id, np?.proxy_url]);
 
+  // Detect whether OBS is actively advancing backend position so backstage preview never tug-of-wars
+  useEffect(() => {
+    const pos = np?.position_secs;
+    if (pos == null) return;
+    if (
+      Math.abs(pos - lastExternalPosRef.current) > 0.02 &&
+      Math.abs(pos - lastOwnFallbackPosRef.current) > 0.05
+    ) {
+      lastExternalPosRef.current = pos;
+      lastExternalAdvancePerfRef.current = performance.now();
+    }
+  }, [np?.item.id, np?.position_secs]);
+
+  // Guarantee scrubber drag releases even if pointer is released outside the range input
+  useEffect(() => {
+    if (draggingSeek === null) return;
+    const finishDrag = () => {
+      const target = draggingSeekRef.current;
+      if (target !== null) {
+        setDraggingSeek(null);
+        fireflyApi.seekPlayback(target);
+      }
+    };
+    window.addEventListener("pointerup", finishDrag);
+    window.addEventListener("pointercancel", finishDrag);
+    return () => {
+      window.removeEventListener("pointerup", finishDrag);
+      window.removeEventListener("pointercancel", finishDrag);
+    };
+  }, [draggingSeek !== null]);
+
+  // 1) Volume / mute / playbackRate sync (decoupled from play/pause fade so slider moves never break a fade)
   useEffect(() => {
     const v = previewVideoRef.current;
     if (!v || !isVideoActive) return;
-    v.muted = !desktopOutputsVideoAudio || snapshot.config.muted;
-    v.volume = snapshot.config.muted ? 0 : snapshot.config.volume;
+    const wantMuted = !desktopOutputsVideoAudio || snapshot.config.muted;
+    const clampedVol = Math.max(0, Math.min(1, Number(snapshot.config.volume) || 0));
+    fadeCtrlRef.current.setTargetVolume(v, clampedVol, wantMuted);
     if (Math.abs(v.playbackRate - videoPlaybackRate) > 0.01) {
       v.playbackRate = videoPlaybackRate;
-    }
-    if (snapshot.status === "paused") {
-      v.pause();
-    } else if (snapshot.status === "playing") {
-      v.play().catch(() => {});
     }
   }, [
     isVideoActive,
@@ -212,9 +291,33 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     snapshot.config.muted,
     snapshot.config.volume,
     videoPlaybackRate,
-    snapshot.status,
-    np?.proxy_url,
+    resolvedProxyUrl,
   ]);
+
+  // 2) Play / Pause / Smooth Raised-Cosine Fade-Out & Resume Fade-In sync
+  useEffect(() => {
+    const v = previewVideoRef.current;
+    const prevStatus = prevStatusRef.current;
+    prevStatusRef.current = snapshot.status;
+    if (!v || !isVideoActive) return;
+    const wantMuted = !desktopOutputsVideoAudio || snapshot.config.muted;
+    const clampedVol = Math.max(0, Math.min(1, Number(snapshot.config.volume) || 0));
+    if (snapshot.status === "paused") {
+      fadeCtrlRef.current.fadeOutAndPause(v, desktopOutputsVideoAudio ? pauseFadeMs : 0);
+    } else if (snapshot.status === "playing") {
+      const isResuming = prevStatus === "paused" || fadeCtrlRef.current.isFadingOut();
+      fadeCtrlRef.current.playWithOptionalFadeIn(
+        v,
+        clampedVol,
+        wantMuted,
+        isResuming && desktopOutputsVideoAudio ? pauseFadeMs : 0,
+        false,
+      );
+    } else {
+      fadeCtrlRef.current.cancel();
+      v.pause();
+    }
+  }, [isVideoActive, snapshot.status, resolvedProxyUrl]);
 
   // Apply explicit scrubber seek commands to backstage preview <video> immediately!
   useEffect(() => {
@@ -314,7 +417,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     const isDeferredVideo = deferVideos && listKind === "queue" && isBili;
     const isRowClickable = isManualClickable || isDeferredVideo;
     const isRowDone = rowFeedback?.id === item.id;
-    const isDropTarget = isDraggable && dragOverIndex === idx && dragIndex !== null && dragIndex !== idx;
+    const isDropTarget =
+      isDraggable && dragOverItemId === item.id && dragItemId !== null && dragItemId !== item.id;
     return (
       <div
         key={`${listKind}-${item.id}-${idx}`}
@@ -335,27 +439,31 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             ? `已暂存待看（自动播放时略过）：点击立即播放视频，或点右侧按钮在浏览器打开并移出队列`
             : undefined
         }
-        onDragStart={() => isDraggable && setDragIndex(idx)}
+        onDragStart={() => isDraggable && setDragItemId(item.id)}
         onDragOver={(e) => {
           if (!isDraggable) return;
           e.preventDefault();
-          setDragOverIndex(idx);
+          setDragOverItemId(item.id);
         }}
         onDragLeave={() => {
-          if (dragOverIndex === idx) setDragOverIndex(null);
+          if (dragOverItemId === item.id) setDragOverItemId(null);
         }}
         onDrop={(e) => {
           if (!isDraggable) return;
           e.preventDefault();
-          if (dragIndex !== null && dragIndex !== idx) {
-            fireflyApi.reorderQueue(dragIndex, idx);
+          if (dragItemId && dragItemId !== item.id) {
+            const fromIdx = snapshot.queue.findIndex((q) => q.id === dragItemId);
+            const toIdx = snapshot.queue.findIndex((q) => q.id === item.id);
+            if (fromIdx !== -1 && toIdx !== -1 && fromIdx !== toIdx) {
+              fireflyApi.reorderQueue(fromIdx, toIdx);
+            }
           }
-          setDragIndex(null);
-          setDragOverIndex(null);
+          setDragItemId(null);
+          setDragOverItemId(null);
         }}
         onDragEnd={() => {
-          setDragIndex(null);
-          setDragOverIndex(null);
+          setDragItemId(null);
+          setDragOverItemId(null);
         }}
         className={`group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all ${
           isRowClickable ? "cursor-pointer" : ""
@@ -394,8 +502,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
           )}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <span className="truncate text-sm font-medium text-slate-100">{item.media.title}</span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="min-w-0 truncate text-sm font-medium text-slate-100">{item.media.title}</span>
             <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${badge.color}`}>
               {badge.label}
             </span>
@@ -618,11 +726,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       {/* Top Row: Now Playing Hero + Backstage BV Moderation Preview */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Hero Player Deck */}
-        <div className={`glass-panel relative overflow-hidden rounded-3xl p-6 ${isVideoActive ? "xl:col-span-7" : "xl:col-span-12"}`}>
+        <div className={`glass-panel relative min-w-0 overflow-hidden rounded-3xl p-5 sm:p-6 ${isVideoActive ? "xl:col-span-7" : "xl:col-span-12"}`}>
           <div
             className={`pointer-events-none absolute -right-12 -top-12 h-48 w-48 rounded-full bg-amber-400/15 blur-3xl ${
               snapshot.status === "playing" ? "animate-stage-breathe" : ""
@@ -661,7 +770,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
 
             {/* Host Master Switches: 3-Way Auto-Play Policy + BV Video Stage */}
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center rounded-full border border-white/12 bg-black/30 p-0.5 text-[11px] font-medium">
+              <div className="inline-flex flex-wrap items-center rounded-2xl border border-white/12 bg-black/30 p-0.5 text-[11px] font-medium sm:rounded-full">
                 {(
                   [
                     {
@@ -722,6 +831,59 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   </>
                 )}
               </button>
+
+              {inTauri && (
+                <>
+                  <button
+                    onClick={() =>
+                      fireflyApi
+                        .toggleDesktopLyrics()
+                        .then(setDesktopLyrics)
+                        .catch(() => {})
+                    }
+                    title="打开/隐藏独立透明置顶桌面悬浮提词窗（支持 60fps 逐字扫光与鼠标穿透）"
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition-all ${
+                      desktopLyrics.visible
+                        ? "border-emerald-400/45 bg-emerald-400/15 text-emerald-200 shadow-[0_0_18px_rgba(52,211,153,0.16)]"
+                        : "border-white/15 bg-white/5 text-slate-300 hover:border-emerald-400/35 hover:text-emerald-200"
+                    }`}
+                  >
+                    <Subtitles className="h-3.5 w-3.5" />
+                    {desktopLyrics.visible ? "桌面提词窗：开" : "桌面提词窗"}
+                  </button>
+
+                  {desktopLyrics.visible && (
+                    <button
+                      onClick={() =>
+                        fireflyApi
+                          .setDesktopLyricsClickThrough(!desktopLyrics.click_through)
+                          .then(setDesktopLyrics)
+                          .catch(() => {})
+                      }
+                      title={
+                        desktopLyrics.click_through
+                          ? "桌面提词窗已锁定鼠标穿透，点击此处或系统托盘右键立即解锁"
+                          : "锁定桌面提词窗鼠标穿透，游戏/直播点击不再误触"
+                      }
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-all ${
+                        desktopLyrics.click_through
+                          ? "border-amber-300/55 bg-amber-400/20 text-amber-100 hover:bg-amber-400/30"
+                          : "border-white/15 bg-white/5 text-slate-300 hover:border-amber-300/35 hover:text-amber-200"
+                      }`}
+                    >
+                      {desktopLyrics.click_through ? (
+                        <>
+                          <Unlock className="h-3.5 w-3.5" /> 解锁提词穿透
+                        </>
+                      ) : (
+                        <>
+                          <Lock className="h-3.5 w-3.5" /> 锁穿透
+                        </>
+                      )}
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           </div>
 
@@ -781,6 +943,42 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                         <Film className="h-3 w-3" /> 当前仅播音频 · 点击切到视频画面
                       </button>
                     ) : null}
+                    {(() => {
+                      const primaryTrack = (np.lyrics ?? []).find(
+                        (t) => t.lang !== "trans" && t.lang !== "roma" && t.lines.length > 0,
+                      );
+                      if (!primaryTrack) {
+                        return (
+                          <span
+                            className="rounded-md border border-white/10 bg-white/[0.04] px-2 py-0.5 text-[11px] text-slate-400"
+                            title="当前歌曲暂无可用时间轴歌词"
+                          >
+                            暂无歌词
+                          </span>
+                        );
+                      }
+                      const hasWordTimings = primaryTrack.lines.some(
+                        (l) => (l.words?.length ?? 0) > 0,
+                      );
+                      if (hasWordTimings) {
+                        return (
+                          <span
+                            className="rounded-md border border-emerald-400/35 bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-200"
+                            title="已加载逐字时间轴歌词，支持卡拉OK扫光与逐字弹跳发光特效"
+                          >
+                            逐字卡拉OK
+                          </span>
+                        );
+                      }
+                      return (
+                        <span
+                          className="rounded-md border border-amber-300/30 bg-amber-400/10 px-2 py-0.5 text-[11px] text-amber-200"
+                          title="当前歌曲仅有逐行 LRC 歌词（无逐字时间戳），特效字幕将自动降级为整行高亮切换"
+                        >
+                          逐行歌词（无逐字弹跳）
+                        </span>
+                      );
+                    })()}
                   </div>
                   <h2 className="mt-2 truncate text-2xl font-bold tracking-tight text-white">
                     {np.item.media.title}
@@ -790,14 +988,29 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     {np.item.media.album ? ` · ${np.item.media.album}` : ""}
                   </p>
                   {np.lyric_now?.now.text && (
-                    <p className="mt-2 truncate text-sm font-medium text-amber-300/95">
-                      ♪ {np.lyric_now.now.text}
-                      {np.lyric_trans?.text ? (
-                        <span className="ml-2 text-xs font-normal text-slate-400">
-                          {np.lyric_trans.text}
-                        </span>
-                      ) : null}
-                    </p>
+                    <div className="mt-2 space-y-0.5">
+                      <p className="flex items-center gap-2 truncate text-sm font-medium text-amber-300/95">
+                        <span className="truncate">♪ {np.lyric_now.now.text}</span>
+                        {(np.lyric_now.now.words?.length ?? 0) > 0 && (
+                          <span className="shrink-0 rounded border border-emerald-400/35 bg-emerald-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-emerald-200">
+                            逐字
+                          </span>
+                        )}
+                        {(np.lyric_now.now.furigana?.length ?? 0) > 0 && (
+                          <span className="shrink-0 rounded border border-sky-400/35 bg-sky-500/15 px-1.5 py-0.2 text-[10px] font-semibold text-sky-200">
+                            振假名
+                          </span>
+                        )}
+                      </p>
+                      {(np.lyric_roma?.text || np.lyric_trans?.text) && (
+                        <p className="truncate text-xs text-slate-400">
+                          {np.lyric_roma?.text ? (
+                            <span className="mr-2 text-sky-300/80">{np.lyric_roma.text}</span>
+                          ) : null}
+                          {np.lyric_trans?.text ?? ""}
+                        </p>
+                      )}
+                    </div>
                   )}
                 </>
               ) : (
@@ -841,6 +1054,17 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   fireflyApi.seekPlayback(next);
                 }}
                 onKeyUp={(e) => {
+                  const navKeys = new Set([
+                    "ArrowLeft",
+                    "ArrowRight",
+                    "ArrowUp",
+                    "ArrowDown",
+                    "Home",
+                    "End",
+                    "PageUp",
+                    "PageDown",
+                  ]);
+                  if (!navKeys.has(e.key)) return;
                   const next = Number((e.target as HTMLInputElement).value);
                   setDraggingSeek(null);
                   fireflyApi.seekPlayback(next);
@@ -861,7 +1085,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             </div>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   onClick={() => (np ? fireflyApi.togglePause() : fireflyApi.playNext())}
                   className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 shadow-[0_6px_22px_rgba(245,185,95,0.35)] transition-transform hover:scale-105 active:scale-95"
@@ -922,6 +1146,15 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     <option value="" className="bg-[#0d111e]">
                       默认输出设备
                     </option>
+                    {snapshot.config.audio_output_device &&
+                      !audioDevices.some((d) => d.name === snapshot.config.audio_output_device) && (
+                        <option
+                          value={snapshot.config.audio_output_device}
+                          className="bg-[#0d111e]"
+                        >
+                          {snapshot.config.audio_output_device}（当前未连接）
+                        </option>
+                      )}
                     {audioDevices.map((d) => (
                       <option key={d.name} value={d.name} className="bg-[#0d111e]">
                         {d.name}
@@ -1007,9 +1240,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
               <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-black">
                 <video
                   ref={previewVideoRef}
-                  key={`${np.item.id}-${np.proxy_url ?? ""}`}
-                  src={np.proxy_url ?? undefined}
-                  autoPlay
+                  key={`${np.item.id}-${resolvedProxyUrl ?? ""}`}
+                  src={resolvedProxyUrl}
+                  autoPlay={snapshot.status === "playing"}
                   playsInline
                   preload="auto"
                   muted={!desktopOutputsVideoAudio || snapshot.config.muted}
@@ -1018,7 +1251,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     const v = e.currentTarget;
                     v.playbackRate = videoPlaybackRate;
                     const initSeek = np.initial_seek_secs ?? 0;
-                    const seekKey = `${np.item.id}-${np.proxy_url ?? ""}`;
+                    const seekKey = `${np.item.id}-${resolvedProxyUrl ?? ""}`;
                     if (initSeek > 0.8 && appliedInitialSeekRef.current !== seekKey) {
                       appliedInitialSeekRef.current = seekKey;
                       try {
@@ -1038,26 +1271,37 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     }
                   }}
                   onTimeUpdate={(e) => {
-                    if (draggingSeek !== null) return;
+                    if (draggingSeek !== null || fadeCtrlRef.current.isFadingOut()) return;
+                    if (snapshot.status !== "playing") return;
                     const v = e.currentTarget;
+                    const safeDur =
+                      Number.isFinite(v.duration) && v.duration > 0 ? v.duration : np.duration_secs;
                     if (desktopOutputsVideoAudio) {
-                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur);
                     } else if (
-                      Math.abs(v.currentTime - (np.position_secs || 0)) > 1.5 &&
-                      Date.now() - lastFallbackProgressRef.current > 450
+                      performance.now() - lastExternalAdvancePerfRef.current > 3000 &&
+                      performance.now() - lastFallbackProgressRef.current > 450
                     ) {
-                      // Fallback progress reporter when OBS is not currently open/visible so scrubber & lyrics keep moving
-                      lastFallbackProgressRef.current = Date.now();
-                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, v.duration || np.duration_secs);
+                      // Fallback progress reporter ONLY when OBS hasn't reported progress for >3s
+                      // (prevents OBS <-> Backstage progress tug-of-war while keeping scrubber alive if OBS is closed!)
+                      lastFallbackProgressRef.current = performance.now();
+                      lastOwnFallbackPosRef.current = v.currentTime;
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur);
                     }
                   }}
                   onEnded={() => {
+                    if (fadeCtrlRef.current.isFadingOut()) return;
                     const endedId = np.item.id;
+                    if (endedFallbackTimerRef.current) {
+                      window.clearTimeout(endedFallbackTimerRef.current);
+                      endedFallbackTimerRef.current = null;
+                    }
                     if (desktopOutputsVideoAudio) {
                       fireflyApi.reportVideoEnded(endedId);
                     } else {
                       // Give OBS overlay priority if open; fallback after 1.5s so playback never stalls if OBS isn't open
-                      window.setTimeout(() => {
+                      endedFallbackTimerRef.current = window.setTimeout(() => {
+                        endedFallbackTimerRef.current = null;
                         fireflyApi.reportVideoEnded(endedId);
                       }, 1500);
                     }
@@ -1160,11 +1404,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
       </div>
 
       {/* Bottom Split: Queue/Idle/History + Live Danmaku & Simulator */}
-      <div className="grid shrink-0 grid-cols-1 gap-5 lg:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Queue Panel */}
-        <div className="glass-panel flex h-[480px] min-h-0 flex-col overflow-hidden rounded-3xl p-5 lg:col-span-7">
+        <div className="glass-panel flex h-[480px] min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl p-5 xl:col-span-7">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1 rounded-xl border border-white/10 bg-black/25 p-1">
+            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-black/25 p-1">
               <button
                 onClick={() => setListTab("queue")}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
@@ -1355,7 +1599,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
         </div>
 
         {/* Live Danmaku + Simulator Panel */}
-        <div className="glass-panel flex h-[480px] min-h-0 flex-col overflow-hidden rounded-3xl p-5 lg:col-span-5">
+        <div className="glass-panel flex h-[480px] min-h-0 min-w-0 flex-col overflow-hidden rounded-3xl p-5 xl:col-span-5">
           <div className="mb-3 flex shrink-0 items-center justify-between">
             <div className="flex items-center gap-2">
               <MessageSquare className="h-4 w-4 text-amber-300" />
@@ -1458,12 +1702,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 SC ¥{Math.max(30, mockScPrice || 50)} 点歌插队
               </button>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <input
                 value={mockUser}
                 onChange={(e) => setMockUser(e.target.value)}
                 placeholder="模拟昵称"
-                className="w-24 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
+                className="w-24 shrink-0 rounded-xl border border-white/10 bg-black/35 px-2.5 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
               />
               <select
                 value={mockRole}
@@ -1512,17 +1756,18 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 onChange={(e) => setMockText(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && sendMock()}
                 placeholder="输入弹幕指令测试..."
-                className="min-w-0 flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
+                className="min-w-[140px] flex-1 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-amber-300/40"
               />
               <button
                 onClick={() => sendMock()}
-                className="inline-flex items-center gap-1 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300"
               >
                 <Send className="h-3.5 w-3.5" /> 发送
               </button>
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );

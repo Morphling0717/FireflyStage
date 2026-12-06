@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BookmarkPlus, Film, FolderInput, Loader2, Music2, Play, Plus, Search } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
 import { formatTime, providerBadge, type MediaInfo, type StageSnapshot } from "../types";
@@ -35,19 +35,34 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
   const [targetPlaylistId, setTargetPlaylistId] = useState<string>("__new__");
   const [importing, setImporting] = useState(false);
   const [importMsg, setImportMsg] = useState<string | null>(null);
+  const searchSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (
+      targetPlaylistId !== "__new__" &&
+      !snapshot.saved_playlists.some((p) => p.id === targetPlaylistId)
+    ) {
+      setTargetPlaylistId("__new__");
+    }
+  }, [snapshot.saved_playlists, targetPlaylistId]);
 
   const doSearch = async () => {
     const q = keyword.trim();
     if (!q) return;
+    const seq = ++searchSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const items = await fireflyApi.searchMedia(provider, q, 1, 20);
+      if (seq !== searchSeqRef.current) return;
       setResults(items);
     } catch (e) {
+      if (seq !== searchSeqRef.current) return;
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (seq === searchSeqRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -69,7 +84,8 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
   };
 
   return (
-    <div className="flex h-full flex-col gap-5 overflow-y-auto p-6">
+    <div className="h-full overflow-y-auto p-4 sm:p-6">
+      <div className="flex flex-col gap-5">
       {/* Search Header Card */}
       <div className="glass-panel rounded-3xl p-6">
         <h2 className="text-lg font-bold text-white">全网搜歌 & BV 视频直达</h2>
@@ -165,7 +181,7 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
             onChange={(e) => setPlaylistUri(e.target.value)}
             onKeyDown={(e) => e.key === "Enter" && doImportIdle()}
             placeholder="粘贴歌单 / B站收藏夹 / 合集链接或本地目录路径..."
-            className="min-w-[240px] flex-1 rounded-xl border border-white/10 bg-black/35 px-3.5 py-2 text-xs text-white outline-none focus:border-amber-300/40"
+            className="min-w-[180px] flex-1 rounded-xl border border-white/10 bg-black/35 px-3.5 py-2 text-xs text-white outline-none focus:border-amber-300/40"
           />
           <button
             onClick={doImportIdle}
@@ -179,7 +195,7 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
       </div>
 
       {/* Results List */}
-      <div className="glass-panel flex-1 rounded-3xl p-5">
+      <div className="glass-panel rounded-3xl p-5">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold text-white">搜索结果 ({results.length})</span>
         </div>
@@ -278,6 +294,7 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
             })}
           </div>
         )}
+      </div>
       </div>
     </div>
   );
