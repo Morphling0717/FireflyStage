@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { BookmarkPlus, Film, FolderInput, Loader2, Music2, Play, Plus, Search } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
+import { CoverImage } from "./CoverImage";
 import { formatTime, providerBadge, type MediaInfo, type StageSnapshot } from "../types";
 
 const SOURCES = [
@@ -216,18 +217,17 @@ export const SearchRequestPanel: React.FC<SearchRequestPanelProps> = ({
                   className="flex items-center gap-3 rounded-2xl border border-white/[0.06] bg-white/[0.03] p-3 transition-all hover:border-amber-300/25 hover:bg-white/[0.055]"
                 >
                   <div className="h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-white/10 bg-slate-900">
-                    {item.cover.url ? (
-                      <img
-                        src={item.cover.url}
-                        alt={item.title}
-                        className="h-full w-full object-cover"
-                        referrerPolicy="no-referrer"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full items-center justify-center text-slate-600">
-                        <Music2 className="h-6 w-6" />
-                      </div>
-                    )}
+                    <CoverImage
+                      src={item.cover.url}
+                      alt={item.title}
+                      className="h-full w-full object-cover"
+                      serverPort={snapshot.config.server_port}
+                      fallback={
+                        <div className="flex h-full w-full items-center justify-center text-slate-600">
+                          <Music2 className="h-6 w-6" />
+                        </div>
+                      }
+                    />
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">

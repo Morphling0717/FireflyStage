@@ -1,7 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { ObsOverlayView, type ObsWidgetMode } from "./components/ObsOverlayView";
-import { resolveVideoWidget, type EngineEvent, type StageSnapshot } from "./types";
+import { applyEngineEvent } from "./utils/engineEvents";
+import {
+  resolveLyricsWidget,
+  resolveVideoWidget,
+  stageOutputToNowPlaying,
+  type EngineEvent,
+  type ObsSourceParam,
+  type PlayerStatus,
+  type StageSnapshot,
+} from "./types";
 import "./index.css";
 
 function parseWidgetParam(): ObsWidgetMode {
@@ -9,6 +18,15 @@ function parseWidgetParam(): ObsWidgetMode {
   const w = (params.get("widget") || "").trim().toLowerCase();
   if (w === "board" || w === "video" || w === "lyrics" || w === "spectrum" || w === "all") {
     return w;
+  }
+  return "auto";
+}
+
+function parseSourceParam(): ObsSourceParam {
+  const params = new URLSearchParams(window.location.search);
+  const s = (params.get("source") || "").trim().toLowerCase();
+  if (s === "internal" || s === "wesing") {
+    return s;
   }
   return "auto";
 }
@@ -24,6 +42,7 @@ const ObsOverlayApp: React.FC = () => {
   const resyncTimerRef = useRef<number | null>(null);
   const hasWsSnapshotRef = useRef(false);
   const widgetMode = useMemo(() => parseWidgetParam(), []);
+  const sourceParam = useMemo(() => parseSourceParam(), []);
 
   const fetchFreshSnapshot = async () => {
     try {
@@ -64,70 +83,16 @@ const ObsOverlayApp: React.FC = () => {
       ws.onmessage = (evt) => {
         try {
           const ev = JSON.parse(evt.data) as EngineEvent;
-          switch (ev.event) {
-            case "snapshot":
-              hasWsSnapshotRef.current = true;
-              setSnapshot(ev.data);
-              break;
-            case "status_changed":
-              setSnapshot((prev) => (prev ? { ...prev, status: ev.data } : prev));
-              break;
-            case "now_playing_changed":
-              setSnapshot((prev) => (prev ? { ...prev, now_playing: ev.data } : prev));
-              break;
-            case "progress_tick":
-              setSnapshot((prev) => {
-                if (!prev || !prev.now_playing) return prev;
-                return {
-                  ...prev,
-                  now_playing: {
-                    ...prev.now_playing,
-                    position_secs: ev.data.position_secs,
-                    position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
-                    duration_secs: ev.data.duration_secs,
-                    lyric_now: ev.data.lyric_now,
-                    lyric_trans: ev.data.lyric_trans,
-                    lyric_roma: ev.data.lyric_roma,
-                  },
-                };
-              });
-              break;
-            case "queue_updated":
-              setSnapshot((prev) => (prev ? { ...prev, queue: ev.data } : prev));
-              break;
-            case "config_updated":
-              setSnapshot((prev) => (prev ? { ...prev, config: ev.data } : prev));
-              break;
-            case "video_seek":
-              setVideoSeekSignal((prev) => ({
-                seq: (prev?.seq ?? 0) + 1,
-                trackId: ev.data.track_id,
-                secs: ev.data.position_secs,
-              }));
-              setSnapshot((prev) =>
-                prev && prev.now_playing && prev.now_playing.item.id === ev.data.track_id
-                  ? {
-                      ...prev,
-                      now_playing: {
-                        ...prev.now_playing,
-                        position_secs: ev.data.position_secs,
-                        initial_seek_secs: ev.data.position_secs,
-                      },
-                    }
-                  : prev,
-              );
-              break;
-            case "video_playback_rate_changed":
-              setSnapshot((prev) =>
-                prev
-                  ? {
-                      ...prev,
-                      config: { ...prev.config, video_playback_rate: ev.data },
-                    }
-                  : prev,
-              );
-              break;
+          if (ev.event === "snapshot") {
+            hasWsSnapshotRef.current = true;
+          } else if (ev.event === "video_seek") {
+            setVideoSeekSignal((prev) => ({
+              seq: (prev?.seq ?? 0) + 1,
+              trackId: ev.data.track_id,
+              secs: ev.data.position_secs,
+            }));
           }
+          setSnapshot((prev) => applyEngineEvent(prev, ev));
         } catch {
           // ignore malformed payload
         }
@@ -185,27 +150,77 @@ const ObsOverlayApp: React.FC = () => {
   const isLyricsOnly = widgetMode === "lyrics";
   const isSpectrumOnly = widgetMode === "spectrum";
   const videoFillCanvas = resolveVideoWidget(snapshot.config.overlay).fill_canvas;
+
+  // Select routed stage output based on `?widget=` and `?source=auto|internal|wesing`:
+  // - Video widget ALWAYS stays bound to internal BV VideoStage.
+  // - `?source=internal` locks to internal FireflyStage.
+  // - `?source=wesing` locks to dedicated WeSing view.
+  // - `?source=auto` follows StageRouter (Prior WeSing > Normal Internal/GSMTC) for lyrics/spectrum,
+  //   and optionally shows active external song on the board header when `show_external_on_board !== false`.
+  let effectiveStatus: PlayerStatus = snapshot.status;
+  let effectiveNowPlaying = snapshot.now_playing ?? null;
+  // Video playback rate ONLY applies to BV `video_stage` tracks; normal audio always runs at 1.0x!
+  let effectiveRate =
+    snapshot.now_playing?.effective_mode === "video_stage"
+      ? (snapshot.config.video_playback_rate ?? 1)
+      : 1;
+
+  if (!isVideoOnly) {
+    if (sourceParam === "wesing") {
+      if (snapshot.wesing_output) {
+        effectiveStatus = snapshot.wesing_output.status;
+        effectiveNowPlaying = stageOutputToNowPlaying(snapshot.wesing_output);
+        effectiveRate = snapshot.wesing_output.playback_rate ?? 1;
+      } else {
+        effectiveStatus = "idle";
+        effectiveNowPlaying = null;
+      }
+    } else if (sourceParam === "auto" && snapshot.stage_output) {
+      const isExternalStage = snapshot.stage_output.source !== "internal";
+      const allowExternalForThisWidget =
+        isLyricsOnly ||
+        isSpectrumOnly ||
+        snapshot.config.capture?.show_external_on_board !== false;
+      if (isExternalStage && allowExternalForThisWidget) {
+        effectiveStatus = snapshot.stage_output.status;
+        effectiveNowPlaying = stageOutputToNowPlaying(snapshot.stage_output);
+        effectiveRate = snapshot.stage_output.playback_rate ?? 1;
+      }
+    }
+  }
+
   const isCombinedFullscreenVideo =
     (widgetMode === "all" ||
       (widgetMode === "auto" && snapshot.config.overlay.separate_video_source === false)) &&
     snapshot.config.overlay.video_layout === "fullscreen" &&
-    snapshot.now_playing?.effective_mode === "video_stage";
+    effectiveNowPlaying?.effective_mode === "video_stage";
+
+  const lyricsAlign = resolveLyricsWidget(snapshot.config.overlay).align;
+  const lyricsJustify =
+    lyricsAlign === "left"
+      ? "justify-start"
+      : lyricsAlign === "right"
+      ? "justify-end"
+      : "justify-center";
 
   return (
     <div
       className={
         (isVideoOnly && videoFillCanvas) || isCombinedFullscreenVideo
           ? "h-full w-full"
-          : isLyricsOnly || isSpectrumOnly
-          ? "w-full p-2"
+          : isLyricsOnly
+          ? `flex w-full ${lyricsJustify} p-2`
+          : isSpectrumOnly
+          ? "flex w-full justify-center p-2"
           : "p-2"
       }
       style={{ background: "transparent", backgroundColor: "rgba(0, 0, 0, 0)" }}
     >
       <ObsOverlayView
         widget={widgetMode}
-        status={snapshot.status}
-        nowPlaying={snapshot.now_playing}
+        stageSource={sourceParam}
+        status={effectiveStatus}
+        nowPlaying={effectiveNowPlaying}
         queue={snapshot.queue}
         overlay={snapshot.config.overlay}
         diange={snapshot.config.diange}
@@ -214,7 +229,7 @@ const ObsOverlayApp: React.FC = () => {
         muted={snapshot.config.muted}
         pauseFadeEnabled={snapshot.config.pause_fade_enabled !== false}
         pauseFadeMs={snapshot.config.pause_fade_ms ?? 450}
-        videoPlaybackRate={snapshot.config.video_playback_rate ?? 1}
+        videoPlaybackRate={effectiveRate}
         lyricOffsetMs={snapshot.config.lyric_offset_ms ?? 0}
         serverPort={snapshot.config.server_port}
         videoSeekSignal={videoSeekSignal}

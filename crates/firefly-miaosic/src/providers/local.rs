@@ -36,6 +36,48 @@ impl LocalProvider {
         self.rescan();
     }
 
+    /// Reject Windows UNC/device network paths (`\\server\share`, `//server/share`, `\\?\UNC\...`)
+    /// so untrusted input can NEVER trigger outbound SMB / NTLMv2 authentication or hang worker threads.
+    fn is_forbidden_network_path(raw: &str) -> bool {
+        let s = raw.trim();
+        if s.starts_with(r"\\") || s.starts_with("//") {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if let Some(Component::Prefix(p)) = Path::new(s).components().next() {
+                if matches!(
+                    p.kind(),
+                    Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Validate that `raw` is a safe local path strictly inside at least one configured `self.dirs`.
+    /// Fails closed when `self.dirs` is empty or the path escapes configured music directories.
+    fn resolve_allowed_path(&self, raw: &str) -> Option<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || Self::is_forbidden_network_path(trimmed) {
+            return None;
+        }
+        let dirs = self.dirs.read();
+        if dirs.is_empty() {
+            return None;
+        }
+        let canon = std::fs::canonicalize(Path::new(trimmed)).ok()?;
+        let allowed = dirs.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|croot| canon.starts_with(&croot))
+                .unwrap_or(false)
+        });
+        allowed.then_some(canon)
+    }
+
     pub fn rescan(&self) {
         let dirs = self.dirs.read().clone();
         let mut found = Vec::new();
@@ -172,19 +214,21 @@ impl MediaProvider for LocalProvider {
     }
 
     fn match_media(&self, input: &str) -> Option<MediaMeta> {
-        let p = Path::new(input.trim());
-        if p.is_file() && is_supported_audio(p) {
-            return Some(MediaMeta::new(self.name(), p.to_string_lossy().to_string()));
+        let canon = self.resolve_allowed_path(input)?;
+        if canon.is_file() && is_supported_audio(&canon) {
+            return Some(MediaMeta::new(self.name(), canon.to_string_lossy().to_string()));
         }
         None
     }
 
     async fn get_media_info(&self, meta: &MediaMeta) -> Result<MediaInfo> {
-        let p = Path::new(&meta.identifier);
-        if !p.is_file() {
+        let canon = self
+            .resolve_allowed_path(&meta.identifier)
+            .ok_or_else(|| MiaosicError::NotFound(meta.identifier.clone()))?;
+        if !canon.is_file() || !is_supported_audio(&canon) {
             return Err(MiaosicError::NotFound(meta.identifier.clone()));
         }
-        Ok(read_local_media_info(p))
+        Ok(read_local_media_info(&canon))
     }
 
     async fn get_media_urls(
@@ -193,12 +237,14 @@ impl MediaProvider for LocalProvider {
         _quality: Quality,
         _prefer_video: bool,
     ) -> Result<Vec<MediaUrl>> {
-        let p = Path::new(&meta.identifier);
-        if !p.is_file() {
+        let canon = self
+            .resolve_allowed_path(&meta.identifier)
+            .ok_or_else(|| MiaosicError::NotFound(meta.identifier.clone()))?;
+        if !canon.is_file() || !is_supported_audio(&canon) {
             return Err(MiaosicError::NotFound(meta.identifier.clone()));
         }
         Ok(vec![MediaUrl {
-            url: format!("file://{}", meta.identifier),
+            url: format!("file://{}", canon.to_string_lossy()),
             quality: Quality::Sq,
             stream_kind: MediaKind::Audio,
             headers: HashMap::new(),
@@ -207,7 +253,10 @@ impl MediaProvider for LocalProvider {
     }
 
     async fn get_media_lyrics(&self, meta: &MediaMeta) -> Result<Vec<Lyrics>> {
-        let base = Path::new(&meta.identifier);
+        let Some(canon) = self.resolve_allowed_path(&meta.identifier) else {
+            return Ok(Vec::new());
+        };
+        let base = canon.as_path();
 
         // 1. Prefer word-level sidecar lyric files in priority order: .krc -> .qrc -> .yrc -> .lrc
         let krc_path = base.with_extension("krc");
@@ -301,20 +350,22 @@ impl MediaProvider for LocalProvider {
 
     fn match_playlist(&self, input: &str) -> Option<MediaMeta> {
         let cleaned = input.trim().trim_matches('"').trim_matches('\'').trim();
-        let p = Path::new(cleaned);
-        if p.is_dir() {
-            return Some(MediaMeta::new(self.name(), p.to_string_lossy().to_string()));
+        let canon = self.resolve_allowed_path(cleaned)?;
+        if canon.is_dir() {
+            return Some(MediaMeta::new(self.name(), canon.to_string_lossy().to_string()));
         }
         None
     }
 
     async fn get_playlist(&self, meta: &MediaMeta) -> Result<Playlist> {
-        let dir = Path::new(&meta.identifier);
+        let dir = self
+            .resolve_allowed_path(&meta.identifier)
+            .ok_or_else(|| MiaosicError::NotFound(meta.identifier.clone()))?;
         if !dir.is_dir() {
             return Err(MiaosicError::NotFound(meta.identifier.clone()));
         }
         let mut medias = Vec::new();
-        for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(&dir).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
             if path.is_file() && is_supported_audio(path) {
                 medias.push(read_local_media_info(path));
@@ -364,5 +415,46 @@ mod tests {
         assert_eq!(tracks[0].lines[0].words.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_provider_blocks_unc_paths_and_out_of_root_files() {
+        let base = std::env::temp_dir().join(format!(
+            "firefly_local_sec_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let allowed_dir = base.join("allowed");
+        let secret_dir = base.join("secret");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let ok_mp3 = allowed_dir.join("ok.mp3");
+        let bad_mp3 = secret_dir.join("private.mp3");
+        std::fs::write(&ok_mp3, b"dummy").unwrap();
+        std::fs::write(&bad_mp3, b"dummy").unwrap();
+
+        // Empty dirs -> fails closed for all paths
+        let empty = LocalProvider::new(Vec::new());
+        assert!(empty.match_media(&ok_mp3.to_string_lossy()).is_none());
+        assert!(empty.match_media(r"\\192.0.2.1\share\evil.mp3").is_none());
+        assert!(empty.match_media("//192.0.2.1/share/evil.mp3").is_none());
+
+        // Configured dir -> allows in-root, rejects sibling directory & UNC paths
+        let scoped = LocalProvider::new(vec![allowed_dir.clone()]);
+        assert!(scoped.match_media(&ok_mp3.to_string_lossy()).is_some());
+        assert!(scoped.match_media(&bad_mp3.to_string_lossy()).is_none());
+        assert!(scoped.match_media(r"\\192.0.2.1\share\evil.mp3").is_none());
+        assert!(scoped
+            .get_media_urls(
+                &MediaMeta::new("local", bad_mp3.to_string_lossy().to_string()),
+                Quality::Sq,
+                false
+            )
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

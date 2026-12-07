@@ -4,10 +4,13 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { GripHorizontal, Lock, Minus, Plus, RotateCcw, X } from "lucide-react";
 import { fireflyApi, isTauriRuntime } from "./api/bridge";
 import { LyricStage } from "./components/LyricStage";
+import { applyEngineEvent } from "./utils/engineEvents";
 import {
   resolveLyricsWidget,
+  stageOutputToNowPlaying,
   type DesktopLyricsStatus,
   type EngineEvent,
+  type PlayerStatus,
   type StageSnapshot,
 } from "./types";
 import "./index.css";
@@ -62,6 +65,8 @@ const DesktopLyricsApp: React.FC = () => {
   });
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const stageContentRef = useRef<HTMLDivElement | null>(null);
+  const hasWsSnapshotRef = useRef(false);
+  const serverPortLockedRef = useRef(false);
   const [stageFitScale, setStageFitScale] = useState(1);
 
   // Layer 1: Hold a lightweight WebLock while mounted so Windows Edge WebView2 never suspends
@@ -109,8 +114,11 @@ const DesktopLyricsApp: React.FC = () => {
       try {
         const snap = await fireflyApi.getSnapshot();
         if (alive) {
-          setSnapshot(snap);
-          if (snap.config?.server_port) {
+          if (!hasWsSnapshotRef.current) {
+            setSnapshot(snap);
+          }
+          if (!serverPortLockedRef.current && snap.config?.server_port) {
+            serverPortLockedRef.current = true;
             setServerPort(snap.config.server_port);
           }
         }
@@ -127,8 +135,11 @@ const DesktopLyricsApp: React.FC = () => {
           if (res.ok) {
             const snap = (await res.json()) as StageSnapshot;
             if (alive) {
-              setSnapshot(snap);
-              if (snap.config?.server_port) {
+              if (!hasWsSnapshotRef.current) {
+                setSnapshot(snap);
+              }
+              if (!serverPortLockedRef.current && snap.config?.server_port) {
+                serverPortLockedRef.current = true;
                 setServerPort(snap.config.server_port);
               }
             }
@@ -174,74 +185,16 @@ const DesktopLyricsApp: React.FC = () => {
     let retryTimer: number | null = null;
 
     const applyEvent = (ev: EngineEvent) => {
-      switch (ev.event) {
-        case "snapshot":
-          setSnapshot(ev.data);
-          if (ev.data.config?.server_port) {
-            setServerPort(ev.data.config.server_port);
-          }
-          break;
-        case "status_changed":
-          setSnapshot((prev) => (prev ? { ...prev, status: ev.data } : prev));
-          break;
-        case "now_playing_changed":
-          setSnapshot((prev) => (prev ? { ...prev, now_playing: ev.data } : prev));
-          break;
-        case "progress_tick":
-          setSnapshot((prev) => {
-            if (!prev || !prev.now_playing) return prev;
-            const nextStatus =
-              ev.data.is_paused === true
-                ? "paused"
-                : ev.data.is_paused === false && prev.status === "paused"
-                ? "playing"
-                : prev.status;
-            return {
-              ...prev,
-              status: nextStatus,
-              now_playing: {
-                ...prev.now_playing,
-                position_secs: ev.data.position_secs,
-                position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
-                duration_secs: ev.data.duration_secs,
-                lyric_now: ev.data.lyric_now,
-                lyric_trans: ev.data.lyric_trans,
-                lyric_roma: ev.data.lyric_roma,
-              },
-            };
-          });
-          break;
-        case "video_seek":
-          setSnapshot((prev) =>
-            prev && prev.now_playing && prev.now_playing.item.id === ev.data.track_id
-              ? {
-                  ...prev,
-                  now_playing: {
-                    ...prev.now_playing,
-                    position_secs: ev.data.position_secs,
-                  },
-                }
-              : prev,
-          );
-          break;
-        case "video_playback_rate_changed":
-          setSnapshot((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  config: { ...prev.config, video_playback_rate: ev.data },
-                }
-              : prev,
-          );
-          break;
-        case "config_updated":
-          setSnapshot((prev) => (prev ? { ...prev, config: ev.data } : prev));
-          // Do NOT switch `serverPort` mid-session — port changes only take effect after restart,
-          // so switching it live would break the active WebSocket connection!
-          break;
-        default:
-          break;
+      if (ev.event === "snapshot") {
+        hasWsSnapshotRef.current = true;
+        // Freeze runtime WS port once locked so changing server_port in Settings (restart-only)
+        // never breaks the live teleprompter WebSocket mid-session!
+        if (!serverPortLockedRef.current && ev.data.config?.server_port) {
+          serverPortLockedRef.current = true;
+          setServerPort(ev.data.config.server_port);
+        }
       }
+      setSnapshot((prev) => applyEngineEvent(prev, ev));
     };
 
     const wsUrl =
@@ -269,6 +222,8 @@ const DesktopLyricsApp: React.FC = () => {
         }
       };
       ws.onclose = () => {
+        // Reset WS snapshot lock so `visibilitychange` can resync cleanly if WS dropped while hidden!
+        hasWsSnapshotRef.current = false;
         if (!closed) {
           retryTimer = window.setTimeout(connect, 1500);
         }
@@ -299,12 +254,12 @@ const DesktopLyricsApp: React.FC = () => {
   };
 
   const adjustOffset = (deltaMs: number | null) => {
-    if (!snapshot) return;
-    const cur = snapshot.config.lyric_offset_ms ?? 0;
-    const next = deltaMs === null ? 0 : Math.max(-2000, Math.min(2000, cur + deltaMs));
-    fireflyApi.updateConfig({
-      ...snapshot.config,
-      lyric_offset_ms: next,
+    setSnapshot((prev) => {
+      if (!prev) return prev;
+      const cur = prev.config.lyric_offset_ms ?? 0;
+      const next = deltaMs === null ? 0 : Math.max(-2000, Math.min(2000, cur + deltaMs));
+      fireflyApi.setLyricOffsetMs(next).catch(() => {});
+      return { ...prev, config: { ...prev.config, lyric_offset_ms: next } };
     });
   };
 
@@ -324,8 +279,25 @@ const DesktopLyricsApp: React.FC = () => {
         video_layout: "card",
       });
 
+  const externalActiveView =
+    snapshot?.stage_output && snapshot.stage_output.source !== "internal"
+      ? snapshot.stage_output
+      : null;
+  const activeNp = useMemo(
+    () => (externalActiveView ? stageOutputToNowPlaying(externalActiveView) : snapshot?.now_playing ?? null),
+    [externalActiveView, snapshot?.now_playing],
+  );
+  const activeStatus: PlayerStatus = externalActiveView
+    ? externalActiveView.status
+    : snapshot?.status ?? "idle";
+  const activeRate = externalActiveView
+    ? externalActiveView.playback_rate ?? 1
+    : snapshot?.now_playing?.effective_mode === "video_stage"
+      ? (snapshot.config.video_playback_rate ?? 1)
+      : 1;
+
   const lyricCapability = useMemo(() => {
-    const np = snapshot?.now_playing;
+    const np = activeNp;
     if (!np) return { label: "待命中", tone: "slate" as const, hasLyrics: false };
     const primary = (np.lyrics ?? []).find(
       (t) => t.lang !== "trans" && t.lang !== "roma" && t.lines.length > 0,
@@ -338,11 +310,11 @@ const DesktopLyricsApp: React.FC = () => {
       return { label: "逐字卡拉OK", tone: "emerald" as const, hasLyrics: true };
     }
     return { label: "逐行歌词", tone: "amber" as const, hasLyrics: true };
-  }, [snapshot?.now_playing]);
+  }, [activeNp]);
 
   const offsetMs = snapshot?.config.lyric_offset_ms ?? 0;
   const locked = winState.click_through;
-  const np = snapshot?.now_playing;
+  const np = activeNp;
 
   // Auto-fit lyric stage inside the middle flex region whenever the teleprompter window is shrunk
   // so lyrics NEVER clip or overlap the top control bar or bottom guidance hint!
@@ -359,7 +331,7 @@ const DesktopLyricsApp: React.FC = () => {
       if (boxW <= 0 || boxH <= 0 || contentH <= 0) return;
       const fitW = contentW > boxW ? boxW / contentW : 1;
       const fitH = contentH > boxH ? boxH / contentH : 1;
-      const next = Math.max(0.35, Math.min(1, fitW, fitH));
+      const next = Math.max(0.2, Math.min(1, fitW, fitH));
       const rounded = Math.round(next * 100) / 100;
       setStageFitScale((prev) => (Math.abs(prev - rounded) > 0.015 ? rounded : prev));
     };
@@ -370,12 +342,21 @@ const DesktopLyricsApp: React.FC = () => {
     ro.observe(box);
     ro.observe(content);
     return () => ro.disconnect();
-  }, [np?.item.id, np?.lyric_now?.now.text, lyricsCfg.font_scale, lyricsCfg.effect_style, lyricsCfg.show_prev_next]);
+  }, [
+    np?.item.id,
+    np?.lyric_now?.now.text,
+    lyricsCfg.font_scale,
+    lyricsCfg.effect_style,
+    lyricsCfg.show_prev_next,
+    lyricsCfg.show_roma,
+    lyricsCfg.show_translation,
+    lyricsCfg.show_furigana,
+  ]);
 
   return (
     <div
       onMouseDown={startDrag}
-      className={`relative flex h-screen w-screen flex-col overflow-hidden px-3 py-2 transition-colors duration-200 ${
+      className={`relative flex h-screen w-screen flex-col overflow-hidden px-3 py-2 [@media(max-height:175px)]:py-1 transition-colors duration-200 ${
         locked
           ? "bg-transparent"
           : "cursor-move rounded-2xl border border-amber-300/35 bg-slate-950/78 shadow-[0_12px_40px_rgba(0,0,0,0.65)] backdrop-blur-md"
@@ -396,6 +377,14 @@ const DesktopLyricsApp: React.FC = () => {
             <GripHorizontal className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">桌面提词窗</span>
           </span>
+          {externalActiveView && (
+            <span className="truncate rounded-full border border-amber-300/45 bg-amber-400/20 px-1.5 py-0.2 text-[10px] font-semibold text-amber-100">
+              {externalActiveView.source_label}
+              {externalActiveView.routing_state.state === "holding"
+                ? ` · 宽限 ${Math.max(1, Math.ceil(externalActiveView.routing_state.remaining_ms / 1000))}s`
+                : ""}
+            </span>
+          )}
           <span
             className={`truncate rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${
               lyricCapability.tone === "emerald"
@@ -484,11 +473,11 @@ const DesktopLyricsApp: React.FC = () => {
             </div>
           ) : (
             <LyricStage
-              status={snapshot?.status ?? "idle"}
-              nowPlaying={snapshot?.now_playing}
+              status={activeStatus}
+              nowPlaying={activeNp}
               lyricsCfg={lyricsCfg}
               lyricOffsetMs={offsetMs}
-              videoPlaybackRate={snapshot?.config.video_playback_rate ?? 1.0}
+              videoPlaybackRate={activeRate}
               isLiveObs={false}
               isDesktopTeleprompter={true}
               fontFamily={buildFontStack(lyricsCfg.font_family)}
@@ -497,10 +486,10 @@ const DesktopLyricsApp: React.FC = () => {
         </div>
       </div>
 
-      {/* Single-line normal-flow unlock guidance footer (never wraps over lyrics) */}
+      {/* Single-line normal-flow unlock guidance footer (hidden on ultra-short <=175px windows so lyrics get full room) */}
       <div
         aria-hidden={locked}
-        className={`pointer-events-none shrink-0 truncate px-2 text-center text-[10px] leading-4 text-slate-400/90 transition-opacity duration-200 ${
+        className={`pointer-events-none shrink-0 truncate px-2 text-center text-[10px] leading-4 text-slate-400/90 transition-opacity duration-200 [@media(max-height:175px)]:hidden ${
           locked ? "select-none opacity-0" : "opacity-100"
         }`}
       >

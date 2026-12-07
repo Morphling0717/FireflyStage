@@ -1,5 +1,8 @@
 use crate::config::AppConfig;
-use crate::model::{NowPlaying, PlayerStatus, QueueItem, StageSnapshot, ToastNotice};
+use crate::model::{
+    CaptureOverview, NowPlaying, PlayerStatus, QueueItem, StageOutputView, StageSnapshot,
+    StageSourceKind, ToastNotice,
+};
 use crate::updater::UpdateCheckResult;
 use firefly_liveroom::{ConnectionState, DanmakuMessage, RoomStatusInfo};
 use firefly_miaosic::{LyricContext, LyricLine};
@@ -45,6 +48,27 @@ pub enum EngineEvent {
         position_secs: f64,
     },
     VideoPlaybackRateChanged(f32),
+    StageOutputChanged {
+        auto_view: Option<StageOutputView>,
+        wesing_view: Option<StageOutputView>,
+        capture: CaptureOverview,
+    },
+    StageProgressTick {
+        source: StageSourceKind,
+        source_id: String,
+        position_secs: f64,
+        duration_secs: f64,
+        lyric_now: Option<LyricContext>,
+        lyric_trans: Option<LyricLine>,
+        #[serde(default)]
+        lyric_roma: Option<LyricLine>,
+        #[serde(default)]
+        server_ts_ms: i64,
+        #[serde(default)]
+        is_paused: bool,
+        #[serde(default = "default_playback_rate")]
+        playback_rate: f32,
+    },
     FocusMainWindow,
     Toast(ToastNotice),
 }

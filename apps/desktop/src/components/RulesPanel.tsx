@@ -8,6 +8,7 @@ import {
   FileText,
   FolderOpen,
   Layers,
+  Mic,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -20,10 +21,12 @@ import { fireflyApi } from "../api/bridge";
 import {
   getAutoPlayMode,
   providerBadge,
+  resolveCaptureConfig,
   type AppConfig,
   type AudioBackendKind,
   type AutoPlayMode,
   type BlacklistKind,
+  type CaptureRouterConfig,
   type FireflyBackupBundle,
   type MpvProbeResult,
   type StageSnapshot,
@@ -34,6 +37,121 @@ interface RulesPanelProps {
   onCheckUpdate?: () => void;
   checkingUpdate?: boolean;
 }
+
+/** Local-draft text input that commits on blur/Enter without interrupting Chinese IME composition. */
+const DraftTextInput: React.FC<{
+  value: string;
+  onCommit: (next: string) => void;
+  placeholder?: string;
+  className?: string;
+}> = ({ value, onCommit, placeholder, className }) => {
+  const [draft, setDraft] = useState(value);
+  const focusedRef = useRef(false);
+  const composingRef = useRef(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(value);
+    }
+  }, [value]);
+
+  const flush = () => {
+    const cur = draftRef.current;
+    if (cur !== value) {
+      onCommit(cur);
+    }
+  };
+
+  return (
+    <input
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onCompositionStart={() => {
+        composingRef.current = true;
+      }}
+      onCompositionEnd={(e) => {
+        composingRef.current = false;
+        setDraft(e.currentTarget.value);
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        focusedRef.current = false;
+        flush();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && !composingRef.current) {
+          flush();
+          e.currentTarget.blur();
+        }
+      }}
+      placeholder={placeholder}
+      className={className}
+    />
+  );
+};
+
+/** Local-draft integer input that allows clearing/backspacing freely and clamps on blur/Enter. */
+const DraftIntInput: React.FC<{
+  value: number;
+  min?: number;
+  max?: number;
+  onCommit: (next: number) => void;
+  className?: string;
+}> = ({ value, min = 0, max, onCommit, className }) => {
+  const [draft, setDraft] = useState(String(value));
+  const focusedRef = useRef(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(String(value));
+    }
+  }, [value]);
+
+  const flush = () => {
+    const raw = draftRef.current.trim();
+    const parsed = Number(raw);
+    if (!raw || !Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    let clamped = Math.max(min, Math.round(parsed));
+    if (max !== undefined) clamped = Math.min(max, clamped);
+    setDraft(String(clamped));
+    if (clamped !== value) {
+      onCommit(clamped);
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={() => {
+        focusedRef.current = false;
+        flush();
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          flush();
+          e.currentTarget.blur();
+        }
+      }}
+      className={className}
+    />
+  );
+};
 
 export const RulesPanel: React.FC<RulesPanelProps> = ({
   snapshot,
@@ -46,6 +164,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   const [blExact, setBlExact] = useState(false);
   const [blError, setBlError] = useState<string | null>(null);
   const [newLocalDir, setNewLocalDir] = useState("");
+  const [newIgnoredApp, setNewIgnoredApp] = useState("");
+  const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
+  const sliderTimersRef = useRef<Record<string, number>>({});
+  const sliderPendingRef = useRef<Record<string, () => void>>({});
   const [mpvPathDraft, setMpvPathDraft] = useState(snapshot.config.mpv_path);
   const [mpvArgsDraft, setMpvArgsDraft] = useState(snapshot.config.mpv_extra_args);
   const [priorityDrafts, setPriorityDrafts] = useState<Record<string, string>>({});
@@ -63,12 +185,6 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
     setMpvArgsDraft(snapshot.config.mpv_extra_args);
   }, [snapshot.config.mpv_extra_args]);
 
-  const parseSafeNonNegInt = (raw: string): number | null => {
-    const n = Number(raw);
-    if (!Number.isFinite(n)) return null;
-    return Math.max(0, Math.round(n));
-  };
-
   const handleExportBackup = async () => {
     setBackupBusy(true);
     setBackupNotice(null);
@@ -84,7 +200,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60000);
       setBackupNotice({
         ok: true,
         msg: `已导出备份（${bundle.saved_playlists.length} 个歌单，${bundle.blacklist.length} 条黑名单，不含账号 Cookie）`,
@@ -118,9 +234,61 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   };
 
   const cfg = snapshot.config;
+  const capCfg = resolveCaptureConfig(cfg);
+  const cfgRef = useRef(cfg);
+  cfgRef.current = cfg;
+
+  useEffect(() => {
+    return () => {
+      Object.entries(sliderTimersRef.current).forEach(([k, id]) => {
+        window.clearTimeout(id);
+        delete sliderTimersRef.current[k];
+        const fn = sliderPendingRef.current[k];
+        delete sliderPendingRef.current[k];
+        if (fn) fn();
+      });
+    };
+  }, []);
 
   const patchConfig = (next: AppConfig) => {
-    fireflyApi.updateConfig(next);
+    fireflyApi.updateConfig(next).catch(() => {});
+  };
+
+  const patchCapture = (patch: Partial<CaptureRouterConfig>) => {
+    const latest = cfgRef.current;
+    patchConfig({
+      ...latest,
+      capture: {
+        ...resolveCaptureConfig(latest),
+        ...patch,
+      },
+    });
+  };
+
+  const scheduleSlider = (
+    key: string,
+    val: number,
+    commit: (latest: AppConfig, v: number) => void,
+  ) => {
+    setSliderDrafts((prev) => ({ ...prev, [key]: val }));
+    if (sliderTimersRef.current[key]) {
+      window.clearTimeout(sliderTimersRef.current[key]);
+    }
+    const runCommit = () => {
+      delete sliderTimersRef.current[key];
+      delete sliderPendingRef.current[key];
+      commit(cfgRef.current, val);
+    };
+    sliderPendingRef.current[key] = runCommit;
+    sliderTimersRef.current[key] = window.setTimeout(() => {
+      runCommit();
+      setSliderDrafts((prev) => {
+        if (!(key in prev)) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }, 120);
   };
 
   const commitMpvSettings = () => {
@@ -179,53 +347,57 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs text-slate-400">点歌指令（| 分隔）</label>
-              <input
+              <DraftTextInput
                 value={cfg.diange.song_commands}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    diange: { ...cfg.diange, song_commands: e.target.value },
-                  })
-                }
+                    ...latest,
+                    diange: { ...latest.diange, song_commands: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs text-slate-400">BV 点视频出画面指令（| 分隔）</label>
-              <input
+              <DraftTextInput
                 value={cfg.diange.video_commands}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    diange: { ...cfg.diange, video_commands: e.target.value },
-                  })
-                }
+                    ...latest,
+                    diange: { ...latest.diange, video_commands: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs text-slate-400">切歌 / 投票切歌指令</label>
-              <input
+              <DraftTextInput
                 value={cfg.qiege.commands}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    qiege: { ...cfg.qiege, commands: e.target.value },
-                  })
-                }
+                    ...latest,
+                    qiege: { ...latest.qiege, commands: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs text-slate-400">观众撤回点歌指令（| 分隔）</label>
-              <input
+              <DraftTextInput
                 value={cfg.diange.cancel_commands ?? "取消点歌|撤回点歌"}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    diange: { ...cfg.diange, cancel_commands: e.target.value },
-                  })
-                }
+                    ...latest,
+                    diange: { ...latest.diange, cancel_commands: next },
+                  });
+                }}
                 placeholder="取消点歌|撤回点歌"
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               />
@@ -290,14 +462,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ].map((field) => (
               <div key={field.label}>
                 <label className="mb-1 block text-xs text-slate-400">{field.label}</label>
-                <input
-                  type="number"
+                <DraftIntInput
                   min={0}
                   value={field.val}
-                  onChange={(e) => {
-                    const n = parseSafeNonNegInt(e.target.value);
-                    if (n !== null) field.onChange(n);
-                  }}
+                  onCommit={field.onChange}
                   className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 font-mono text-xs text-white outline-none focus:border-amber-300/40"
                 />
               </div>
@@ -397,14 +565,14 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ].map((t) => (
               <label
                 key={t.label}
-                className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-slate-200"
+                className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-slate-200"
               >
                 <span>{t.label}</span>
                 <input
                   type="checkbox"
                   checked={t.checked}
                   onChange={(e) => t.onChange(e.target.checked)}
-                  className="accent-amber-400"
+                  className="shrink-0 accent-amber-400"
                 />
               </label>
             ))}
@@ -488,19 +656,17 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-3">
                   <div className="flex items-center gap-2">
                     <label className="text-xs text-slate-300">SC 插队最低金额 (¥)</label>
-                    <input
-                      type="number"
+                    <DraftIntInput
                       min={0}
                       max={10000}
                       value={cfg.diange.sc_min_price_cny ?? 30}
-                      onChange={(e) => {
-                        const n = parseSafeNonNegInt(e.target.value);
-                        if (n === null) return;
+                      onCommit={(n) => {
+                        const latest = cfgRef.current;
                         patchConfig({
-                          ...cfg,
+                          ...latest,
                           diange: {
-                            ...cfg.diange,
-                            sc_min_price_cny: Math.min(10000, n),
+                            ...latest.diange,
+                            sc_min_price_cny: n,
                           },
                         });
                       }}
@@ -585,28 +751,27 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="grid grid-cols-1 gap-3 rounded-2xl border border-white/[0.07] bg-white/[0.025] p-3.5 sm:grid-cols-2">
             <div>
               <label className="mb-1 block text-xs text-slate-400">粉丝牌门禁名称（关闭所有人点歌时生效）</label>
-              <input
+              <DraftTextInput
                 value={cfg.diange.medal_name}
-                onChange={(e) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, medal_name: e.target.value } })
-                }
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
+                  patchConfig({ ...latest, diange: { ...latest.diange, medal_name: next } });
+                }}
                 placeholder="例如：萤火（留空表示不限粉丝牌）"
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               />
             </div>
             <div>
               <label className="mb-1 block text-xs text-slate-400">粉丝牌最低等级要求</label>
-              <input
-                type="number"
+              <DraftIntInput
                 min={0}
                 max={40}
                 value={cfg.diange.medal_min_level}
-                onChange={(e) => {
-                  const n = parseSafeNonNegInt(e.target.value);
-                  if (n === null) return;
+                onCommit={(n) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    diange: { ...cfg.diange, medal_min_level: Math.min(40, n) },
+                    ...latest,
+                    diange: { ...latest.diange, medal_min_level: n },
                   });
                 }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-2 font-mono text-xs text-white outline-none focus:border-amber-300/40"
@@ -838,9 +1003,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   <span className={`shrink-0 rounded-md border px-2 py-0.5 text-[11px] font-medium ${badge.color}`}>
                     {badge.label}
                   </span>
-                  <input
+                  <DraftTextInput
                     value={rule.command}
-                    onChange={(e) => updateRule({ command: e.target.value })}
+                    onCommit={(next) => updateRule({ command: next })}
                     placeholder="专属指令"
                     className="min-w-0 flex-1 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1 text-xs text-white outline-none focus:border-amber-300/40"
                   />
@@ -924,59 +1089,60 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="space-y-2 text-xs">
             <div>
               <label className="mb-1 block text-slate-400">调大指令</label>
-              <input
+              <DraftTextInput
                 value={cfg.yinliang.volume_up_cmd}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    yinliang: { ...cfg.yinliang, volume_up_cmd: e.target.value },
-                  })
-                }
+                    ...latest,
+                    yinliang: { ...latest.yinliang, volume_up_cmd: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
               />
             </div>
             <div>
               <label className="mb-1 block text-slate-400">调小指令</label>
-              <input
+              <DraftTextInput
                 value={cfg.yinliang.volume_down_cmd}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    yinliang: { ...cfg.yinliang, volume_down_cmd: e.target.value },
-                  })
-                }
+                    ...latest,
+                    yinliang: { ...latest.yinliang, volume_down_cmd: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
               />
             </div>
             <div className="grid grid-cols-2 gap-2">
               <div>
                 <label className="mb-1 block text-slate-400">设值指令 (如 音量 60)</label>
-                <input
+                <DraftTextInput
                   value={cfg.yinliang.volume_set_cmd}
-                  onChange={(e) =>
+                  onCommit={(next) => {
+                    const latest = cfgRef.current;
                     patchConfig({
-                      ...cfg,
-                      yinliang: { ...cfg.yinliang, volume_set_cmd: e.target.value },
-                    })
-                  }
+                      ...latest,
+                      yinliang: { ...latest.yinliang, volume_set_cmd: next },
+                    });
+                  }}
                   className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
                 />
               </div>
               <div>
                 <label className="mb-1 block text-slate-400">单次步进 (%)</label>
-                <input
-                  type="number"
+                <DraftIntInput
                   min={1}
                   max={50}
                   value={Math.round(cfg.yinliang.step * 100)}
-                  onChange={(e) => {
-                    const n = Number(e.target.value);
-                    if (!Number.isFinite(n)) return;
+                  onCommit={(n) => {
+                    const latest = cfgRef.current;
                     patchConfig({
-                      ...cfg,
+                      ...latest,
                       yinliang: {
-                        ...cfg.yinliang,
-                        step: Math.max(1, Math.min(50, n)) / 100,
+                        ...latest.yinliang,
+                        step: n / 100,
                       },
                     });
                   }}
@@ -1084,41 +1250,44 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           <div className="space-y-2 text-xs">
             <div>
               <label className="mb-1 block text-slate-400">输出目录（生成 current.txt 与 playlist.txt）</label>
-              <input
+              <DraftTextInput
                 value={cfg.textinfo.output_dir}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    textinfo: { ...cfg.textinfo, output_dir: e.target.value },
-                  })
-                }
+                    ...latest,
+                    textinfo: { ...latest.textinfo, output_dir: next },
+                  });
+                }}
                 placeholder="例如：D:\OBS\FireflyText"
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
               />
             </div>
             <div>
               <label className="mb-1 block text-slate-400">当前播放模板</label>
-              <input
+              <DraftTextInput
                 value={cfg.textinfo.current_template}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    textinfo: { ...cfg.textinfo, current_template: e.target.value },
-                  })
-                }
+                    ...latest,
+                    textinfo: { ...latest.textinfo, current_template: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
               />
             </div>
             <div>
               <label className="mb-1 block text-slate-400">队列行模板（支持 {"{index} {title} {artist} {user} {provider}"}）</label>
-              <input
+              <DraftTextInput
                 value={cfg.textinfo.playlist_template}
-                onChange={(e) =>
+                onCommit={(next) => {
+                  const latest = cfgRef.current;
                   patchConfig({
-                    ...cfg,
-                    textinfo: { ...cfg.textinfo, playlist_template: e.target.value },
-                  })
-                }
+                    ...latest,
+                    textinfo: { ...latest.textinfo, playlist_template: next },
+                  });
+                }}
                 className="w-full rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 text-white outline-none"
               />
             </div>
@@ -1127,9 +1296,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
       </div>
 
       {/* Audio Engine (Native Rodio vs mpv IPC), EBU R128 Loudness & Desktop Integration */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-2 2xl:grid-cols-12">
         {/* Audio Backend & mpv IPC */}
-        <div className="glass-panel space-y-4 rounded-3xl p-6 xl:col-span-5">
+        <div className="glass-panel min-w-0 space-y-4 rounded-3xl p-6 2xl:col-span-5">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Cpu className="h-4 w-4 text-sky-400" />
@@ -1248,7 +1417,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   <div className="mb-1 flex justify-between text-slate-300">
                     <span>暂停淡出时长</span>
                     <span className="font-mono text-amber-300">
-                      {cfg.pause_fade_ms ?? 450} ms
+                      {sliderDrafts.pause_fade_ms ?? cfg.pause_fade_ms ?? 450} ms
                     </span>
                   </div>
                   <input
@@ -1256,14 +1425,14 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     min={0}
                     max={1500}
                     step={50}
-                    value={cfg.pause_fade_ms ?? 450}
+                    value={sliderDrafts.pause_fade_ms ?? cfg.pause_fade_ms ?? 450}
                     onChange={(e) => {
                       const n = Number(e.target.value);
                       if (!Number.isFinite(n)) return;
-                      patchConfig({
-                        ...cfg,
-                        pause_fade_ms: Math.max(0, Math.min(1500, Math.round(n))),
-                      });
+                      const clamped = Math.max(0, Math.min(1500, Math.round(n)));
+                      scheduleSlider("pause_fade_ms", clamped, (latest, v) =>
+                        patchConfig({ ...latest, pause_fade_ms: v }),
+                      );
                     }}
                     className="w-full accent-amber-400"
                   />
@@ -1279,7 +1448,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
         </div>
 
         {/* EBU R128 Loudness Normalization */}
-        <div className="glass-panel space-y-4 rounded-3xl p-6 xl:col-span-4">
+        <div className="glass-panel min-w-0 space-y-4 rounded-3xl p-6 2xl:col-span-4">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
               <Activity className="h-4 w-4 text-emerald-400" />
@@ -1309,7 +1478,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <div className="mb-1 flex justify-between text-slate-300">
                 <span>目标响度（推荐流媒体 -14 LUFS）</span>
                 <span className="font-mono text-emerald-300">
-                  {cfg.loudness.target_lufs.toFixed(1)} LUFS
+                  {(sliderDrafts.target_lufs ?? cfg.loudness.target_lufs).toFixed(1)} LUFS
                 </span>
               </div>
               <input
@@ -1317,12 +1486,14 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 min={-23}
                 max={-9}
                 step={0.5}
-                value={cfg.loudness.target_lufs}
+                value={sliderDrafts.target_lufs ?? cfg.loudness.target_lufs}
                 onChange={(e) =>
-                  patchConfig({
-                    ...cfg,
-                    loudness: { ...cfg.loudness, target_lufs: Number(e.target.value) },
-                  })
+                  scheduleSlider("target_lufs", Number(e.target.value), (latest, v) =>
+                    patchConfig({
+                      ...latest,
+                      loudness: { ...latest.loudness, target_lufs: v },
+                    }),
+                  )
                 }
                 className="w-full accent-emerald-400"
               />
@@ -1332,19 +1503,23 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <div>
                 <div className="mb-1 flex justify-between text-slate-300">
                   <span>最大增益上限</span>
-                  <span className="font-mono text-amber-300">+{cfg.loudness.max_gain_db.toFixed(0)} dB</span>
+                  <span className="font-mono text-amber-300">
+                    +{(sliderDrafts.max_gain_db ?? cfg.loudness.max_gain_db).toFixed(0)} dB
+                  </span>
                 </div>
                 <input
                   type="range"
                   min={0}
                   max={12}
                   step={1}
-                  value={cfg.loudness.max_gain_db}
+                  value={sliderDrafts.max_gain_db ?? cfg.loudness.max_gain_db}
                   onChange={(e) =>
-                    patchConfig({
-                      ...cfg,
-                      loudness: { ...cfg.loudness, max_gain_db: Number(e.target.value) },
-                    })
+                    scheduleSlider("max_gain_db", Number(e.target.value), (latest, v) =>
+                      patchConfig({
+                        ...latest,
+                        loudness: { ...latest.loudness, max_gain_db: v },
+                      }),
+                    )
                   }
                   className="w-full accent-amber-400"
                 />
@@ -1352,19 +1527,23 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <div>
                 <div className="mb-1 flex justify-between text-slate-300">
                   <span>最大衰减下限</span>
-                  <span className="font-mono text-sky-300">{cfg.loudness.min_gain_db.toFixed(0)} dB</span>
+                  <span className="font-mono text-sky-300">
+                    {(sliderDrafts.min_gain_db ?? cfg.loudness.min_gain_db).toFixed(0)} dB
+                  </span>
                 </div>
                 <input
                   type="range"
                   min={-18}
                   max={-3}
                   step={1}
-                  value={cfg.loudness.min_gain_db}
+                  value={sliderDrafts.min_gain_db ?? cfg.loudness.min_gain_db}
                   onChange={(e) =>
-                    patchConfig({
-                      ...cfg,
-                      loudness: { ...cfg.loudness, min_gain_db: Number(e.target.value) },
-                    })
+                    scheduleSlider("min_gain_db", Number(e.target.value), (latest, v) =>
+                      patchConfig({
+                        ...latest,
+                        loudness: { ...latest.loudness, min_gain_db: v },
+                      }),
+                    )
                   }
                   className="w-full accent-sky-400"
                 />
@@ -1375,9 +1554,22 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             <div className="space-y-2.5 border-t border-white/10 pt-3.5">
               <div className="flex items-center justify-between">
                 <span className="font-semibold text-emerald-300">5 维逐字歌词与跨源补全引擎</span>
-                {(cfg.lyric_offset_ms ?? 0) !== 0 && (
+                {(sliderDrafts.lyric_offset_ms ?? cfg.lyric_offset_ms ?? 0) !== 0 && (
                   <button
-                    onClick={() => patchConfig({ ...cfg, lyric_offset_ms: 0 })}
+                    onClick={() => {
+                      if (sliderTimersRef.current["lyric_offset_ms"]) {
+                        window.clearTimeout(sliderTimersRef.current["lyric_offset_ms"]);
+                        delete sliderTimersRef.current["lyric_offset_ms"];
+                      }
+                      delete sliderPendingRef.current["lyric_offset_ms"];
+                      setSliderDrafts((prev) => {
+                        if (!("lyric_offset_ms" in prev)) return prev;
+                        const next = { ...prev };
+                        delete next["lyric_offset_ms"];
+                        return next;
+                      });
+                      fireflyApi.setLyricOffsetMs(0).catch(() => {});
+                    }}
                     className="rounded-md border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300 hover:bg-white/10 hover:text-white"
                   >
                     提前量归零
@@ -1389,9 +1581,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 <div className="mb-1 flex justify-between text-slate-300">
                   <span>全局歌词提前量（校准蓝牙/虚拟声卡延迟）</span>
                   <span className="font-mono text-emerald-300">
-                    {(cfg.lyric_offset_ms ?? 0) >= 0
-                      ? `+${cfg.lyric_offset_ms ?? 0}`
-                      : cfg.lyric_offset_ms ?? 0}{" "}
+                    {(sliderDrafts.lyric_offset_ms ?? cfg.lyric_offset_ms ?? 0) >= 0
+                      ? `+${sliderDrafts.lyric_offset_ms ?? cfg.lyric_offset_ms ?? 0}`
+                      : sliderDrafts.lyric_offset_ms ?? cfg.lyric_offset_ms ?? 0}{" "}
                     ms
                   </span>
                 </div>
@@ -1400,18 +1592,17 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   min={-2000}
                   max={2000}
                   step={50}
-                  value={cfg.lyric_offset_ms ?? 0}
+                  value={sliderDrafts.lyric_offset_ms ?? cfg.lyric_offset_ms ?? 0}
                   onChange={(e) =>
-                    patchConfig({
-                      ...cfg,
-                      lyric_offset_ms: Number(e.target.value),
+                    scheduleSlider("lyric_offset_ms", Number(e.target.value), (_latest, v) => {
+                      fireflyApi.setLyricOffsetMs(v).catch(() => {});
                     })
                   }
                   className="w-full accent-emerald-400"
                 />
               </div>
 
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
                 <div>
                   <div className="font-medium">跨源自动补全歌词与日韩逐字音译</div>
                   <div className="text-[11px] text-slate-400">
@@ -1424,11 +1615,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   onChange={(e) =>
                     patchConfig({ ...cfg, auto_enrich_lyrics: e.target.checked })
                   }
-                  className="accent-emerald-400"
+                  className="shrink-0 accent-emerald-400"
                 />
               </label>
 
-              <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
+              <label className="flex cursor-pointer items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-slate-200">
                 <div>
                   <div className="font-medium">普通 LRC 自动升级为逐字卡拉OK</div>
                   <div className="text-[11px] text-slate-400">
@@ -1442,7 +1633,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   onChange={(e) =>
                     patchConfig({ ...cfg, upgrade_lrc_to_karaoke: e.target.checked })
                   }
-                  className="accent-emerald-400 disabled:opacity-40"
+                  className="shrink-0 accent-emerald-400 disabled:opacity-40"
                 />
               </label>
             </div>
@@ -1450,7 +1641,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
         </div>
 
         {/* Windows Desktop Ecosystem (SMTC + Auto Update) */}
-        <div className="glass-panel flex flex-col justify-between space-y-4 rounded-3xl p-6 xl:col-span-3">
+        <div className="glass-panel flex min-w-0 flex-col justify-between space-y-4 rounded-3xl p-6 xl:col-span-2 2xl:col-span-3">
           <div className="space-y-3">
             <div className="flex items-center gap-2">
               <ArrowUpCircle className="h-4 w-4 text-amber-300" />
@@ -1499,7 +1690,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-xs text-slate-200">
               <div>
                 <div className="font-medium">启动自动检查更新</div>
-                <div className="text-[11px] text-slate-400">静默查询 GitHub Release</div>
+                <div className="text-[11px] text-slate-400">优先中国高速镜像（Ed25519 验签），不可达自动回退 GitHub</div>
               </div>
               <input
                 type="checkbox"
@@ -1572,6 +1763,318 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             <ArrowUpCircle className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
             {checkingUpdate ? "正在检查 GitHub Release..." : "立即检查新版本"}
           </button>
+        </div>
+      </div>
+
+      {/* v0.4.0 Singer Stage Fusion & External Player Capture Card */}
+      <div className="glass-panel min-w-0 space-y-4 rounded-3xl p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Mic className="h-4 w-4 text-amber-300" />
+            <h2 className="text-base font-bold text-white">唱见舞台融合与外源采集（全民K歌 / GSMTC / 进程频谱隔离）</h2>
+          </div>
+          <label className="flex cursor-pointer items-center gap-2 rounded-full border border-amber-300/35 bg-amber-400/10 px-3 py-1 text-xs font-medium text-amber-100">
+            <input
+              type="checkbox"
+              checked={capCfg.enabled}
+              onChange={(e) => patchCapture({ enabled: e.target.checked })}
+              className="accent-amber-400"
+            />
+            启用多源舞台融合
+          </label>
+        </div>
+
+        <p className="text-xs leading-relaxed text-slate-400">
+          纯只读采集全民K歌双轨逐字歌词与毫秒级 PCM 时钟，以及 QQ音乐 / 网易云 / 酷狗 / Apple Music / Spotify 等外部播放器，并按「全民K歌优先 &gt; 点歌台与外部播放器」自动路由至 OBS 歌词、频谱与桌面提词窗。
+        </p>
+
+        <div className={`grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 ${!capCfg.enabled ? "opacity-50" : ""}`}>
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">全民K歌 PC 原生只读采集</div>
+              <div className="text-[11px] text-slate-400">零注入采集双轨逐字+音译与 PCM 进度，最小化不卡词</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.wesing_enabled}
+              disabled={!capCfg.enabled}
+              onChange={(e) => patchCapture({ wesing_enabled: e.target.checked })}
+              className="accent-amber-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">WinRT GSMTC 通用外部播放器</div>
+              <div className="text-[11px] text-slate-400">自动识别 QQ/网易云/酷狗/Apple Music/Spotify 并防自身回环</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.gsmtc_enabled}
+              disabled={!capCfg.enabled}
+              onChange={(e) => patchCapture({ gsmtc_enabled: e.target.checked })}
+              className="accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">外部播放器自动跨源补逐字歌词</div>
+              <div className="text-[11px] text-slate-400">自动为 GSMTC 歌曲匹配 QQ/网易云/酷狗逐字词、振假名与音译</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.gsmtc_auto_enrich_lyrics}
+              disabled={!capCfg.enabled || !capCfg.gsmtc_enabled}
+              onChange={(e) => patchCapture({ gsmtc_auto_enrich_lyrics: e.target.checked })}
+              className="accent-emerald-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">GSMTC 默认忽略浏览器标签页</div>
+              <div className="text-[11px] text-slate-400">防止直播时 Edge / Chrome / Firefox 看网页视频误抢占 OBS</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.gsmtc_ignore_browsers}
+              disabled={!capCfg.enabled || !capCfg.gsmtc_enabled}
+              onChange={(e) => patchCapture({ gsmtc_ignore_browsers: e.target.checked })}
+              className="accent-sky-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">进程树独占 WASAPI 频谱隔离</div>
+              <div className="text-[11px] text-slate-400">仅抓播放器进程树声音，彻底屏蔽麦克风人声与游戏杂音</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.process_loopback_spectrum}
+              disabled={!capCfg.enabled}
+              onChange={(e) => patchCapture({ process_loopback_spectrum: e.target.checked })}
+              className="accent-fuchsia-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">OBS 点歌板同步展示外部演唱曲目</div>
+              <div className="text-[11px] text-slate-400">全民K歌/外部开播时点歌板主卡片同步显示演唱曲目（队列保留）</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.show_external_on_board}
+              disabled={!capCfg.enabled}
+              onChange={(e) => patchCapture({ show_external_on_board: e.target.checked })}
+              className="accent-amber-400"
+            />
+          </label>
+        </div>
+
+        {/* Singer Auto-Ducking & Holding Countdown (WeSing Prior) */}
+        <div className={`grid grid-cols-1 gap-3 border-t border-white/10 pt-3 md:grid-cols-3 ${!capCfg.enabled ? "opacity-50" : ""}`}>
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-amber-300/25 bg-amber-400/[0.06] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-semibold text-amber-100">全民K歌唱见自动避让（推荐）</div>
+              <div className="text-[11px] text-slate-400">全民K歌开唱瞬间平滑淡出暂停萤幕点歌 BGM，不丢进度</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.auto_pause_internal_on_prior}
+              disabled={!capCfg.enabled}
+              onChange={(e) => patchCapture({ auto_pause_internal_on_prior: e.target.checked })}
+              className="shrink-0 accent-amber-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">全民K歌停唱宽限后自动续播 BGM</div>
+              <div className="text-[11px] text-slate-400">停唱过完宽限期后淡入续播刚避让暂停的 BGM（手动暂停不会误恢复）</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.auto_resume_internal_after_holding}
+              disabled={!capCfg.enabled || !capCfg.auto_pause_internal_on_prior}
+              onChange={(e) =>
+                patchCapture({ auto_resume_internal_after_holding: e.target.checked })
+              }
+              className="shrink-0 accent-emerald-400"
+            />
+          </label>
+
+          <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs">
+            <div className="flex items-center justify-between text-slate-200">
+              <span className="font-medium">全民K歌暂停宽限防闪切</span>
+              <span className="font-mono font-semibold text-amber-200">
+                {sliderDrafts.prior_holding_secs ?? capCfg.prior_holding_secs}s
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={60}
+              step={1}
+              value={sliderDrafts.prior_holding_secs ?? capCfg.prior_holding_secs}
+              disabled={!capCfg.enabled}
+              onChange={(e) =>
+                scheduleSlider("prior_holding_secs", Number(e.target.value), (_latest, v) =>
+                  patchCapture({ prior_holding_secs: v }),
+                )
+              }
+              className="mt-1.5 w-full accent-amber-400"
+            />
+            <div className="mt-0.5 text-[10px] text-slate-400">
+              喝水/切歌暂停期间冻结 OBS 歌词不回跳，超时释放且防旧外源幽灵复活
+            </div>
+          </div>
+        </div>
+
+        {/* External GSMTC Players Auto-Ducking & Auto-Resume */}
+        <div className={`grid grid-cols-1 gap-3 border-t border-white/10 pt-3 md:grid-cols-3 ${!capCfg.enabled || !capCfg.gsmtc_enabled ? "opacity-50" : ""}`}>
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-cyan-400/25 bg-cyan-500/[0.06] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-semibold text-cyan-100">外部播放器开播自动避让 BGM</div>
+              <div className="text-[11px] text-slate-400">Apple Music / QQ / 网易云 / 酷狗 / 汽水 / Spotify 开播时自动淡出暂停萤幕 BGM</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.auto_pause_internal_on_gsmtc}
+              disabled={!capCfg.enabled || !capCfg.gsmtc_enabled}
+              onChange={(e) => patchCapture({ auto_pause_internal_on_gsmtc: e.target.checked })}
+              className="shrink-0 accent-cyan-400"
+            />
+          </label>
+
+          <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs text-slate-200">
+            <div>
+              <div className="font-medium text-white">外部播放器停播后自动续播 BGM</div>
+              <div className="text-[11px] text-slate-400">外源暂停、播完或关闭后，经下方防抖宽限平滑淡入续播萤幕 BGM</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={capCfg.auto_resume_internal_after_gsmtc}
+              disabled={!capCfg.enabled || !capCfg.gsmtc_enabled || !capCfg.auto_pause_internal_on_gsmtc}
+              onChange={(e) =>
+                patchCapture({ auto_resume_internal_after_gsmtc: e.target.checked })
+              }
+              className="shrink-0 accent-emerald-400"
+            />
+          </label>
+
+          <div className="rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-2.5 text-xs">
+            <div className="flex items-center justify-between text-slate-200">
+              <span className="font-medium">外源停播切歌防抖宽限</span>
+              <span className="font-mono font-semibold text-cyan-200">
+                {sliderDrafts.gsmtc_resume_grace_secs ?? capCfg.gsmtc_resume_grace_secs}s
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={30}
+              step={1}
+              value={sliderDrafts.gsmtc_resume_grace_secs ?? capCfg.gsmtc_resume_grace_secs}
+              disabled={!capCfg.enabled || !capCfg.gsmtc_enabled}
+              onChange={(e) =>
+                scheduleSlider("gsmtc_resume_grace_secs", Number(e.target.value), (_latest, v) =>
+                  patchCapture({ gsmtc_resume_grace_secs: v }),
+                )
+              }
+              className="mt-1.5 w-full accent-cyan-400"
+            />
+            <div className="mt-0.5 text-[10px] text-slate-400">
+              防止外部播放器切换下一首歌的 1~2 秒空档误触发 BGM 闪播（推荐 3s）
+            </div>
+          </div>
+        </div>
+
+        {/* GSMTC Ignored Apps Editor */}
+        <div className={`space-y-2.5 border-t border-white/10 pt-3 text-xs ${!capCfg.enabled || !capCfg.gsmtc_enabled ? "opacity-50" : ""}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="font-medium text-white">GSMTC 自定义忽略应用（防止非音乐软件抢占舞台或触发避让）</div>
+              <div className="text-[11px] text-slate-400">
+                填写进程名或应用标识关键词（不区分大小写，如 PotPlayer64.exe、vlc.exe、Discord.exe）
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                value={newIgnoredApp}
+                disabled={!capCfg.enabled || !capCfg.gsmtc_enabled}
+                onChange={(e) => setNewIgnoredApp(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    const entry = newIgnoredApp.trim();
+                    if (
+                      entry &&
+                      !(capCfg.gsmtc_ignored_apps ?? []).some(
+                        (a) => a.toLowerCase() === entry.toLowerCase(),
+                      )
+                    ) {
+                      patchCapture({
+                        gsmtc_ignored_apps: [...(capCfg.gsmtc_ignored_apps ?? []), entry],
+                      });
+                    }
+                    setNewIgnoredApp("");
+                  }
+                }}
+                placeholder="例如：PotPlayer64.exe"
+                className="w-48 rounded-xl border border-white/10 bg-black/35 px-3 py-1.5 font-mono text-xs text-white outline-none focus:border-cyan-400/45"
+              />
+              <button
+                type="button"
+                disabled={!capCfg.enabled || !capCfg.gsmtc_enabled || !newIgnoredApp.trim()}
+                onClick={() => {
+                  const entry = newIgnoredApp.trim();
+                  if (!entry) return;
+                  if (
+                    !(capCfg.gsmtc_ignored_apps ?? []).some(
+                      (a) => a.toLowerCase() === entry.toLowerCase(),
+                    )
+                  ) {
+                    patchCapture({
+                      gsmtc_ignored_apps: [...(capCfg.gsmtc_ignored_apps ?? []), entry],
+                    });
+                  }
+                  setNewIgnoredApp("");
+                }}
+                className="inline-flex items-center gap-1 rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-40"
+              >
+                <Plus className="h-3.5 w-3.5" /> 添加忽略
+              </button>
+            </div>
+          </div>
+
+          {(capCfg.gsmtc_ignored_apps ?? []).length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {(capCfg.gsmtc_ignored_apps ?? []).map((app) => (
+                <span
+                  key={app}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/[0.05] px-2.5 py-0.5 font-mono text-[11px] text-slate-200"
+                >
+                  {app}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      patchCapture({
+                        gsmtc_ignored_apps: (capCfg.gsmtc_ignored_apps ?? []).filter(
+                          (a) => a !== app,
+                        ),
+                      })
+                    }
+                    className="text-slate-400 hover:text-rose-300"
+                    title="移除该忽略项"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       </div>
       </div>

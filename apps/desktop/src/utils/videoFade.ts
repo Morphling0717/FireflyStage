@@ -1,10 +1,11 @@
 import { isTauriRuntime } from "../api/bridge";
 
 /**
- * Rewrite loopback media proxy URLs (`http://127.0.0.1:<port>/proxy/...`) to the active
- * browser origin when accessed over LAN (e.g. phone/tablet remote or second streaming PC).
+ * Rewrite loopback local backend URLs (`http://127.0.0.1:<port>/proxy/...` and
+ * `http://127.0.0.1:<port>/api/capture/cover/...`) to the active browser origin
+ * when accessed over LAN (e.g. phone/tablet remote or second streaming PC OBS).
  */
-export function resolveMediaProxyUrl(rawUrl?: string | null): string | undefined {
+export function resolveLocalAssetUrl(rawUrl?: string | null): string | undefined {
   if (!rawUrl) return undefined;
   if (typeof window === "undefined" || isTauriRuntime()) {
     return rawUrl;
@@ -22,7 +23,7 @@ export function resolveMediaProxyUrl(rawUrl?: string | null): string | undefined
     const parsed = new URL(rawUrl);
     if (
       (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost") &&
-      parsed.pathname.startsWith("/proxy/")
+      (parsed.pathname.startsWith("/proxy/") || parsed.pathname.startsWith("/api/capture/cover/"))
     ) {
       return `${origin}${parsed.pathname}${parsed.search}`;
     }
@@ -30,6 +31,30 @@ export function resolveMediaProxyUrl(rawUrl?: string | null): string | undefined
     // keep rawUrl if not an absolute URL
   }
   return rawUrl;
+}
+
+export function resolveMediaProxyUrl(rawUrl?: string | null): string | undefined {
+  return resolveLocalAssetUrl(rawUrl);
+}
+
+/**
+ * Build a backend `/proxy/image?url=...` URL for hotlink-protected external covers,
+ * automatically using `window.location.origin` when accessed over LAN / Dual-PC OBS.
+ */
+export function buildImageProxyUrl(rawUrl: string, serverPort = 29580): string {
+  const encoded = encodeURIComponent(rawUrl);
+  if (typeof window !== "undefined" && !isTauriRuntime()) {
+    const { protocol, host, origin } = window.location;
+    const isDevOrTauri =
+      !host ||
+      host.endsWith("localhost:1420") ||
+      host.endsWith("tauri.localhost") ||
+      host === "tauri.localhost";
+    if ((protocol === "http:" || protocol === "https:") && !isDevOrTauri) {
+      return `${origin}/proxy/image?url=${encoded}`;
+    }
+  }
+  return `http://127.0.0.1:${serverPort}/proxy/image?url=${encoded}`;
 }
 
 /**

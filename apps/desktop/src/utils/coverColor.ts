@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { isTauriRuntime } from "../api/bridge";
+import { resolveLocalAssetUrl } from "./videoFade";
 
 export interface CoverPalette {
   primary: string;
@@ -72,13 +73,45 @@ export async function extractCoverPalette(
   serverPort = 29580,
 ): Promise<CoverPalette | null> {
   const trimmed = (coverUrl || "").trim();
-  if (!trimmed || (!trimmed.startsWith("http://") && !trimmed.startsWith("https://"))) {
+  if (!trimmed) {
+    return null;
+  }
+  const isLocalCaptureCover = (() => {
+    if (trimmed.startsWith("/api/capture/cover/")) return true;
+    try {
+      const parsed = new URL(trimmed);
+      if (!parsed.pathname.startsWith("/api/capture/cover/")) return false;
+      const hostLower = parsed.hostname.toLowerCase();
+      return (
+        hostLower === "127.0.0.1" ||
+        hostLower === "localhost" ||
+        (typeof window !== "undefined" &&
+          window.location.host &&
+          parsed.host === window.location.host)
+      );
+    } catch {
+      return false;
+    }
+  })();
+  if (!isLocalCaptureCover && !trimmed.startsWith("http://") && !trimmed.startsWith("https://")) {
     return null;
   }
   const cached = PALETTE_CACHE.get(trimmed);
   if (cached) return cached;
 
-  const proxied = buildImageProxyUrl(trimmed, serverPort);
+  // Local `/api/capture/cover/:key` assets already live on our CORS-enabled local/LAN server;
+  // do NOT wrap them in `/proxy/image` (which SSRF-blocks loopback & RFC1918 LAN targets with HTTP 400).
+  const proxied = isLocalCaptureCover
+    ? trimmed.startsWith("/")
+      ? typeof window !== "undefined" &&
+        window.location.protocol.startsWith("http") &&
+        window.location.host &&
+        !window.location.host.endsWith("localhost:1420") &&
+        !window.location.host.endsWith("tauri.localhost")
+        ? `${window.location.origin}${trimmed}`
+        : `http://127.0.0.1:${serverPort}${trimmed}`
+      : resolveLocalAssetUrl(trimmed) ?? trimmed
+    : buildImageProxyUrl(trimmed, serverPort);
 
   return new Promise<CoverPalette | null>((resolve) => {
     const img = new Image();

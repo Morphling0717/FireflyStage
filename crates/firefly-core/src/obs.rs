@@ -501,6 +501,8 @@ pub fn resolve_overlay_host_for_obs(obs_host: &str, obs_port: u16, allow_lan: bo
 }
 
 /// One-click upsert (create or update) requested FireflyStage Browser Sources into an OBS scene.
+/// `source_opt`: `"auto"` | `"internal"` | `"wesing"` (if `None`, preserves existing custom
+/// `?source=` on updates and defaults to `"auto"` on creation).
 pub async fn inject_firefly_sources(
     cfg: &AppConfig,
     host: &str,
@@ -508,6 +510,7 @@ pub async fn inject_firefly_sources(
     password: &str,
     scene_name_opt: Option<&str>,
     widgets: &[String],
+    source_opt: Option<&str>,
 ) -> Result<ObsInjectResult> {
     let mut client = ObsWsClient::connect(host, port, password)
         .await
@@ -570,6 +573,33 @@ pub async fn inject_firefly_sources(
 
     let overlay_host = resolve_overlay_host_for_obs(host, port, cfg.allow_lan_remote);
     let base_url = format!("http://{overlay_host}:{}/overlay.html", cfg.server_port);
+    let explicit_source: Option<&str> = source_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.to_ascii_lowercase().as_str() {
+            "wesing" => "wesing",
+            "internal" => "internal",
+            _ => "auto",
+        });
+    let append_source = |url: String, src_mode: Option<&str>| -> String {
+        match src_mode {
+            Some("wesing") => {
+                if url.contains('?') {
+                    format!("{url}&source=wesing")
+                } else {
+                    format!("{url}?source=wesing")
+                }
+            }
+            Some("internal") => {
+                if url.contains('?') {
+                    format!("{url}&source=internal")
+                } else {
+                    format!("{url}?source=internal")
+                }
+            }
+            _ => url,
+        }
+    };
     let wanted: Vec<String> = if widgets.is_empty() {
         vec!["board".into(), "video".into(), "lyrics".into()]
     } else {
@@ -585,11 +615,12 @@ pub async fn inject_firefly_sources(
                     .clamp(420.0, 1280.0) as u32
                     + 40;
                 let bh = 720u32;
-                let url = if cfg.overlay.separate_video_source {
+                let raw_url = if cfg.overlay.separate_video_source {
                     format!("{base_url}?widget=board")
                 } else {
                     base_url.clone()
                 };
+                let url = append_source(raw_url, explicit_source);
                 planned.push(PlannedSource {
                     input_name: SOURCE_NAME_BOARD,
                     url,
@@ -624,20 +655,38 @@ pub async fn inject_firefly_sources(
                 });
             }
             "lyrics" => {
-                let lw = ((cfg.overlay.lyrics.width as f32) * cfg.overlay.lyrics.scale.max(0.5))
+                let lcfg = &cfg.overlay.lyrics;
+                let lw = ((lcfg.width as f32) * lcfg.scale.max(0.5))
                     .round()
                     .clamp(420.0, 1600.0) as u32
                     + 40;
-                let lh = 260u32;
+                // Compute dynamic lyrics box height based on effect style, font_scale, scale, and
+                // extra tracks so ScaledStageBox never shrinks enlarged lyrics back into a 260px strip!
+                let mut base_lh: f32 = if lcfg.effect_style == "apple_depth" {
+                    320.0
+                } else if lcfg.show_prev_next {
+                    230.0
+                } else {
+                    160.0
+                };
+                if lcfg.show_translation {
+                    base_lh += 44.0;
+                }
+                if lcfg.show_roma || lcfg.show_furigana {
+                    base_lh += 42.0;
+                }
+                let lh = (base_lh * lcfg.font_scale.clamp(0.7, 2.0) * lcfg.scale.clamp(0.5, 2.0))
+                    .round()
+                    .clamp(220.0, 720.0) as u32;
                 planned.push(PlannedSource {
                     input_name: SOURCE_NAME_LYRICS,
-                    url: format!("{base_url}?widget=lyrics"),
+                    url: append_source(format!("{base_url}?widget=lyrics"), explicit_source),
                     width: lw,
                     height: lh,
                     fps: 60,
                     reroute_audio: false,
                     pos_x: ((base_w - lw as f64) / 2.0).max(0.0),
-                    pos_y: (base_h - lh as f64 - 160.0).max(36.0),
+                    pos_y: (base_h - lh as f64 - 140.0).max(36.0),
                 });
             }
             "spectrum" => {
@@ -652,7 +701,7 @@ pub async fn inject_firefly_sources(
                     + 32;
                 planned.push(PlannedSource {
                     input_name: SOURCE_NAME_SPECTRUM,
-                    url: format!("{base_url}?widget=spectrum"),
+                    url: append_source(format!("{base_url}?widget=spectrum"), explicit_source),
                     width: sw,
                     height: sh,
                     fps: 60,
@@ -675,8 +724,29 @@ pub async fn inject_firefly_sources(
     let mut refreshed = Vec::new();
 
     for src in planned {
+        // When updating an existing source without an explicit `source_opt`, preserve any custom
+        // `?source=wesing` / `?source=internal` query parameter already configured in OBS!
+        let mut final_url = src.url.clone();
+        if explicit_source.is_none()
+            && existing_inputs.contains(src.input_name)
+            && src.input_name != SOURCE_NAME_VIDEO
+        {
+            if let Ok(cur) = client
+                .call("GetInputSettings", Some(json!({ "inputName": src.input_name })))
+                .await
+            {
+                if let Some(cur_url) = cur["inputSettings"]["url"].as_str() {
+                    let low = cur_url.to_ascii_lowercase();
+                    if low.contains("source=wesing") {
+                        final_url = append_source(final_url, Some("wesing"));
+                    } else if low.contains("source=internal") {
+                        final_url = append_source(final_url, Some("internal"));
+                    }
+                }
+            }
+        }
         let settings = json!({
-            "url": src.url,
+            "url": final_url,
             "width": src.width,
             "height": src.height,
             "fps": src.fps,
@@ -1052,6 +1122,7 @@ mod tests {
                 "lyrics".into(),
                 "spectrum".into(),
             ],
+            Some("auto"),
         )
         .await
         .expect("inject sources");

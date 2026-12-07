@@ -1,13 +1,27 @@
 //! Windows SMTC (System Media Transport Controls) & cross-platform OS media key integration.
 //! Powers keyboard Play/Pause/Next/Stop multimedia keys and the Windows volume flyout HUD.
+//!
+//! Automatically yields focus and ignores media keys whenever WeSing or an external GSMTC player
+//! owns the active stage or has auto-ducked internal BGM, preventing accidental un-ducking or
+//! Windows SMTC focus stealing.
 
 use firefly_core::event::EngineEvent;
 use firefly_core::model::{NowPlaying, PlayerStatus};
 use firefly_core::FireflyEngine;
 use parking_lot::Mutex;
-use souvlaki::{MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig};
+use souvlaki::{
+    MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+fn safe_duration(secs: f64) -> Option<Duration> {
+    if secs.is_finite() && secs >= 0.0 && secs <= 86_400.0 * 7.0 {
+        Some(Duration::from_secs_f64(secs))
+    } else {
+        None
+    }
+}
 
 pub struct SmtcController {
     controls: Mutex<MediaControls>,
@@ -46,13 +60,14 @@ impl SmtcController {
 
         let eng_for_cb = Arc::clone(&engine);
         if let Err(err) = controls.attach(move |ev: MediaControlEvent| {
-            if !eng_for_cb.snapshot().config.smtc_enabled {
+            let (enabled, status, external_active) = eng_for_cb.smtc_playback_state();
+            if !enabled || external_active {
+                // Yield hardware media keys while WeSing / external GSMTC player is active or ducking BGM!
                 return;
             }
             match ev {
                 MediaControlEvent::Play => {
-                    let st = eng_for_cb.snapshot().status;
-                    if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
+                    if matches!(status, PlayerStatus::Idle | PlayerStatus::Error) {
                         let e = Arc::clone(&eng_for_cb);
                         tauri::async_runtime::spawn(async move {
                             let _ = e.play_next().await;
@@ -63,8 +78,7 @@ impl SmtcController {
                 }
                 MediaControlEvent::Pause => eng_for_cb.pause(),
                 MediaControlEvent::Toggle => {
-                    let st = eng_for_cb.snapshot().status;
-                    if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
+                    if matches!(status, PlayerStatus::Idle | PlayerStatus::Error) {
                         let e = Arc::clone(&eng_for_cb);
                         tauri::async_runtime::spawn(async move {
                             let _ = e.play_next().await;
@@ -101,7 +115,13 @@ impl SmtcController {
 
         // Push initial state & subscribe to EngineEvent updates
         let snap = engine.snapshot();
-        ctrl.sync_state(snap.config.smtc_enabled, snap.status, snap.now_playing.as_ref(), true);
+        let (_, _, ext_active) = engine.smtc_playback_state();
+        ctrl.sync_state(
+            snap.config.smtc_enabled && !ext_active,
+            snap.status,
+            snap.now_playing.as_ref(),
+            true,
+        );
 
         let ctrl_for_loop = Arc::clone(&ctrl);
         let eng_for_loop = Arc::clone(&engine);
@@ -110,31 +130,41 @@ impl SmtcController {
             loop {
                 match rx.recv().await {
                     Ok(EngineEvent::Snapshot(s)) => {
+                        let (_, _, ext_active) = eng_for_loop.smtc_playback_state();
                         ctrl_for_loop.sync_state(
-                            s.config.smtc_enabled,
+                            s.config.smtc_enabled && !ext_active,
                             s.status,
                             s.now_playing.as_ref(),
                             false,
                         );
                     }
                     Ok(EngineEvent::StatusChanged(status)) => {
-                        let s = eng_for_loop.snapshot();
-                        ctrl_for_loop.sync_state(
-                            s.config.smtc_enabled,
-                            status,
-                            s.now_playing.as_ref(),
-                            false,
-                        );
+                        let (enabled, _, ext_active) = eng_for_loop.smtc_playback_state();
+                        if !enabled || ext_active {
+                            ctrl_for_loop.sync_state(false, status, None, false);
+                        } else {
+                            let s = eng_for_loop.snapshot();
+                            ctrl_for_loop.sync_state(true, status, s.now_playing.as_ref(), false);
+                        }
                     }
                     Ok(EngineEvent::NowPlayingChanged(np)) => {
-                        let s = eng_for_loop.snapshot();
-                        ctrl_for_loop.sync_state(s.config.smtc_enabled, s.status, np.as_ref(), true);
+                        let (enabled, status, ext_active) = eng_for_loop.smtc_playback_state();
+                        ctrl_for_loop.sync_state(enabled && !ext_active, status, np.as_ref(), true);
+                    }
+                    Ok(EngineEvent::StageOutputChanged { .. }) => {
+                        let (enabled, status, ext_active) = eng_for_loop.smtc_playback_state();
+                        if !enabled || ext_active {
+                            ctrl_for_loop.sync_state(false, status, None, false);
+                        } else {
+                            let s = eng_for_loop.snapshot();
+                            ctrl_for_loop.sync_state(true, status, s.now_playing.as_ref(), true);
+                        }
                     }
                     Ok(EngineEvent::VideoSeek { position_secs, .. }) => {
-                        let s = eng_for_loop.snapshot();
-                        if s.config.smtc_enabled {
+                        let (enabled, status, ext_active) = eng_for_loop.smtc_playback_state();
+                        if enabled && !ext_active {
                             *ctrl_for_loop.last_progress_push.lock() = Instant::now();
-                            ctrl_for_loop.push_playback_only(s.status, position_secs);
+                            ctrl_for_loop.push_playback_only(status, position_secs);
                         }
                     }
                     Ok(EngineEvent::ProgressTick { position_secs, .. }) => {
@@ -148,29 +178,29 @@ impl SmtcController {
                             }
                         };
                         if should_push {
-                            let s = eng_for_loop.snapshot();
-                            if s.config.smtc_enabled {
-                                ctrl_for_loop.push_playback_only(s.status, position_secs);
+                            let (enabled, status, ext_active) = eng_for_loop.smtc_playback_state();
+                            if enabled && !ext_active {
+                                ctrl_for_loop.push_playback_only(status, position_secs);
                             }
                         }
                     }
                     Ok(EngineEvent::ConfigUpdated(cfg)) => {
-                        let s = eng_for_loop.snapshot();
-                        ctrl_for_loop.sync_state(
-                            cfg.smtc_enabled,
-                            s.status,
-                            s.now_playing.as_ref(),
-                            true,
-                        );
+                        let (_, status, ext_active) = eng_for_loop.smtc_playback_state();
+                        if !cfg.smtc_enabled || ext_active {
+                            ctrl_for_loop.sync_state(false, status, None, true);
+                        } else {
+                            let s = eng_for_loop.snapshot();
+                            ctrl_for_loop.sync_state(true, status, s.now_playing.as_ref(), true);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let s = eng_for_loop.snapshot();
-                        ctrl_for_loop.sync_state(
-                            s.config.smtc_enabled,
-                            s.status,
-                            s.now_playing.as_ref(),
-                            false,
-                        );
+                        let (enabled, status, ext_active) = eng_for_loop.smtc_playback_state();
+                        if !enabled || ext_active {
+                            ctrl_for_loop.sync_state(false, status, None, false);
+                        } else {
+                            let s = eng_for_loop.snapshot();
+                            ctrl_for_loop.sync_state(true, status, s.now_playing.as_ref(), false);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     _ => {}
@@ -183,9 +213,11 @@ impl SmtcController {
     }
 
     fn push_playback_only(&self, status: PlayerStatus, position_secs: f64) {
-        let pos = Some(MediaPosition(Duration::from_secs_f64(position_secs.max(0.0))));
+        let pos = safe_duration(position_secs).map(MediaPosition);
         let playback = match status {
-            PlayerStatus::Playing | PlayerStatus::Loading => MediaPlayback::Playing { progress: pos },
+            PlayerStatus::Playing | PlayerStatus::Loading => {
+                MediaPlayback::Playing { progress: pos }
+            }
             PlayerStatus::Paused => MediaPlayback::Paused { progress: pos },
             PlayerStatus::Idle | PlayerStatus::Error => MediaPlayback::Stopped,
         };
@@ -220,11 +252,9 @@ impl SmtcController {
             };
 
             if track_changed || force_meta {
-                let dur = if np.duration_secs > 0.0 {
-                    Some(Duration::from_secs_f64(np.duration_secs))
-                } else {
-                    None
-                };
+                let dur = (np.duration_secs > 0.0)
+                    .then(|| safe_duration(np.duration_secs))
+                    .flatten();
                 let cover = if np.item.media.cover.exists() {
                     Some(np.item.media.cover.url.as_str())
                 } else {
@@ -249,9 +279,7 @@ impl SmtcController {
                 });
             }
 
-            let pos = Some(MediaPosition(Duration::from_secs_f64(
-                np.position_secs.max(0.0),
-            )));
+            let pos = safe_duration(np.position_secs).map(MediaPosition);
             let playback = match status {
                 PlayerStatus::Playing | PlayerStatus::Loading => {
                     MediaPlayback::Playing { progress: pos }
@@ -262,6 +290,7 @@ impl SmtcController {
             let _ = ctrl.set_playback(playback);
         } else {
             *self.last_track_id.lock() = None;
+            let _ = ctrl.set_metadata(MediaMetadata::default());
             let _ = ctrl.set_playback(MediaPlayback::Stopped);
         }
     }

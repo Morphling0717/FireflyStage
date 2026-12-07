@@ -18,14 +18,17 @@ import {
   ListMusic,
   Lock,
   MessageSquare,
+  Mic,
   Music2,
   Pause,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   Repeat,
   Repeat1,
   Send,
+  ShieldAlert,
   Shuffle,
   SkipForward,
   Sparkles,
@@ -37,7 +40,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { fireflyApi, isTauriRuntime } from "../api/bridge";
-import { resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
+import { CoverImage } from "./CoverImage";
+import { resolveLocalAssetUrl, resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
 import {
   extractBilibiliVideoUrl,
   formatTime,
@@ -45,6 +49,7 @@ import {
   getGuardBadge,
   getPriorityBadge,
   providerBadge,
+  resolveCaptureConfig,
   type AudioDeviceInfo,
   type AutoPlayMode,
   type DesktopLyricsStatus,
@@ -103,7 +108,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const [mockRole, setMockRole] = useState<
     "normal" | "medal" | "captain" | "admiral" | "governor" | "admin" | "anchor" | "developer" | "sc"
   >("normal");
-  const [mockScPrice, setMockScPrice] = useState(50);
+  const [mockScPrice, setMockScPrice] = useState("50");
   const [mockText, setMockText] = useState("点歌 夜曲");
   const [audioDevices, setAudioDevices] = useState<AudioDeviceInfo[]>([]);
   const [newPlName, setNewPlName] = useState("");
@@ -111,6 +116,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const [dragOverItemId, setDragOverItemId] = useState<string | null>(null);
   const [draggingSeek, setDraggingSeek] = useState<number | null>(null);
   const [switchingQuality, setSwitchingQuality] = useState(false);
+  const [elevationErr, setElevationErr] = useState<string | null>(null);
   const [desktopLyrics, setDesktopLyrics] = useState<DesktopLyricsStatus>({
     visible: false,
     click_through: false,
@@ -257,14 +263,19 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     }
   }, [np?.item.id, np?.position_secs]);
 
+  const commitSeek = (target: number) => {
+    draggingSeekRef.current = null;
+    setDraggingSeek(null);
+    fireflyApi.seekPlayback(target);
+  };
+
   // Guarantee scrubber drag releases even if pointer is released outside the range input
   useEffect(() => {
     if (draggingSeek === null) return;
     const finishDrag = () => {
       const target = draggingSeekRef.current;
       if (target !== null) {
-        setDraggingSeek(null);
-        fireflyApi.seekPlayback(target);
+        commitSeek(target);
       }
     };
     window.addEventListener("pointerup", finishDrag);
@@ -419,6 +430,8 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     const isRowDone = rowFeedback?.id === item.id;
     const isDropTarget =
       isDraggable && dragOverItemId === item.id && dragItemId !== null && dragItemId !== item.id;
+    const hasWideActions =
+      isManualClickable || isDeferredVideo || (isBili && listKind === "queue" && !manualOnly);
     return (
       <div
         key={`${listKind}-${item.id}-${idx}`}
@@ -465,7 +478,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
           setDragItemId(null);
           setDragOverItemId(null);
         }}
-        className={`group flex items-center gap-3 rounded-xl border px-3 py-2.5 transition-all ${
+        className={`group flex rounded-xl border px-3 py-2.5 transition-all ${
+          hasWideActions ? "flex-col gap-2 2xl:flex-row 2xl:items-center 2xl:gap-3" : "items-center gap-3"
+        } ${
           isRowClickable ? "cursor-pointer" : ""
         } ${
           isDropTarget
@@ -481,64 +496,70 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             : "border-white/[0.05] bg-white/[0.025] hover:border-amber-300/20 hover:bg-white/[0.05]"
         }`}
       >
-        {isDraggable && (
-          <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-600 group-hover:text-slate-400" />
-        )}
-        <div className="w-5 shrink-0 text-center font-mono text-xs tabular-nums text-slate-500">
-          {idx + 1}
-        </div>
-        <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
-          {item.media.cover.url ? (
-            <img
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          {isDraggable && (
+            <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-slate-600 group-hover:text-slate-400" />
+          )}
+          <div className="w-5 shrink-0 text-center font-mono text-xs tabular-nums text-slate-500">
+            {idx + 1}
+          </div>
+          <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
+            <CoverImage
               src={item.media.cover.url}
               alt={item.media.title}
               className="h-full w-full object-cover"
-              referrerPolicy="no-referrer"
+              serverPort={snapshot.config.server_port}
+              fallback={
+                <div className="flex h-full w-full items-center justify-center text-slate-600">
+                  {bvUrl ? <Film className="h-4 w-4 text-sky-400/70" /> : <Music2 className="h-4 w-4" />}
+                </div>
+              }
             />
-          ) : (
-            <div className="flex h-full w-full items-center justify-center text-slate-600">
-              {bvUrl ? <Film className="h-4 w-4 text-sky-400/70" /> : <Music2 className="h-4 w-4" />}
-            </div>
-          )}
-        </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="min-w-0 truncate text-sm font-medium text-slate-100">{item.media.title}</span>
-            <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${badge.color}`}>
-              {badge.label}
-            </span>
-            {isDeferredVideo && (
-              <span className="shrink-0 rounded border border-sky-400/40 bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
-                暂存待看
-              </span>
-            )}
-            {(() => {
-              const prioBadge = getPriorityBadge(item.priority, item.sc_price_cny);
-              if (!prioBadge) return null;
-              return (
-                <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${prioBadge.className}`}>
-                  {prioBadge.label}
-                </span>
-              );
-            })()}
           </div>
-          <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-400">
-            <span className="truncate">{item.media.artist || "未知"}</span>
-            <span>·</span>
-            <span className="truncate text-slate-500">点播：{item.requester.name}</span>
-            {item.media.duration_secs ? (
-              <>
-                <span>·</span>
-                <span className="font-mono text-[11px] tabular-nums text-slate-500">
-                  {formatTime(item.media.duration_secs)}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="min-w-0 truncate text-sm font-medium text-slate-100">{item.media.title}</span>
+              <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${badge.color}`}>
+                {badge.label}
+              </span>
+              {isDeferredVideo && (
+                <span className="shrink-0 rounded border border-sky-400/40 bg-sky-400/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-200">
+                  暂存待看
                 </span>
-              </>
-            ) : null}
+              )}
+              {(() => {
+                const prioBadge = getPriorityBadge(item.priority, item.sc_price_cny);
+                if (!prioBadge) return null;
+                return (
+                  <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${prioBadge.className}`}>
+                    {prioBadge.label}
+                  </span>
+                );
+              })()}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-400">
+              <span className="truncate">{item.media.artist || "未知"}</span>
+              <span>·</span>
+              <span className="truncate text-slate-500">点播：{item.requester.name}</span>
+              {item.media.duration_secs ? (
+                <>
+                  <span>·</span>
+                  <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                    {formatTime(item.media.duration_secs)}
+                  </span>
+                </>
+              ) : null}
+            </div>
           </div>
         </div>
 
         {/* Actions */}
-        <div className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+        <div
+          className={`flex flex-wrap shrink-0 items-center justify-end gap-1.5 ${
+            hasWideActions ? "border-t border-white/[0.06] pt-2 2xl:border-t-0 2xl:pt-0" : ""
+          }`}
+          onClick={(e) => e.stopPropagation()}
+        >
           {isManualClickable ? (
             <>
               <button
@@ -728,6 +749,209 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6">
       <div className="flex flex-col gap-5">
+      {/* v0.4.0 Singer Stage Fusion Live Status Bar (WeSing + GSMTC + Process Loopback + Auto-Ducking) */}
+      {snapshot.config.capture?.enabled !== false && (() => {
+        const cap = snapshot.capture;
+        const activeSrc = cap?.active_source ?? "internal";
+        const activeLabel = cap?.active_source_label || "萤幕点歌台";
+        const isExternal = activeSrc !== "internal";
+        const extOut = isExternal ? snapshot.stage_output : null;
+        const extCoverUrl = resolveLocalAssetUrl(extOut?.cover_url);
+        const extPct =
+          extOut && extOut.duration_secs > 0
+            ? Math.min(100, Math.max(0, (extOut.position_secs / extOut.duration_secs) * 100))
+            : 0;
+        const holdingSecs =
+          cap?.routing_state?.state === "holding"
+            ? Math.max(1, Math.ceil(cap.routing_state.remaining_ms / 1000))
+            : null;
+        const capCfg = resolveCaptureConfig(snapshot.config);
+        const duckedByExternal = Boolean(
+          cap?.internal_ducked_by_external || cap?.internal_ducked_by_prior,
+        );
+        const duckedLabel =
+          cap?.ducked_by_label || (cap?.internal_ducked_by_prior ? "全民K歌" : null);
+        const duckingAutoResumeOn = cap?.internal_ducked_by_prior
+          ? capCfg.auto_resume_internal_after_holding === true
+          : capCfg.auto_resume_internal_after_gsmtc !== false;
+        const needsElevationSrc = (cap?.sources ?? []).find(
+          (s) => s.permission?.state === "needs_elevation",
+        );
+
+        return (
+          <div className="glass-panel flex flex-col gap-2.5 rounded-2xl border border-white/[0.08] px-4 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-semibold ${
+                    activeSrc === "we_sing"
+                      ? "border-amber-300/50 bg-amber-400/20 text-amber-100"
+                      : activeSrc === "gsmtc"
+                      ? "border-cyan-400/45 bg-cyan-500/20 text-cyan-100"
+                      : "border-white/15 bg-white/[0.05] text-slate-200"
+                  }`}
+                >
+                  {activeSrc === "we_sing" ? (
+                    <Mic className="h-3.5 w-3.5 text-amber-300" />
+                  ) : activeSrc === "gsmtc" ? (
+                    <Radio className="h-3.5 w-3.5 text-cyan-300" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5 text-amber-300/85" />
+                  )}
+                  OBS 舞台接管：{activeLabel}
+                  {holdingSecs !== null ? ` · 宽限 ${holdingSecs}s` : ""}
+                </span>
+
+                {duckedByExternal && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/45 bg-amber-400/18 px-2.5 py-0.5 text-[11px] font-medium text-amber-100">
+                    自动避让（{duckedLabel || "外部播放器"}）·{" "}
+                    {duckingAutoResumeOn
+                      ? "已淡出暂停点歌 BGM，停播后自动续播"
+                      : "已淡出暂停点歌 BGM（自动续播已关闭）"}
+                  </span>
+                )}
+
+                {cap?.wasapi_helper_active && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-0.5 font-mono text-[11px] text-emerald-200"
+                    title="Win10 2004+ 进程树独占 WASAPI 频谱隔离运行中，彻底屏蔽麦克风与游戏杂音"
+                  >
+                    <Activity className="h-3 w-3" />
+                    进程树频谱隔离 · PID {cap.wasapi_helper_pid}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                {(cap?.sources ?? []).map((src) => {
+                  const isLive = src.phase === "playing";
+                  const isPaused = src.phase === "paused";
+                  const isLoad = src.phase === "loading";
+                  return (
+                    <span
+                      key={src.id}
+                      title={src.message || (src.active_title ? `${src.label}：${src.active_title}` : src.label)}
+                      className={`inline-flex max-w-[220px] items-center gap-1 rounded-full border px-2 py-0.5 ${
+                        isLive
+                          ? "border-emerald-400/45 bg-emerald-500/15 text-emerald-200"
+                          : isPaused || isLoad
+                          ? "border-amber-300/35 bg-amber-400/10 text-amber-200"
+                          : "border-white/10 bg-white/[0.03] text-slate-400"
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          isLive
+                            ? "bg-emerald-400 shadow-[0_0_6px_#34d399]"
+                            : isPaused || isLoad
+                            ? "bg-amber-300"
+                            : "bg-slate-500"
+                        }`}
+                      />
+                      <span className="truncate">
+                        {src.label}
+                        {src.active_title ? `：${src.active_title}` : ""}
+                      </span>
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Compact External Now-Playing Strip (cover + live lyric + progress) */}
+            {extOut && extOut.title && (
+              <div className="flex items-center gap-3 rounded-xl border border-white/[0.08] bg-black/30 px-3 py-2">
+                <div className="h-10 w-10 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
+                  <CoverImage
+                    src={extCoverUrl}
+                    alt={extOut.title}
+                    className="h-full w-full object-cover"
+                    serverPort={snapshot.config.server_port}
+                    fallback={
+                      <div className="flex h-full w-full items-center justify-center text-slate-500">
+                        {extOut.source === "we_sing" ? (
+                          <Mic className="h-4 w-4 text-amber-300/80" />
+                        ) : (
+                          <Radio className="h-4 w-4 text-cyan-300/80" />
+                        )}
+                      </div>
+                    }
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`shrink-0 rounded border px-1.5 py-0.2 text-[10px] font-medium ${
+                        providerBadge(
+                          extOut.source === "we_sing" ? "wesing" : extOut.source_id,
+                          extOut.source_label,
+                        ).color
+                      }`}
+                    >
+                      {
+                        providerBadge(
+                          extOut.source === "we_sing" ? "wesing" : extOut.source_id,
+                          extOut.source_label,
+                        ).label
+                      }
+                    </span>
+                    <span className="min-w-0 truncate text-xs font-semibold text-white">
+                      {extOut.title}
+                    </span>
+                    {extOut.artist && (
+                      <span className="max-w-[200px] truncate text-[11px] text-slate-400">
+                        · {extOut.artist}
+                      </span>
+                    )}
+                    <span className="ml-auto shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
+                      {formatTime(extOut.position_secs)} / {formatTime(extOut.duration_secs)}
+                    </span>
+                  </div>
+                  {extOut.lyric_now?.now.text && (
+                    <div className="mt-0.5 truncate text-[11px] font-medium text-amber-200/90">
+                      ♪ {extOut.lyric_now.now.text}
+                    </div>
+                  )}
+                  <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className={`h-full rounded-full transition-all duration-300 ${
+                        extOut.source === "we_sing" ? "bg-amber-400" : "bg-cyan-400"
+                      }`}
+                      style={{ width: `${extPct}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {needsElevationSrc && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-300" />
+                  <span>
+                    检测到 <strong>{needsElevationSrc.label}</strong> 运行在更高权限，当前进程权限不足以只读采集歌词与进度。
+                    {elevationErr ? `（${elevationErr}）` : ""}
+                  </span>
+                </div>
+                {isTauriRuntime() && (
+                  <button
+                    onClick={() => {
+                      setElevationErr(null);
+                      fireflyApi.restartAsAdmin().catch((err) => {
+                        setElevationErr(`提权重启失败或已取消：${String(err)}`);
+                      });
+                    }}
+                    className="shrink-0 rounded-lg border border-amber-300/50 bg-amber-400/25 px-3 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-400/35"
+                  >
+                    以管理员身份重启萤幕
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Top Row: Now Playing Hero + Backstage BV Moderation Preview */}
       <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
         {/* Hero Player Deck */}
@@ -747,7 +971,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   : snapshot.status === "loading"
                   ? "正在解析媒体流..."
                   : snapshot.status === "paused"
-                  ? "已暂停"
+                  ? snapshot.capture?.internal_ducked_by_external ||
+                    snapshot.capture?.internal_ducked_by_prior
+                    ? `避让暂停中（${snapshot.capture?.ducked_by_label || "外部播放"}）`
+                    : "已暂停"
+                  : snapshot.status === "error"
+                  ? "播放出错（点击重试下一首）"
                   : "舞台待命"}
               </span>
               {snapshot.config.loudness?.enabled && np?.measured_lufs != null && (
@@ -890,18 +1119,17 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
           {/* Media Info */}
           <div className="mt-5 flex flex-col gap-5 sm:flex-row sm:items-center">
             <div className="relative h-24 w-24 shrink-0 overflow-hidden rounded-2xl border border-white/15 bg-slate-900 shadow-2xl">
-              {np?.item.media.cover.url ? (
-                <img
-                  src={np.item.media.cover.url}
-                  alt={np.item.media.title}
-                  className="h-full w-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-slate-600">
-                  <Music2 className="h-9 w-9" />
-                </div>
-              )}
+              <CoverImage
+                src={np?.item.media.cover.url}
+                alt={np?.item.media.title || ""}
+                className="h-full w-full object-cover"
+                serverPort={snapshot.config.server_port}
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center text-slate-600">
+                    <Music2 className="h-9 w-9" />
+                  </div>
+                }
+              />
             </div>
 
             <div className="min-w-0 flex-1">
@@ -1049,9 +1277,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   }
                 }}
                 onPointerUp={(e) => {
+                  if (draggingSeekRef.current === null) return;
                   const next = Number((e.target as HTMLInputElement).value);
-                  setDraggingSeek(null);
-                  fireflyApi.seekPlayback(next);
+                  commitSeek(next);
                 }}
                 onKeyUp={(e) => {
                   const navKeys = new Set([
@@ -1066,14 +1294,11 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   ]);
                   if (!navKeys.has(e.key)) return;
                   const next = Number((e.target as HTMLInputElement).value);
-                  setDraggingSeek(null);
-                  fireflyApi.seekPlayback(next);
+                  commitSeek(next);
                 }}
                 onBlur={() => {
-                  if (draggingSeek !== null) {
-                    const target = draggingSeek;
-                    setDraggingSeek(null);
-                    fireflyApi.seekPlayback(target);
+                  if (draggingSeekRef.current !== null) {
+                    commitSeek(draggingSeekRef.current);
                   }
                 }}
                 disabled={!np}
@@ -1087,9 +1312,25 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
             <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
-                  onClick={() => (np ? fireflyApi.togglePause() : fireflyApi.playNext())}
-                  className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 shadow-[0_6px_22px_rgba(245,185,95,0.35)] transition-transform hover:scale-105 active:scale-95"
-                  title="播放 / 暂停"
+                  onClick={() =>
+                    np && snapshot.status !== "error"
+                      ? fireflyApi.togglePause()
+                      : fireflyApi.playNext()
+                  }
+                  className={`relative flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 shadow-[0_6px_22px_rgba(245,185,95,0.35)] transition-transform hover:scale-105 active:scale-95 ${
+                    snapshot.capture?.internal_ducked_by_external ||
+                    snapshot.capture?.internal_ducked_by_prior
+                      ? "ring-2 ring-cyan-300/80 ring-offset-2 ring-offset-slate-950"
+                      : ""
+                  }`}
+                  title={
+                    snapshot.capture?.internal_ducked_by_external ||
+                    snapshot.capture?.internal_ducked_by_prior
+                      ? `因「${snapshot.capture?.ducked_by_label || "外部播放器"}」自动避让暂停中；点击可手动恢复播放`
+                      : snapshot.status === "error"
+                      ? "播放失败，点击切下一首"
+                      : "播放 / 暂停"
+                  }
                 >
                   {snapshot.status === "playing" ? (
                     <Pause className="h-5 w-5 fill-current" />
@@ -1210,7 +1451,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
         {isVideoActive && np && (
           <div className="glass-panel flex flex-col justify-between rounded-3xl p-5 xl:col-span-5">
             <div>
-              <div className="mb-3 flex items-center justify-between">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Film className="h-4 w-4 text-sky-400" />
                   <span className="text-sm font-semibold text-white">后台审片窗（防翻车）</span>
@@ -1694,12 +1935,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
               <button
                 onClick={() => {
                   setMockText("点歌 晴天");
-                  sendMock("点歌 晴天", Math.max(30, mockScPrice || 50));
+                  sendMock("点歌 晴天", Math.max(30, Number(mockScPrice) || 50));
                 }}
                 className="rounded-lg border border-amber-300/45 bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
                 title="模拟发送一条达标 SC 点歌插队"
               >
-                SC ¥{Math.max(30, mockScPrice || 50)} 点歌插队
+                SC ¥{Math.max(30, Number(mockScPrice) || 50)} 点歌插队
               </button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -1746,7 +1987,12 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     min={1}
                     max={10000}
                     value={mockScPrice}
-                    onChange={(e) => setMockScPrice(Math.max(1, Number(e.target.value) || 30))}
+                    onChange={(e) => setMockScPrice(e.target.value)}
+                    onBlur={() => {
+                      const n = Math.round(Number(mockScPrice));
+                      const clamped = Number.isFinite(n) && n >= 1 ? Math.min(10000, n) : 30;
+                      setMockScPrice(String(clamped));
+                    }}
                     className="w-11 bg-transparent font-mono text-xs text-amber-100 outline-none"
                   />
                 </div>

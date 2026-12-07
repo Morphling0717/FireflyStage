@@ -35,7 +35,7 @@ export const ScaledStageBox: React.FC<ScaledStageBoxProps> = ({
   scale,
   fitViewport = false,
   viewportPadding = 16,
-  minScale = 0.25,
+  minScale = 0.1,
   className = "",
   children,
 }) => {

@@ -1,14 +1,16 @@
 pub mod proxy;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::{header, Extensions, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
 use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::event::EngineEvent;
-use firefly_core::model::{BlacklistKind, FireflyBackupBundle, PlaybackMode, StageSnapshot};
+use firefly_core::model::{
+    BlacklistKind, FireflyBackupBundle, PlaybackMode, StageSnapshot, StageSourceKind,
+};
 use firefly_core::FireflyEngine;
 use firefly_liveroom::SavedRoomProfile;
 use firefly_miaosic::{MediaInfo, QrLoginSession};
@@ -23,12 +25,10 @@ use tower_http::services::ServeDir;
 use url::{Host, Url};
 
 /// Placeholder sentinel returned over HTTP/WS instead of the plaintext OBS WebSocket password.
-pub const REDACTED_OBS_PASSWORD: &str = "__FIREFLY_REDACTED__";
+pub use firefly_core::config::REDACTED_OBS_PASSWORD;
 
 fn redact_config(cfg: &mut AppConfig) {
-    if !cfg.obs_ws.password.is_empty() {
-        cfg.obs_ws.password = REDACTED_OBS_PASSWORD.to_string();
-    }
+    cfg.redact_secrets();
 }
 
 fn redact_snapshot(mut snap: StageSnapshot) -> StageSnapshot {
@@ -81,7 +81,11 @@ fn is_lan_or_loopback_ip(ip: IpAddr) -> bool {
 /// media/image proxy routes (which return explicit `ACAO: *` for OBS Canvas extraction).
 fn is_allowed_cors_origin(origin: &HeaderValue, req: &axum::http::request::Parts) -> bool {
     let path = req.uri.path();
-    if path.starts_with("/proxy/") || path == "/overlay.html" || path == "/overlay" {
+    if path.starts_with("/proxy/")
+        || path.starts_with("/api/capture/cover/")
+        || path == "/overlay.html"
+        || path == "/overlay"
+    {
         return true;
     }
     let Ok(origin_str) = origin.to_str() else {
@@ -243,6 +247,7 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/ws/spectrum", get(ws_spectrum_handler))
         .route("/proxy/media/{token}", get(proxy::proxy_media_handler))
         .route("/proxy/image", get(proxy::proxy_image_handler))
+        .route("/api/capture/cover/{token}", get(api_capture_cover))
         .route("/api/snapshot", get(api_snapshot))
         .route("/api/search", get(api_search))
         .route("/api/queue/enqueue", post(api_enqueue))
@@ -269,6 +274,11 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/audio/device", post(api_set_audio_device))
         .route("/api/audio/probe_mpv", post(api_probe_mpv))
         .route("/api/system/check_update", get(api_check_update))
+        .route("/api/system/download_update", post(api_download_update))
+        .route(
+            "/api/system/cancel_update_download",
+            post(api_cancel_update_download),
+        )
         .route("/api/system/fonts", get(api_system_fonts))
         .route("/api/system/backup", get(api_export_backup))
         .route("/api/system/restore", post(api_import_backup))
@@ -293,6 +303,7 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/player/manual_mode", post(api_set_manual_only_mode))
         .route("/api/player/auto_play_mode", post(api_set_auto_play_mode))
         .route("/api/config", post(api_update_config))
+        .route("/api/config/lyric_offset", post(api_set_lyric_offset))
         .route("/api/blacklist/add", post(api_add_blacklist))
         .route("/api/blacklist/remove", post(api_remove_blacklist))
         .route("/api/room/connect", post(api_connect_room))
@@ -350,6 +361,9 @@ pub fn spawn_server(
 
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
+                // Record active port ONLY after binding succeeds so single-instance focus signals
+                // never target an unrelated app occupying a conflicted port.
+                let _ = std::fs::write(engine.data_dir().join("runtime_port"), port.to_string());
                 tracing::info!("FireflyStage local server listening on http://{addr}");
                 if let Err(err) = axum::serve(
                     listener,
@@ -395,20 +409,141 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws_connection(socket, engine))
 }
 
-async fn ws_spectrum_handler(
-    ws: WebSocketUpgrade,
-    State(engine): State<Arc<FireflyEngine>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws_spectrum(socket, engine))
+#[derive(Debug, Deserialize)]
+struct SpectrumQuery {
+    #[serde(default)]
+    source: Option<String>,
 }
 
-async fn handle_ws_spectrum(socket: WebSocket, engine: Arc<FireflyEngine>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpectrumSourceFilter {
+    Auto,
+    Internal,
+    WeSing,
+    External,
+}
+
+fn parse_spectrum_source(raw: Option<&str>) -> SpectrumSourceFilter {
+    match raw.unwrap_or("auto").trim().to_ascii_lowercase().as_str() {
+        "internal" => SpectrumSourceFilter::Internal,
+        "wesing" => SpectrumSourceFilter::WeSing,
+        "external" => SpectrumSourceFilter::External,
+        _ => SpectrumSourceFilter::Auto,
+    }
+}
+
+async fn api_capture_cover(
+    Path(token): Path<String>,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if let Some((_stored_mime, bytes)) = engine.capture_covers.get(&token) {
+        let Some(sniffed_mime) = firefly_core::sniff_raster_image_mime(&bytes) else {
+            return (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "unsupported non-raster cover image",
+            )
+                .into_response();
+        };
+        (
+            [
+                (header::CONTENT_TYPE, sniffed_mime.to_string()),
+                (header::CACHE_CONTROL, "public, max-age=300".to_string()),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                (header::CONTENT_SECURITY_POLICY, "sandbox".to_string()),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
+            ],
+            bytes,
+        )
+            .into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "capture cover not found").into_response()
+    }
+}
+
+struct SpectrumDisconnectGuard(Arc<FireflyEngine>);
+impl Drop for SpectrumDisconnectGuard {
+    fn drop(&mut self) {
+        self.0.notify_spectrum_subscribers_changed();
+    }
+}
+
+async fn ws_spectrum_handler(
+    ws: WebSocketUpgrade,
+    Query(q): Query<SpectrumQuery>,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    let filter = parse_spectrum_source(q.source.as_deref());
+    ws.on_upgrade(move |socket| handle_ws_spectrum(socket, engine, filter))
+}
+
+async fn handle_ws_spectrum(
+    socket: WebSocket,
+    engine: Arc<FireflyEngine>,
+    filter: SpectrumSourceFilter,
+) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let mut sub = engine.spectrum.subscribe();
     let send_timeout = Duration::from_secs(5);
 
+    // Ensure any early return still wakes `reconcile_stage_router` to stop idle WASAPI helper!
+    let _disconnect_guard = SpectrumDisconnectGuard(Arc::clone(&engine));
+    let _auto_guard = match filter {
+        SpectrumSourceFilter::Auto => Some(engine.register_auto_spectrum_watcher()),
+        SpectrumSourceFilter::WeSing => Some(engine.register_wesing_spectrum_watcher()),
+        _ => None,
+    };
+    let mut stage_rx = engine.watch_active_stage_source();
+
+    // Subscription mode:
+    // - `Internal`: always subscribed to `engine.spectrum`
+    // - `External`: always subscribed to `engine.external_spectrum`
+    // - `Auto`: dynamically follows `stage_rx` (`Internal` vs `external_spectrum`)
+    // - `WeSing`: ONLY subscribes to `external_spectrum` when `*stage_rx == WeSing` (sends silence
+    //   otherwise so GSMTC players like Spotify/QQMusic NEVER bleed into `?source=wesing`!)
+    let mut sub: Option<firefly_audiocap::SpectrumSubscription> = match filter {
+        SpectrumSourceFilter::Internal => Some(engine.spectrum.subscribe()),
+        SpectrumSourceFilter::External => {
+            let s = engine.external_spectrum.subscribe();
+            engine.notify_spectrum_subscribers_changed();
+            Some(s)
+        }
+        SpectrumSourceFilter::Auto => {
+            if *stage_rx.borrow() != StageSourceKind::Internal {
+                let s = engine.external_spectrum.subscribe();
+                engine.notify_spectrum_subscribers_changed();
+                Some(s)
+            } else {
+                Some(engine.spectrum.subscribe())
+            }
+        }
+        SpectrumSourceFilter::WeSing => {
+            if *stage_rx.borrow() == StageSourceKind::WeSing {
+                let s = engine.external_spectrum.subscribe();
+                engine.notify_spectrum_subscribers_changed();
+                Some(s)
+            } else {
+                None
+            }
+        }
+    };
+    let mut using_external = match filter {
+        SpectrumSourceFilter::Internal => false,
+        SpectrumSourceFilter::External => true,
+        SpectrumSourceFilter::Auto => *stage_rx.borrow() != StageSourceKind::Internal,
+        SpectrumSourceFilter::WeSing => *stage_rx.borrow() == StageSourceKind::WeSing,
+    };
+
     // Send initial frame immediately so clients know channel is live
-    if let Ok(json) = serde_json::to_string(&sub.latest()) {
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    };
+    let init_frame = sub
+        .as_ref()
+        .map(|s| s.latest())
+        .unwrap_or_else(|| firefly_audiocap::SpectrumFrame::silence(now_ms()));
+    if let Ok(json) = serde_json::to_string(&init_frame) {
         if tokio::time::timeout(send_timeout, ws_tx.send(Message::Text(json.into())))
             .await
             .map_or(true, |r| r.is_err())
@@ -417,9 +552,19 @@ async fn handle_ws_spectrum(socket: WebSocket, engine: Arc<FireflyEngine>) {
         }
     }
 
+    let watch_stage = matches!(
+        filter,
+        SpectrumSourceFilter::Auto | SpectrumSourceFilter::WeSing
+    );
+
     loop {
         tokio::select! {
-            frame_opt = sub.next_frame() => {
+            frame_opt = async {
+                match sub.as_mut() {
+                    Some(s) => s.next_frame().await,
+                    None => std::future::pending().await,
+                }
+            } => {
                 let Some(frame) = frame_opt else { break; };
                 if let Ok(json) = serde_json::to_string(&frame) {
                     if tokio::time::timeout(send_timeout, ws_tx.send(Message::Text(json.into())))
@@ -427,6 +572,53 @@ async fn handle_ws_spectrum(socket: WebSocket, engine: Arc<FireflyEngine>) {
                         .map_or(true, |r| r.is_err())
                     {
                         break;
+                    }
+                }
+            }
+            res = stage_rx.changed(), if watch_stage => {
+                if res.is_err() {
+                    break;
+                }
+                let next_src = *stage_rx.borrow_and_update();
+                let next_ext = match filter {
+                    SpectrumSourceFilter::Auto => next_src != StageSourceKind::Internal,
+                    SpectrumSourceFilter::WeSing => next_src == StageSourceKind::WeSing,
+                    _ => using_external,
+                };
+                if next_ext != using_external {
+                    using_external = next_ext;
+                    sub = None;
+                    sub = match filter {
+                        SpectrumSourceFilter::Auto => {
+                            if using_external {
+                                Some(engine.external_spectrum.subscribe())
+                            } else {
+                                Some(engine.spectrum.subscribe())
+                            }
+                        }
+                        SpectrumSourceFilter::WeSing => {
+                            if using_external {
+                                Some(engine.external_spectrum.subscribe())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => sub,
+                    };
+                    engine.notify_spectrum_subscribers_changed();
+                    let next_frame = sub
+                        .as_ref()
+                        .map(|s| s.latest())
+                        .unwrap_or_else(|| {
+                            firefly_audiocap::SpectrumFrame::silence(now_ms())
+                        });
+                    if let Ok(json) = serde_json::to_string(&next_frame) {
+                        if tokio::time::timeout(send_timeout, ws_tx.send(Message::Text(json.into())))
+                            .await
+                            .map_or(true, |r| r.is_err())
+                        {
+                            break;
+                        }
                     }
                 }
             }
@@ -446,7 +638,8 @@ async fn handle_ws_spectrum(socket: WebSocket, engine: Arc<FireflyEngine>) {
             }
         }
     }
-    // Dropping `sub` automatically decrements `engine.spectrum` subscriber count!
+    drop(sub);
+    drop(_auto_guard);
 }
 
 async fn handle_ws_connection(socket: WebSocket, engine: Arc<FireflyEngine>) {
@@ -851,6 +1044,41 @@ async fn api_check_update(State(engine): State<Arc<FireflyEngine>>) -> impl Into
     Json(engine.check_for_updates().await)
 }
 
+async fn api_download_update(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机回环触发更新下载" })),
+        )
+            .into_response();
+    }
+    match engine.download_update().await {
+        Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+        Err(msg) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_cancel_update_download(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机回环取消更新下载" })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "cancelled": engine.cancel_update_download() })).into_response()
+}
+
 async fn api_system_fonts(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     Json(engine.list_system_fonts())
 }
@@ -877,6 +1105,8 @@ struct ObsInjectBody {
     port: Option<u16>,
     #[serde(default)]
     password: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 fn filter_redacted_obs_password(password: Option<String>) -> Option<String> {
@@ -908,6 +1138,7 @@ async fn api_obs_inject(
             body.host,
             body.port,
             filter_redacted_obs_password(body.password),
+            body.source,
         )
         .await
     {
@@ -1105,23 +1336,45 @@ async fn api_set_auto_play_mode(
     StatusCode::NO_CONTENT
 }
 
+#[derive(Deserialize)]
+struct LyricOffsetBody {
+    offset_ms: i32,
+}
+
+async fn api_set_lyric_offset(
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<LyricOffsetBody>,
+) -> impl IntoResponse {
+    match engine.set_lyric_offset_ms(body.offset_ms) {
+        Ok(clamped) => (StatusCode::OK, Json(serde_json::json!({ "offset_ms": clamped }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn api_update_config(
     ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(mut cfg): Json<AppConfig>,
 ) -> impl IntoResponse {
     let current = engine.snapshot().config;
-    if cfg.obs_ws.password == REDACTED_OBS_PASSWORD {
-        cfg.obs_ws.password = current.obs_ws.password.clone();
-    }
-    if !is_loopback_peer(&ext)
-        && (cfg.mpv_path != current.mpv_path || cfg.mpv_extra_args != current.mpv_extra_args)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "安全限制：仅允许本机修改外部 mpv 路径或启动参数" })),
-        )
-            .into_response();
+    cfg.restore_redacted_secrets(&current);
+    if !is_loopback_peer(&ext) {
+        if cfg.mpv_path != current.mpv_path || cfg.mpv_extra_args != current.mpv_extra_args {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "安全限制：仅允许本机修改外部 mpv 路径或启动参数" })),
+            )
+                .into_response();
+        }
+        // Protect host filesystem, OBS credentials, and server port from unauthenticated LAN peers
+        cfg.textinfo.output_dir = current.textinfo.output_dir;
+        cfg.local_music_dirs = current.local_music_dirs;
+        cfg.obs_ws = current.obs_ws;
+        cfg.server_port = current.server_port;
     }
     match engine.update_config(cfg) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -1280,12 +1533,14 @@ async fn api_import_backup(
     Json(mut bundle): Json<FireflyBackupBundle>,
 ) -> impl IntoResponse {
     let current = engine.snapshot().config;
-    if bundle.config.obs_ws.password == REDACTED_OBS_PASSWORD {
-        bundle.config.obs_ws.password = current.obs_ws.password.clone();
-    }
+    bundle.config.restore_redacted_secrets(&current);
     if !is_loopback_peer(&ext) {
         bundle.config.mpv_path = current.mpv_path;
         bundle.config.mpv_extra_args = current.mpv_extra_args;
+        bundle.config.textinfo.output_dir = current.textinfo.output_dir;
+        bundle.config.local_music_dirs = current.local_music_dirs;
+        bundle.config.obs_ws = current.obs_ws;
+        bundle.config.server_port = current.server_port;
     }
     match engine.import_backup(bundle) {
         Ok(msg) => (StatusCode::OK, Json(serde_json::json!({ "message": msg }))).into_response(),
@@ -1297,12 +1552,28 @@ async fn api_import_backup(
     }
 }
 
-async fn api_focus_window(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+async fn api_focus_window(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     engine.request_focus_main_window();
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
-async fn api_open_logs_dir(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+async fn api_open_logs_dir(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机打开本地目录" })),
+        )
+            .into_response();
+    }
     match firefly_core::logging::open_directory_in_os(&engine.logs_dir()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -1313,7 +1584,17 @@ async fn api_open_logs_dir(State(engine): State<Arc<FireflyEngine>>) -> impl Int
     }
 }
 
-async fn api_open_data_dir(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+async fn api_open_data_dir(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机打开本地目录" })),
+        )
+            .into_response();
+    }
     match firefly_core::logging::open_directory_in_os(&engine.data_dir()) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -1336,7 +1617,7 @@ mod tests {
             "firefly_server_stress_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init temp engine");
+        let engine = FireflyEngine::new_without_capture(Some(tmp_dir.clone())).expect("init temp engine");
         let app = build_router(Arc::clone(&engine), None);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -1513,7 +1794,7 @@ mod tests {
             "firefly_server_sec_{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init temp engine");
+        let engine = FireflyEngine::new_without_capture(Some(tmp_dir.clone())).expect("init temp engine");
         let mut cfg = engine.snapshot().config;
         cfg.obs_ws.password = "super_secret_obs_pw_123".into();
         engine.update_config(cfg).unwrap();
@@ -1606,6 +1887,128 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bl_res.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn ws_spectrum_source_routing_and_capture_cover_endpoint() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "firefly_server_src_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let engine = FireflyEngine::new_without_capture(Some(tmp_dir.clone())).expect("init temp engine");
+        let app = build_router(Arc::clone(&engine), None);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        // 1a. Connect `?source=wesing` while WeSing is NOT active -> stays isolated & silent (0 external bleed!)
+        let (mut ws_ws, _) = connect_async(format!("ws://{addr}/ws/spectrum?source=wesing"))
+            .await
+            .expect("connect /ws/spectrum?source=wesing");
+        let first_ws = tokio::time::timeout(std::time::Duration::from_secs(2), ws_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let tokio_tungstenite::tungstenite::Message::Text(txt) = first_ws {
+            let f: firefly_audiocap::SpectrumFrame = serde_json::from_str(&txt).unwrap();
+            assert!(!f.active, "?source=wesing must stay silent when WeSing is inactive");
+        }
+        assert_eq!(engine.external_spectrum.subscriber_count(), 0);
+        let _ = ws_ws.close(None).await;
+
+        // 1b. Connect `?source=external` -> subscribes directly to `external_spectrum`
+        let (mut ws_ext, _) = connect_async(format!("ws://{addr}/ws/spectrum?source=external"))
+            .await
+            .expect("connect /ws/spectrum?source=external");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), ws_ext.next()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(engine.external_spectrum.subscriber_count(), 1);
+        assert_eq!(engine.spectrum.subscriber_count(), 0);
+
+        // Push stereo PCM into `external_spectrum` and confirm client receives active frame
+        let sr = 48_000u32;
+        let mut pcm = Vec::with_capacity(2048);
+        for i in 0..1024 {
+            let s = 0.3 * (std::f32::consts::TAU * 660.0 * (i as f32) / (sr as f32)).sin();
+            pcm.push(s);
+            pcm.push(s);
+        }
+        for _ in 0..5 {
+            engine.external_spectrum.push_pcm(sr, 2, &pcm);
+            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        }
+        let mut got_ext_active = false;
+        for _ in 0..8 {
+            if let Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) =
+                tokio::time::timeout(std::time::Duration::from_millis(300), ws_ext.next()).await
+            {
+                let f: firefly_audiocap::SpectrumFrame = serde_json::from_str(&txt).unwrap();
+                if f.active && f.rms > 0 {
+                    got_ext_active = true;
+                    break;
+                }
+            }
+        }
+        assert!(got_ext_active, "external spectrum client must receive active frames");
+        let _ = ws_ext.close(None).await;
+
+        // 2. Capture cover proxy rejects SVG XSS and serves valid raster PNG with nosniff + sandbox
+        assert!(engine
+            .capture_covers
+            .store("image/svg+xml".into(), b"<svg onload=alert(1)></svg>".to_vec())
+            .is_none());
+        let mut png_bytes = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let token = engine
+            .capture_covers
+            .store("image/png".into(), png_bytes.clone())
+            .expect("valid png accepted");
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("http://{addr}/api/capture/cover/{token}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-security-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), png_bytes.as_slice());
+
+        let miss = http
+            .get(format!("http://{addr}/api/capture/cover/deadbeef"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(miss.status(), reqwest::StatusCode::NOT_FOUND);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

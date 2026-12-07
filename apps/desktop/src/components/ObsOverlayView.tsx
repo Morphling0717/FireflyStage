@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Disc3, Film, Music2, User } from "lucide-react";
+import { CoverImage } from "./CoverImage";
 import { LyricStage } from "./LyricStage";
 import { ScaledStageBox } from "./ScaledStageBox";
 import { MiniSpectrumBars, SpectrumStage } from "./SpectrumStage";
 import { useCoverColors } from "../utils/coverColor";
-import { resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
+import { resolveLocalAssetUrl, resolveMediaProxyUrl, VideoFadeController } from "../utils/videoFade";
 import {
   formatTime,
   getPriorityBadge,
@@ -14,6 +15,7 @@ import {
   resolveVideoWidget,
   type DiangeConfig,
   type NowPlaying,
+  type ObsSourceParam,
   type OverlayConfig,
   type PlayerStatus,
   type QiegeConfig,
@@ -25,6 +27,8 @@ export type ObsWidgetMode = "auto" | "all" | "board" | "video" | "lyrics" | "spe
 interface ObsOverlayViewProps {
   /** Which OBS widget surface to render (`board` / `video` / `lyrics` / `all` / `auto`) */
   widget?: ObsWidgetMode;
+  /** Which stage audio/lyric source to bind (`auto` | `internal` | `wesing`) */
+  stageSource?: ObsSourceParam;
   status: PlayerStatus;
   nowPlaying?: NowPlaying | null;
   queue: QueueItem[];
@@ -176,6 +180,7 @@ function getThemeSurface(theme: string, isLiveObs: boolean): string {
 
 export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   widget = "auto",
+  stageSource = "auto",
   status,
   nowPlaying,
   queue,
@@ -401,11 +406,12 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   const spectrumCfg = resolveSpectrumWidget(overlay);
 
   const coverAmbientEnabled = overlay.cover_ambient_glow !== false;
+  const resolvedCoverUrl = resolveLocalAssetUrl(nowPlaying?.item.media.cover.url);
   const needCoverPalette =
     (effectiveWidget === "spectrum" && spectrumCfg.color_mode === "cover_auto") ||
     ((effectiveWidget === "board" || effectiveWidget === "all") && coverAmbientEnabled);
   const coverPalette = useCoverColors(
-    nowPlaying?.item.media.cover.url,
+    resolvedCoverUrl,
     needCoverPalette,
     serverPort,
   );
@@ -442,6 +448,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         isPlaying={status === "playing"}
         coverPalette={coverPalette}
         serverPort={serverPort}
+        stageSource={stageSource}
         isLiveObs={isLiveObs}
         demoPreview={!isLiveObs && demoClockLoop}
         surfaceClassName={sSurface}
@@ -510,7 +517,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
       }
       const placeholderW = Math.min(vWidth, 720);
       return (
-        <ScaledStageBox widthPx={placeholderW} scale={vScale} fitViewport={false}>
+        <ScaledStageBox widthPx={placeholderW} scale={vFillCanvas ? 1 : vScale} fitViewport={false}>
           <div
             className={`flex aspect-video flex-col items-center justify-center px-6 text-center ${
               vIsMinimal ? "border border-dashed border-white/25 bg-black/75" : `border ${vSurface}`
@@ -536,7 +543,11 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
 
     const isFullscreen = (isDedicatedVideo && vFillCanvas && isLiveObs) || (!isDedicatedVideo && overlay.video_layout === "fullscreen");
     const isPip = !isDedicatedVideo && overlay.video_layout === "pip";
-    const vHudFs = (basePx: number) => scalePx(basePx, vFontScale * videoHudScale);
+    const cappedHudFactor = Math.min(
+      vFontScale * videoHudScale,
+      videoHudScale < 0.85 ? Math.max(0.75, videoHudScale * 1.45) : 2.2,
+    );
+    const vHudFs = (basePx: number) => scalePx(basePx, cappedHudFactor);
 
     // IMPORTANT for OBS CEF GPU stability: avoid CSS transform keyframes (`animate-track-enter`)
     // directly on a live OBS `<video>` container, which can cause blank/black compositing frames on some GPUs.
@@ -566,7 +577,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               ? "bg-black"
               : `border ${vSurface}`
           }`}
-          style={{ borderRadius: isFullscreen && vIsMinimal ? "0px" : vRadius }}
+          style={{ borderRadius: useFluidWidth && vIsMinimal ? "0px" : vRadius }}
         >
           {vTheme === "cyber" && (
             <div className="cyber-scanlines pointer-events-none absolute inset-0 z-10 opacity-45" />
@@ -588,7 +599,10 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 v.playbackRate = safeVideoRate;
-                const initSeek = nowPlaying.initial_seek_secs ?? 0;
+                const initSeek = Math.max(
+                  nowPlaying.initial_seek_secs ?? 0,
+                  videoRetry > 0 || isLiveObs ? nowPlaying.position_secs ?? 0 : 0,
+                );
                 const seekKey = `${nowPlaying.item.id}-${resolvedProxyUrl}-${videoRetry}`;
                 if (initSeek > 0.8 && appliedInitialSeekRef.current !== seekKey) {
                   appliedInitialSeekRef.current = seekKey;
@@ -691,7 +705,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                       <Film className="h-3 w-3" />
                       BV 视频点播
                     </span>
-                    {vShowRequester && (
+                    {vShowRequester && nowPlaying.item.requester.name.trim() && (
                       <span
                         className="inline-flex max-w-[160px] items-center gap-1 truncate rounded-full bg-white/15 px-2 py-0.5 text-slate-100"
                         style={{ fontSize: vHudFs(11) }}
@@ -772,7 +786,10 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
   // =========================================================================
   // 3. ULTRA-SLIM HORIZONTAL BAR THEME (`theme === "bar"`)
   // =========================================================================
-  const badge = nowPlaying ? providerBadge(nowPlaying.item.media.meta.provider) : null;
+  const badge = nowPlaying
+    ? providerBadge(nowPlaying.item.media.meta.provider, nowPlaying.source_label)
+    : null;
+  const requesterName = (nowPlaying?.item.requester.name || "").trim();
   const showEmbeddedLyrics = overlay.show_lyrics && !lyricsSeparate;
 
   if (theme === "bar") {
@@ -816,25 +833,24 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
           )}
           <div className="relative flex items-center gap-3.5">
             <div className="h-12 w-12 shrink-0 overflow-hidden rounded-xl border border-white/15 bg-slate-900">
-              {nowPlaying?.item.media.cover.url ? (
-                <img
-                  src={nowPlaying.item.media.cover.url}
-                  alt={nowPlaying.item.media.title}
-                  className="h-full w-full object-cover"
-                  referrerPolicy="no-referrer"
-                />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-slate-400">
-                  <Music2 className="h-5 w-5" />
-                </div>
-              )}
+              <CoverImage
+                src={resolvedCoverUrl}
+                alt={nowPlaying?.item.media.title || ""}
+                className="h-full w-full object-cover"
+                serverPort={serverPort}
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center text-slate-400">
+                    <Music2 className="h-5 w-5" />
+                  </div>
+                }
+              />
             </div>
 
             <div className="min-w-0 flex-1 overflow-hidden">
               <div className="flex min-w-0 items-center gap-2">
                 {boardTitle && (
                   <span
-                    className="max-w-[35%] shrink-0 truncate font-extrabold tracking-wide"
+                    className="max-w-[26%] shrink truncate font-extrabold tracking-wide"
                     style={{ color: accent, fontSize: fs(16 * Math.min(1.4, titleFontScale)) }}
                   >
                     {boardTitle}
@@ -848,17 +864,17 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     {badge.label}
                   </span>
                 )}
-                <span className="min-w-0 flex-1 truncate font-bold text-white" style={{ fontSize: fs(16) }}>
+                <span className="min-w-[100px] flex-1 truncate font-bold text-white" style={{ fontSize: fs(16) }}>
                   {nowPlaying ? nowPlaying.item.media.title : "等待弹幕点歌中..."}
                 </span>
                 {nowPlaying?.item.media.artist && (
-                  <span className="max-w-[28%] shrink-0 truncate text-slate-400" style={{ fontSize: fs(13) }}>
+                  <span className="min-w-0 max-w-[22%] shrink truncate text-slate-400" style={{ fontSize: fs(13) }}>
                     · {nowPlaying.item.media.artist}
                   </span>
                 )}
-                {overlay.show_requester && nowPlaying && (
-                  <span className="ml-auto max-w-[110px] shrink-0 truncate text-slate-300" style={{ fontSize: fs(12) }}>
-                    点播：{nowPlaying.item.requester.name}
+                {overlay.show_requester && nowPlaying && requesterName && (
+                  <span className="ml-auto max-w-[96px] shrink truncate text-slate-300" style={{ fontSize: fs(12) }}>
+                    点播：{requesterName}
                   </span>
                 )}
               </div>
@@ -888,6 +904,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                   isPlaying={status === "playing"}
                   isLiveObs={isLiveObs}
                   serverPort={serverPort}
+                  stageSource={stageSource}
                 />
               </div>
             )}
@@ -1046,6 +1063,7 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                   isPlaying={status === "playing"}
                   isLiveObs={isLiveObs}
                   serverPort={serverPort}
+                  stageSource={stageSource}
                 />
               </div>
             )}
@@ -1064,18 +1082,17 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                   theme === "vinyl" ? "rounded-full ring-2 ring-amber-200/15" : "rounded-2xl"
                 } ${theme === "vinyl" && status === "playing" && animOn ? "animate-spin-slow" : ""}`}
               >
-                {nowPlaying.item.media.cover.url ? (
-                  <img
-                    src={nowPlaying.item.media.cover.url}
-                    alt={nowPlaying.item.media.title}
-                    className="h-full w-full object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                ) : (
-                  <div className="flex h-full w-full items-center justify-center text-slate-400">
-                    {theme === "vinyl" ? <Disc3 className="h-9 w-9" /> : <Music2 className="h-8 w-8" />}
-                  </div>
-                )}
+                <CoverImage
+                  src={resolvedCoverUrl}
+                  alt={nowPlaying.item.media.title}
+                  className="h-full w-full object-cover"
+                  serverPort={serverPort}
+                  fallback={
+                    <div className="flex h-full w-full items-center justify-center text-slate-400">
+                      {theme === "vinyl" ? <Disc3 className="h-9 w-9" /> : <Music2 className="h-8 w-8" />}
+                    </div>
+                  }
+                />
               </div>
               {theme === "vinyl" && (
                 <>
@@ -1122,9 +1139,9 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
                     </span>
                   );
                 })()}
-                {overlay.show_requester && (
+                {overlay.show_requester && requesterName && (
                   <span className="truncate text-slate-300" style={{ fontSize: fs(12) }}>
-                    点播：{nowPlaying.item.requester.name}
+                    点播：{requesterName}
                   </span>
                 )}
               </div>

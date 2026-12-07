@@ -9,6 +9,7 @@ pub mod mpv;
 pub mod obs;
 pub mod player;
 pub mod plugins;
+pub mod stage_router;
 pub mod storage;
 pub mod updater;
 
@@ -16,29 +17,36 @@ use anyhow::{anyhow, Result};
 use config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use dashmap::DashMap;
 use event::{EngineEvent, EventBus};
+use firefly_capture::{
+    fnv1a_64, CaptureEvent, CaptureManager, CaptureRuntimeSettings, CaptureSourceKind,
+    CapturedMediaFrame,
+};
 use firefly_liveroom::{
     ConnectionState, DanmakuMessage, FanMedal, LiveRoomEvent, LiveRoomManager, LiveUser,
     RoomConnectionKind, RoomStatusInfo, SavedRoomProfile,
 };
 use firefly_miaosic::{
-    LyricContext, LyricLine, Lyrics, MediaInfo, MediaKind, MediaRegistry, MediaUrl,
-    ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
+    LyricContext, LyricLine, Lyrics, MediaInfo, MediaKind, MediaMeta, MediaRegistry, MediaUrl,
+    Picture, ProviderAuthStatus, QrLoginPollResult, QrLoginSession, QrLoginStatus, Quality,
 };
 use model::{
-    BlacklistEntry, BlacklistKind, FireflyBackupBundle, NowPlaying, PlaybackMode, PlayerStatus,
-    QueueItem, RequestPriority, SavedPlaylist, StageSnapshot, ToastNotice,
+    BlacklistEntry, BlacklistKind, CaptureOverview, FireflyBackupBundle, NowPlaying, PlaybackMode,
+    PlayerStatus, QueueItem, RequestPriority, SavedPlaylist, StageSnapshot, StageSourceKind,
+    ToastNotice,
 };
 use mpv::MpvProbeResult;
 use parking_lot::{Mutex, RwLock};
 use player::{AudioController, AudioDeviceInfo, PlayerBackendEvent};
 use plugins::{diange, qiege, textinfo, yinliang};
 use rand::Rng;
+use stage_router::{DuckAction, StageRouter};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use storage::Storage;
-use tokio::sync::mpsc as tokio_mpsc;
+use tokio::sync::{mpsc as tokio_mpsc, watch, Notify};
 use updater::UpdateCheckResult;
 use uuid::Uuid;
 
@@ -195,12 +203,98 @@ impl Drop for DanmakuReservationGuard {
     }
 }
 
+/// RAII guard for `/ws/spectrum?source=auto` clients so the WASAPI Process Loopback helper
+/// wakes on demand when an auto-routed spectrum connects and sleeps when the last one disconnects.
+pub struct AutoSpectrumWatcherGuard {
+    counter: Arc<AtomicUsize>,
+    wake: Arc<Notify>,
+}
+
+impl Drop for AutoSpectrumWatcherGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+        self.wake.notify_one();
+    }
+}
+
+/// Sniff raster image magic bytes so `/api/capture/cover/{token}` NEVER serves SVG/HTML/JS
+/// (preventing localhost Stored XSS from untrusted external media thumbnails).
+pub fn sniff_raster_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    None
+}
+
+/// In-memory 64-slot LRU cache for GSMTC embedded thumbnails served at `/api/capture/cover/{token}`.
+/// Strictly validates raster image magic bytes to block SVG/HTML XSS payloads.
+#[derive(Default)]
+pub struct CaptureCoverStore {
+    entries: DashMap<String, (String, Vec<u8>)>,
+    order: Mutex<VecDeque<String>>,
+}
+
+impl CaptureCoverStore {
+    /// Validate raster magic bytes and store up to 64 LRU entries. Returns `None` if non-raster/SVG.
+    pub fn store(&self, _claimed_mime: String, bytes: Vec<u8>) -> Option<String> {
+        let sniffed_mime = sniff_raster_image_mime(&bytes)?;
+        let token = format!("{:016x}", fnv1a_64(&bytes));
+        let mut order = self.order.lock();
+        if self.entries.contains_key(&token) {
+            order.retain(|t| t != &token);
+            order.push_back(token.clone());
+            return Some(token);
+        }
+        self.entries
+            .insert(token.clone(), (sniffed_mime.to_string(), bytes));
+        order.push_back(token.clone());
+        while order.len() > 64 {
+            if let Some(oldest) = order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        Some(token)
+    }
+
+    pub fn get(&self, token: &str) -> Option<(String, Vec<u8>)> {
+        self.entries.get(token).map(|r| r.value().clone())
+    }
+}
+
 pub struct FireflyEngine {
     pub registry: Arc<MediaRegistry>,
     pub proxy_store: Arc<MediaProxyStore>,
+    pub capture_covers: Arc<CaptureCoverStore>,
     pub events: EventBus,
     pub spectrum: Arc<firefly_audiocap::SpectrumHub>,
+    pub external_spectrum: Arc<firefly_audiocap::SpectrumHub>,
+    loopback: Arc<firefly_audiocap::ExternalLoopbackManager>,
+    active_stage_source_tx: watch::Sender<StageSourceKind>,
+    auto_spectrum_watchers: Arc<AtomicUsize>,
+    wesing_spectrum_watchers: Arc<AtomicUsize>,
+    loopback_wake: Arc<Notify>,
+    capture_manager: Mutex<Option<CaptureManager>>,
+    stage_router: Mutex<StageRouter>,
+    song_mid_cover_cache: Arc<DashMap<String, String>>,
+    runtime_port: std::sync::atomic::AtomicU16,
+    shutdown_done: AtomicBool,
     data_dir: PathBuf,
+    updater: Arc<updater::UpdateManager>,
     storage: Arc<Storage>,
     audio: Arc<AudioController>,
     liveroom: Mutex<LiveRoomManager>,
@@ -217,6 +311,16 @@ impl FireflyEngine {
     }
 
     pub fn new(data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
+        Self::new_inner(data_dir, !cfg!(test))
+    }
+
+    /// Initialize `FireflyEngine` without spawning OS external player capture threads
+    /// (keeps cross-crate integration tests 100% deterministic regardless of apps running on host).
+    pub fn new_without_capture(data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
+        Self::new_inner(data_dir, false)
+    }
+
+    fn new_inner(data_dir: Option<PathBuf>, start_capture: bool) -> Result<Arc<Self>> {
         let base_dir = data_dir.unwrap_or_else(Self::default_data_dir);
         std::fs::create_dir_all(&base_dir)?;
 
@@ -257,6 +361,13 @@ impl FireflyEngine {
         registry.restore_all_sessions(&sessions);
 
         let spectrum = Arc::new(firefly_audiocap::SpectrumHub::new());
+        let external_spectrum = Arc::new(firefly_audiocap::SpectrumHub::new());
+        let loopback = Arc::new(firefly_audiocap::ExternalLoopbackManager::new(Arc::clone(
+            &external_spectrum,
+        )));
+        let (active_stage_source_tx, _) = watch::channel(StageSourceKind::Internal);
+        let auto_spectrum_watchers = Arc::new(AtomicUsize::new(0));
+        let loopback_wake = Arc::new(Notify::new());
         let (audio_ev_tx, audio_ev_rx) = tokio_mpsc::unbounded_channel();
         let audio = Arc::new(AudioController::spawn(
             base_dir.join("cache"),
@@ -287,12 +398,44 @@ impl FireflyEngine {
         let liveroom = LiveRoomManager::new();
         let liveroom_rx = liveroom.subscribe();
 
+        let initial_capture_settings = CaptureRuntimeSettings {
+            enabled: config.capture.enabled,
+            wesing_enabled: config.capture.wesing_enabled,
+            gsmtc_enabled: config.capture.gsmtc_enabled,
+            gsmtc_ignore_browsers: config.capture.gsmtc_ignore_browsers,
+            gsmtc_ignored_apps: config.capture.gsmtc_ignored_apps.clone(),
+        };
+
+        let (capture_mgr, capture_rx) = if start_capture {
+            let (mgr, rx) = CaptureManager::spawn(initial_capture_settings);
+            (Some(mgr), Some(rx))
+        } else {
+            (None, None)
+        };
+
+        let updater = Arc::new(updater::UpdateManager::new(
+            updater::UpdaterConfig::production(env!("CARGO_PKG_VERSION"), &base_dir),
+        ));
+
         let engine = Arc::new(Self {
             registry,
             proxy_store: Arc::new(MediaProxyStore::default()),
+            capture_covers: Arc::new(CaptureCoverStore::default()),
             events: EventBus::new(2048),
             spectrum,
+            external_spectrum,
+            loopback,
+            active_stage_source_tx,
+            auto_spectrum_watchers,
+            wesing_spectrum_watchers: Arc::new(AtomicUsize::new(0)),
+            loopback_wake,
+            capture_manager: Mutex::new(capture_mgr),
+            stage_router: Mutex::new(StageRouter::new()),
+            song_mid_cover_cache: Arc::new(DashMap::new()),
+            runtime_port: std::sync::atomic::AtomicU16::new(config.server_port),
+            shutdown_done: AtomicBool::new(false),
             data_dir: base_dir,
+            updater,
             storage,
             audio,
             liveroom: Mutex::new(liveroom),
@@ -328,6 +471,9 @@ impl FireflyEngine {
 
         engine.spawn_audio_event_loop(audio_ev_rx);
         engine.spawn_liveroom_event_loop(liveroom_rx);
+        if let Some(cap_rx) = capture_rx {
+            engine.spawn_capture_event_loop(cap_rx);
+        }
 
         // Auto-connect saved multi-room profiles (or legacy single room_id)
         let (auto_conn, saved_room, saved_profiles, auto_updates) = {
@@ -352,7 +498,18 @@ impl FireflyEngine {
             }
         }
 
-        // Background non-blocking GitHub Release update check
+        // Background cleanup of stale downloaded installers from previous upgrades
+        {
+            let upd = Arc::clone(&engine.updater);
+            tokio::task::spawn_blocking(move || {
+                let removed = upd.cleanup_stale_installers();
+                if !removed.is_empty() {
+                    tracing::info!("Cleaned stale update files: {:?}", removed);
+                }
+            });
+        }
+
+        // Background non-blocking China-mirror-first signed update check
         if auto_updates {
             let eng = Arc::clone(&engine);
             tokio::spawn(async move {
@@ -486,6 +643,7 @@ impl FireflyEngine {
                             };
                             engine.events.publish(EngineEvent::StatusChanged(status_now));
                             engine.events.publish(EngineEvent::NowPlayingChanged(Some(np)));
+                            engine.reconcile_stage_router(false);
                         }
                     }
                     PlayerBackendEvent::Position {
@@ -495,7 +653,7 @@ impl FireflyEngine {
                         engine.update_playback_position(&track_id, position_secs, None);
                     }
                     PlayerBackendEvent::Finished { track_id } => {
-                        let (matches, mode) = {
+                        let (matches, mode, should_stay_stopped) = {
                             let st = engine.state.read();
                             let m = st
                                 .now_playing
@@ -505,11 +663,18 @@ impl FireflyEngine {
                                         && np.effective_mode == PlaybackMode::AudioOnly
                                 })
                                 .unwrap_or(false);
-                            (m, st.config.diange.effective_auto_play_mode())
+                            let paused_or_ducked = st.status == PlayerStatus::Paused
+                                || engine
+                                    .stage_router
+                                    .lock()
+                                    .is_external_ducking_active(&st.config.capture);
+                            (m, st.config.diange.effective_auto_play_mode(), paused_or_ducked)
                         };
                         if matches {
-                            if mode == AutoPlayMode::ManualAll {
-                                engine.stop();
+                            // Never auto-start the next BGM track if EOF arrived during a pause/duck
+                            // fade-out tail or while an external player owns ducking!
+                            if mode == AutoPlayMode::ManualAll || should_stay_stopped {
+                                engine.stop_quiet_preserve_ducking();
                             } else {
                                 // Spawn off the event-drain loop so slow network/search never blocks ticks/pause!
                                 let eng = Arc::clone(&engine);
@@ -548,6 +713,7 @@ impl FireflyEngine {
                         engine.emit_toast("error", "播放出错", message);
                         if matched {
                             engine.events.publish(EngineEvent::StatusChanged(PlayerStatus::Error));
+                            engine.reconcile_stage_router(false);
                         }
                         if tripped_breaker {
                             engine.emit_toast(
@@ -559,11 +725,13 @@ impl FireflyEngine {
                                 ),
                             );
                             engine.publish_full_snapshot();
-                        } else if should_skip {
+                        } else if should_skip && !engine.is_external_ducking_active() {
                             let eng = Arc::clone(&engine);
                             tokio::spawn(async move {
                                 tokio::time::sleep(Duration::from_millis(600)).await;
-                                if eng.is_current_generation(err_gen) {
+                                if eng.is_current_generation(err_gen)
+                                    && !eng.is_external_ducking_active()
+                                {
                                     let _ = eng.play_next_with_reason(true, true).await;
                                 }
                             });
@@ -721,6 +889,559 @@ impl FireflyEngine {
         self.events.publish(EngineEvent::FocusMainWindow);
     }
 
+    pub fn watch_active_stage_source(&self) -> watch::Receiver<StageSourceKind> {
+        self.active_stage_source_tx.subscribe()
+    }
+
+    pub fn notify_spectrum_subscribers_changed(&self) {
+        self.loopback_wake.notify_one();
+    }
+
+    /// RAII guard for `/ws/spectrum?source=auto` clients so the WASAPI external helper wakes
+    /// immediately when an auto-routed spectrum connects and sleeps when the last one disconnects.
+    pub fn register_auto_spectrum_watcher(&self) -> AutoSpectrumWatcherGuard {
+        self.auto_spectrum_watchers.fetch_add(1, Ordering::AcqRel);
+        self.loopback_wake.notify_one();
+        AutoSpectrumWatcherGuard {
+            counter: Arc::clone(&self.auto_spectrum_watchers),
+            wake: Arc::clone(&self.loopback_wake),
+        }
+    }
+
+    /// RAII guard for `/ws/spectrum?source=wesing` clients so the WASAPI external helper wakes
+    /// ONLY when WeSing is actively singing (never leaking GSMTC player audio into `?source=wesing`).
+    pub fn register_wesing_spectrum_watcher(&self) -> AutoSpectrumWatcherGuard {
+        self.wesing_spectrum_watchers.fetch_add(1, Ordering::AcqRel);
+        self.loopback_wake.notify_one();
+        AutoSpectrumWatcherGuard {
+            counter: Arc::clone(&self.wesing_spectrum_watchers),
+            wake: Arc::clone(&self.loopback_wake),
+        }
+    }
+
+    /// Lightweight read-only getter for Windows SMTC background task (avoids full snapshot cloning).
+    /// Returns `(smtc_enabled, internal_status, external_stage_active_or_ducked)`.
+    pub fn smtc_playback_state(&self) -> (bool, PlayerStatus, bool) {
+        let (smtc_enabled, status, capture_cfg) = {
+            let st = self.state.read();
+            (st.config.smtc_enabled, st.status, st.config.capture.clone())
+        };
+        let external_active = self
+            .stage_router
+            .lock()
+            .is_external_stage_active_or_ducked(&capture_cfg);
+        (smtc_enabled, status, external_active)
+    }
+
+    /// True whenever WeSing (Prior) or an external GSMTC player currently holds audio ducking,
+    /// so danmaku song requests & error recovery queue cleanly without colliding over external audio.
+    pub fn is_external_ducking_active(&self) -> bool {
+        let capture_cfg = self.state.read().config.capture.clone();
+        self.stage_router
+            .lock()
+            .is_external_ducking_active(&capture_cfg)
+    }
+
+    /// Lightweight setter for global lyric lead/lag offset (used by desktop teleprompter so it
+    /// never submits a full redacted `AppConfig` blob back through IPC).
+    pub fn set_lyric_offset_ms(&self, offset_ms: i32) -> Result<i32> {
+        let clamped = offset_ms.clamp(-2000, 2000);
+        let updated_cfg = {
+            let mut st = self.state.write();
+            st.config.lyric_offset_ms = clamped;
+            self.storage.save_config(&st.config)?;
+            st.config.clone()
+        };
+        self.events.publish(EngineEvent::ConfigUpdated(updated_cfg));
+        self.reconcile_stage_router(true);
+        Ok(clamped)
+    }
+
+    fn has_external_spectrum_demand(&self, active_source: StageSourceKind) -> bool {
+        if active_source == StageSourceKind::Internal {
+            return false;
+        }
+        if active_source == StageSourceKind::WeSing
+            && self.wesing_spectrum_watchers.load(Ordering::Acquire) > 0
+        {
+            return true;
+        }
+        self.external_spectrum.has_subscribers()
+            || self.auto_spectrum_watchers.load(Ordering::Acquire) > 0
+    }
+
+    fn spawn_capture_event_loop(
+        self: &Arc<Self>,
+        mut rx: tokio_mpsc::UnboundedReceiver<CaptureEvent>,
+    ) {
+        let engine = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut hold_ticker = tokio::time::interval(Duration::from_millis(500));
+            hold_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut ext_sub_rx = engine.external_spectrum.watch_subscriber_count();
+            let mut last_stage_tick_at: Option<Instant> = None;
+
+            loop {
+                tokio::select! {
+                    ev_opt = rx.recv() => {
+                        let Some(ev) = ev_opt else { break; };
+                        match ev {
+                            CaptureEvent::Status(status) => {
+                                engine.stage_router.lock().update_collector_status(status);
+                                engine.reconcile_stage_router(false);
+                            }
+                            CaptureEvent::Frame(frame) => {
+                                engine.handle_captured_frame(frame, &mut last_stage_tick_at);
+                            }
+                        }
+                    }
+                    _ = hold_ticker.tick() => {
+                        engine.reconcile_stage_router(false);
+                    }
+                    _ = engine.loopback_wake.notified() => {
+                        engine.reconcile_stage_router(false);
+                    }
+                    res = ext_sub_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        engine.reconcile_stage_router(false);
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_captured_frame(
+        self: &Arc<Self>,
+        frame: CapturedMediaFrame,
+        last_stage_tick_at: &mut Option<Instant>,
+    ) {
+        let server_port = self.runtime_port();
+        let auto_enrich_gsmtc = self.state.read().config.capture.gsmtc_auto_enrich_lyrics;
+
+        // Store embedded GSMTC thumbnail bytes in raster-validated LRU cache if provided
+        let mut resolved_cover = frame.cover_url.clone();
+        if resolved_cover.is_none() {
+            if let Some((mime, bytes)) = &frame.thumbnail_bytes {
+                if let Some(token) = self.capture_covers.store(mime.clone(), bytes.clone()) {
+                    resolved_cover = Some(format!(
+                        "http://127.0.0.1:{server_port}/api/capture/cover/{token}"
+                    ));
+                }
+            }
+        }
+        // Check cached WeSing cover synchronously by `track_key` if available
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let new_track = self
+            .stage_router
+            .lock()
+            .update_external(&frame, resolved_cover.clone(), now_ms);
+
+        // Trigger async background enrichment ONLY when a brand-new external track arrives
+        if let Some((source_id, track_key)) = new_track {
+            match frame.source_kind {
+                CaptureSourceKind::WeSing => {
+                    if let Some(cached) = self.song_mid_cover_cache.get(&track_key) {
+                        let url = cached.value().clone();
+                        let _ = self.stage_router.lock().apply_external_enrichment(
+                            &source_id,
+                            &track_key,
+                            None,
+                            Some(url),
+                        );
+                    } else {
+                        let eng = Arc::clone(self);
+                        let sid = source_id.clone();
+                        let tkey = track_key.clone();
+                        let mid = frame.song_mid.clone();
+                        let title = frame.title.clone();
+                        let artist = frame.artist.clone();
+                        tokio::spawn(async move {
+                            eng.resolve_wesing_song_mid_cover(sid, tkey, mid, title, artist)
+                                .await;
+                        });
+                    }
+                }
+                CaptureSourceKind::Gsmtc => {
+                    let needs_lyrics = auto_enrich_gsmtc && !frame.has_native_lyrics;
+                    let needs_cover = resolved_cover.is_none();
+                    if (needs_lyrics || needs_cover) && !frame.title.trim().is_empty() {
+                        let eng = Arc::clone(self);
+                        let sid = source_id.clone();
+                        let tkey = track_key.clone();
+                        let title = frame.title.clone();
+                        let artist = frame.artist.clone();
+                        let initial_dur = frame.duration_secs;
+                        tokio::spawn(async move {
+                            // Debounce ~420ms so fast track skipping doesn't spam search APIs and
+                            // async timeline / NetEase audio streams finish mounting the new track's
+                            // true duration & cover before lyric matching runs!
+                            tokio::time::sleep(Duration::from_millis(420)).await;
+                            let Some((stable_dur, cover_still_empty)) = eng
+                                .stage_router
+                                .lock()
+                                .current_external_track_meta(&sid, &tkey)
+                            else {
+                                return;
+                            };
+                            let eff_dur = if stable_dur > 1.0 {
+                                Some(stable_dur.round() as u64)
+                            } else if initial_dur > 1.0 {
+                                Some(initial_dur.round() as u64)
+                            } else {
+                                None
+                            };
+                            let eff_needs_cover = needs_cover && cover_still_empty;
+                            if needs_lyrics || eff_needs_cover {
+                                eng.enrich_gsmtc_track(
+                                    sid,
+                                    tkey,
+                                    title,
+                                    artist,
+                                    eff_dur,
+                                    needs_lyrics,
+                                    eff_needs_cover,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        let decision = self.reconcile_stage_router(false);
+
+        // Publish 4Hz StageProgressTick for smooth 60fps OBS / desktop teleprompter rAF interpolation
+        if last_stage_tick_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(220)) {
+            let tick_view = decision
+                .auto_view
+                .as_ref()
+                .filter(|v| v.source != StageSourceKind::Internal)
+                .or_else(|| {
+                    decision
+                        .wesing_view
+                        .as_ref()
+                        .filter(|v| v.status == PlayerStatus::Playing)
+                });
+            if let Some(v) = tick_view {
+                *last_stage_tick_at = Some(Instant::now());
+                self.events.publish(EngineEvent::StageProgressTick {
+                    source: v.source,
+                    source_id: v.source_id.clone(),
+                    position_secs: finite_non_neg(v.position_secs, 86_400.0),
+                    duration_secs: finite_non_neg(v.duration_secs, 86_400.0),
+                    lyric_now: v.lyric_now.clone(),
+                    lyric_trans: v.lyric_trans.clone(),
+                    lyric_roma: v.lyric_roma.clone(),
+                    server_ts_ms: v.position_at_ms,
+                    is_paused: v.status != PlayerStatus::Playing,
+                    playback_rate: v.playback_rate,
+                });
+            }
+        }
+    }
+
+    async fn resolve_wesing_song_mid_cover(
+        self: &Arc<Self>,
+        source_id: String,
+        track_key: String,
+        song_mid: Option<String>,
+        title: String,
+        artist: String,
+    ) {
+        let mut cover_url: Option<String> = None;
+
+        // 1. Try direct QQ songMID lookup ONLY when the returned title matches the WeSing song
+        //    (WeSing's accompaniment KSongMID namespace can occasionally collide with unrelated QQ MIDs!)
+        if let Some(ref mid) = song_mid {
+            let meta = MediaMeta::new("qq", mid.clone());
+            if let Ok(Ok(info)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.registry.get_media_info(&meta),
+            )
+            .await
+            {
+                if info.cover.exists() && titles_roughly_match(&info.title, &title) {
+                    cover_url = Some(info.cover.url);
+                }
+            }
+        }
+
+        // 2. Fallback: cross-platform title + artist search (strictly matching title)
+        if cover_url.is_none() && !title.trim().is_empty() {
+            let query = if artist.trim().is_empty() {
+                title.trim().to_string()
+            } else {
+                format!("{} {}", title.trim(), artist.trim())
+            };
+            for provider in ["qq", "netease", "kugou"] {
+                if let Ok(Ok(list)) = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    self.registry.search(provider, &query, 1, 5),
+                )
+                .await
+                {
+                    if let Some(hit) = list
+                        .into_iter()
+                        .find(|m| m.cover.exists() && titles_roughly_match(&m.title, &title))
+                    {
+                        cover_url = Some(hit.cover.url);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(url) = cover_url {
+            if self.song_mid_cover_cache.len() >= 256 {
+                self.song_mid_cover_cache.clear();
+            }
+            self.song_mid_cover_cache.insert(track_key.clone(), url.clone());
+            let changed = self.stage_router.lock().apply_external_enrichment(
+                &source_id,
+                &track_key,
+                None,
+                Some(url),
+            );
+            if changed {
+                self.reconcile_stage_router(true);
+            }
+        }
+    }
+
+    async fn enrich_gsmtc_track(
+        self: &Arc<Self>,
+        source_id: String,
+        track_key: String,
+        title: String,
+        artist: String,
+        duration_secs: Option<u64>,
+        needs_lyrics: bool,
+        needs_cover: bool,
+    ) {
+        let synthetic = MediaInfo {
+            title: title.clone(),
+            artist: artist.clone(),
+            artists: if artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![artist.clone()]
+            },
+            album: String::new(),
+            cover: Picture::default(),
+            duration_secs,
+            media_kind: MediaKind::Audio,
+            meta: MediaMeta::new("gsmtc", format!("{title}-{artist}")),
+        };
+
+        let enriched_lyrics = if needs_lyrics {
+            firefly_miaosic::lyric_matcher::enrich_media_lyrics_impl(
+                &self.registry,
+                &synthetic,
+                Vec::new(),
+                true,
+            )
+            .await
+        } else {
+            Vec::new()
+        };
+
+        let mut hd_cover: Option<String> = None;
+        if needs_cover {
+            let (_, _, query) = firefly_miaosic::lyric_matcher::build_lyric_search_query(&synthetic);
+            if !query.trim().is_empty() {
+                for provider in ["qq", "netease", "kugou"] {
+                    if let Ok(Ok(list)) = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        self.registry.search(provider, &query, 1, 5),
+                    )
+                    .await
+                    {
+                        if let Some(hit) = list
+                            .iter()
+                            .find(|m| m.cover.exists() && titles_roughly_match(&m.title, &title))
+                        {
+                            hd_cover = Some(hit.cover.url.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let lyrics_opt = (!enriched_lyrics.is_empty()).then_some(enriched_lyrics);
+        if lyrics_opt.is_some() || hd_cover.is_some() {
+            let changed = self.stage_router.lock().apply_external_enrichment(
+                &source_id,
+                &track_key,
+                lyrics_opt,
+                hd_cover,
+            );
+            if changed {
+                self.reconcile_stage_router(true);
+            }
+        }
+    }
+
+    fn reconcile_stage_router(&self, force_emit: bool) -> stage_router::RouterDecision {
+        // Step 1: Snapshot internal state & drop `self.state` guard BEFORE touching `stage_router`
+        let (status, now_playing, live_pos, rate, capture_cfg, lyric_offset_ms) = {
+            let st = self.state.read();
+            let live_pos = st
+                .now_playing
+                .as_ref()
+                .map(|np| live_position_secs(&st, np))
+                .unwrap_or(0.0);
+            let rate = st
+                .now_playing
+                .as_ref()
+                .map(|np| {
+                    if np.effective_mode == PlaybackMode::VideoStage {
+                        st.config.video_playback_rate.clamp(0.5, 2.0)
+                    } else {
+                        1.0
+                    }
+                })
+                .unwrap_or(1.0);
+            (
+                st.status,
+                st.now_playing.clone(),
+                live_pos,
+                rate,
+                st.config.capture.clone(),
+                st.config.lyric_offset_ms,
+            )
+        };
+
+        // Step 2: Evaluate StageRouter & drop `stage_router` guard BEFORE any side effects
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let wasapi_status = self.loopback.status();
+        let mut decision = {
+            let mut router = self.stage_router.lock();
+            router.update_internal(status, now_playing.as_ref(), live_pos, rate, now_ms);
+            router.evaluate(now_ms, &capture_cfg, lyric_offset_ms, wasapi_status)
+        };
+
+        // Step 3: Execute unified external ducking side effects safely with no locks held
+        let duck_executed = match decision.duck_action.clone() {
+            DuckAction::PauseInternal { by_label, is_prior } => {
+                self.pause_for_prior_ducking();
+                if is_prior {
+                    self.emit_toast(
+                        "info",
+                        "唱见自动避让已触发",
+                        format!("检测到 {by_label} 开唱，已平滑淡出暂停萤幕点歌 BGM"),
+                    );
+                } else {
+                    self.emit_toast(
+                        "info",
+                        "外部播放自动避让已触发",
+                        format!("检测到 {by_label} 开始播放，已平滑淡出暂停萤幕 BGM"),
+                    );
+                }
+                true
+            }
+            DuckAction::ResumeInternal { by_label, is_prior } => {
+                self.resume_internal_only();
+                if is_prior {
+                    self.emit_toast(
+                        "info",
+                        "唱见演唱结束 · 自动续播",
+                        format!("{by_label} 已结束并度过宽限期，已淡入恢复点歌 BGM"),
+                    );
+                } else {
+                    self.emit_toast(
+                        "info",
+                        "外部播放结束 · 自动续播",
+                        format!("{by_label} 已暂停/结束，已平滑淡入恢复萤幕 BGM"),
+                    );
+                }
+                true
+            }
+            DuckAction::None => false,
+        };
+
+        // Refresh internal router slot right after ducking pause/resume so we NEVER publish a
+        // stale pre-resume `Paused` StageOutputChanged over the just-resumed `Playing` state!
+        if duck_executed {
+            let (st_now, np_now, pos_now, rate_now) = {
+                let st = self.state.read();
+                let pos = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| live_position_secs(&st, np))
+                    .unwrap_or(0.0);
+                let r = st
+                    .now_playing
+                    .as_ref()
+                    .map(|np| {
+                        if np.effective_mode == PlaybackMode::VideoStage {
+                            st.config.video_playback_rate.clamp(0.5, 2.0)
+                        } else {
+                            1.0
+                        }
+                    })
+                    .unwrap_or(1.0);
+                (st.status, st.now_playing.clone(), pos, r)
+            };
+            let post_ms = chrono::Utc::now().timestamp_millis();
+            let mut router = self.stage_router.lock();
+            router.update_internal(st_now, np_now.as_ref(), pos_now, rate_now, post_ms);
+            let (av, wv, cap) =
+                router.snapshot_views(post_ms, &capture_cfg, lyric_offset_ms, wasapi_status);
+            decision.auto_view = av;
+            decision.wesing_view = wv;
+            decision.capture = cap;
+            decision.view_changed = true;
+        }
+
+        // Step 4: Sync active spectrum channel & on-demand WASAPI Process Loopback helper
+        let _ = self
+            .active_stage_source_tx
+            .send_if_modified(|cur| {
+                if *cur != decision.active_source {
+                    *cur = decision.active_source;
+                    true
+                } else {
+                    false
+                }
+            });
+
+        let should_capture = capture_cfg.enabled
+            && capture_cfg.process_loopback_spectrum
+            && decision.desired_external_audio_pid.is_some()
+            && self.has_external_spectrum_demand(decision.active_source);
+        self.loopback
+            .sync(decision.desired_external_audio_pid, should_capture);
+
+        let updated_wasapi = self.loopback.status();
+        if updated_wasapi != wasapi_status {
+            decision.capture.wasapi_helper_active = updated_wasapi.0;
+            decision.capture.wasapi_helper_pid = updated_wasapi.1;
+            decision.view_changed = true;
+        }
+
+        if duck_executed || updated_wasapi != wasapi_status {
+            self.stage_router.lock().sync_emitted_fingerprint(
+                &decision.auto_view,
+                &decision.wesing_view,
+                &decision.capture,
+            );
+        }
+
+        if force_emit || decision.view_changed {
+            self.events.publish(EngineEvent::StageOutputChanged {
+                auto_view: decision.auto_view.clone(),
+                wesing_view: decision.wesing_view.clone(),
+                capture: decision.capture.clone(),
+            });
+        }
+
+        decision
+    }
+
     fn is_current_generation(&self, gen: u64) -> bool {
         self.state.read().play_generation == gen
     }
@@ -731,58 +1452,99 @@ impl FireflyEngine {
     }
 
     pub fn snapshot(&self) -> StageSnapshot {
-        let st = self.state.read();
-        let active_items = st
-            .saved_playlists
-            .iter()
-            .find(|p| p.id == st.config.active_playlist_id)
-            .or_else(|| st.saved_playlists.first())
-            .map(|p| p.items.clone())
-            .unwrap_or_default();
-
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let now_playing = st.now_playing.as_ref().map(|np| {
-            let mut cloned = np.clone();
-            let live_pos = live_position_secs(&st, np);
-            cloned.position_secs = live_pos;
-            cloned.position_at_ms = now_ms;
-            let (ln, lt, lr) =
-                compute_active_lyrics(&cloned.lyrics, live_pos, st.config.lyric_offset_ms);
-            cloned.lyric_now = ln;
-            cloned.lyric_trans = lt;
-            cloned.lyric_roma = lr;
-            cloned
-        });
+        let (mut snap, live_pos, rate, capture_cfg, lyric_offset_ms) = {
+            let st = self.state.read();
+            let active_items = st
+                .saved_playlists
+                .iter()
+                .find(|p| p.id == st.config.active_playlist_id)
+                .or_else(|| st.saved_playlists.first())
+                .map(|p| p.items.clone())
+                .unwrap_or_default();
 
-        StageSnapshot {
-            status: st.status,
-            now_playing,
-            queue: st.queue.clone(),
-            idle_playlist: active_items,
-            saved_playlists: st.saved_playlists.clone(),
-            active_playlist_id: st.config.active_playlist_id.clone(),
-            history: st.history.clone(),
-            blacklist: st.blacklist.clone(),
-            recent_danmaku: st.recent_danmaku.iter().cloned().collect(),
-            room_id: st.room_id,
-            room_state: st.room_state,
-            room_message: st.room_message.clone(),
-            rooms: ordered_room_statuses(&st.config.saved_rooms, &st.room_statuses),
-            active_audio_backend: self.audio.active_backend(),
-            last_update_check: st.last_update_check.clone(),
-            vote_skip_count: st.vote_skip_voters.len(),
-            config: st.config.clone(),
-        }
+            let mut live_pos_out = 0.0f64;
+            let mut rate_out = 1.0f32;
+            let now_playing = st.now_playing.as_ref().map(|np| {
+                let mut cloned = np.clone();
+                let live_pos = live_position_secs(&st, np);
+                live_pos_out = live_pos;
+                rate_out = if np.effective_mode == PlaybackMode::VideoStage {
+                    st.config.video_playback_rate.clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                cloned.position_secs = live_pos;
+                cloned.position_at_ms = now_ms;
+                let (ln, lt, lr) =
+                    compute_active_lyrics(&cloned.lyrics, live_pos, st.config.lyric_offset_ms);
+                cloned.lyric_now = ln;
+                cloned.lyric_trans = lt;
+                cloned.lyric_roma = lr;
+                cloned
+            });
+
+            let snap = StageSnapshot {
+                status: st.status,
+                now_playing,
+                queue: st.queue.clone(),
+                idle_playlist: active_items,
+                saved_playlists: st.saved_playlists.clone(),
+                active_playlist_id: st.config.active_playlist_id.clone(),
+                history: st.history.clone(),
+                blacklist: st.blacklist.clone(),
+                recent_danmaku: st.recent_danmaku.iter().cloned().collect(),
+                room_id: st.room_id,
+                room_state: st.room_state,
+                room_message: st.room_message.clone(),
+                rooms: ordered_room_statuses(&st.config.saved_rooms, &st.room_statuses),
+                active_audio_backend: self.audio.active_backend(),
+                last_update_check: st.last_update_check.clone(),
+                vote_skip_count: st.vote_skip_voters.len(),
+                stage_output: None,
+                wesing_output: None,
+                capture: CaptureOverview::default(),
+                config: st.config.clone(),
+            };
+            (
+                snap,
+                live_pos_out,
+                rate_out,
+                st.config.capture.clone(),
+                st.config.lyric_offset_ms,
+            )
+        };
+
+        let wasapi_status = self.loopback.status();
+        let (auto_view, wesing_view, capture) = {
+            let mut router = self.stage_router.lock();
+            router.update_internal(snap.status, snap.now_playing.as_ref(), live_pos, rate, now_ms);
+            router.snapshot_views(now_ms, &capture_cfg, lyric_offset_ms, wasapi_status)
+        };
+        snap.stage_output = auto_view;
+        snap.wesing_output = wesing_view;
+        snap.capture = capture;
+        snap
     }
 
     fn publish_full_snapshot(&self) {
         let snap = self.snapshot();
+        let active_src = snap.capture.active_source;
+        let _ = self.active_stage_source_tx.send_if_modified(|cur| {
+            if *cur != active_src {
+                *cur = active_src;
+                true
+            } else {
+                false
+            }
+        });
         textinfo::write_text_info(
             &snap.config.textinfo,
             snap.now_playing.as_ref(),
             &snap.queue,
         );
         self.events.publish(EngineEvent::Snapshot(snap));
+        self.loopback_wake.notify_one();
     }
 
     fn persist_queue(&self) {
@@ -805,9 +1567,17 @@ impl FireflyEngine {
     }
 
     /// Flush queue/playback state cleanly and terminate external audio processes right before exiting.
+    /// Guarded by an atomic flag so duplicate exit paths (`restart_as_admin` + `RunEvent::Exit`) never run twice.
     pub fn prepare_shutdown(&self) {
+        if self.shutdown_done.swap(true, Ordering::AcqRel) {
+            return;
+        }
         self.persist_queue();
         self.persist_playlists();
+        if let Some(mgr) = self.capture_manager.lock().as_ref() {
+            mgr.shutdown();
+        }
+        self.loopback.shutdown();
         self.audio.shutdown();
         self.liveroom.lock().disconnect_all();
     }
@@ -928,7 +1698,7 @@ impl FireflyEngine {
             self.emit_toast("warning", "播中超时强切", reason);
             let eng = Arc::clone(self);
             tokio::spawn(async move {
-                let _ = eng.play_next().await;
+                let _ = eng.play_next_with_reason(false, false).await;
             });
         }
     }
@@ -992,11 +1762,20 @@ impl FireflyEngine {
                     tracing::info!(uid = %dm.user.uid, name = %dm.user.name, text = %dm.text, "Privileged UID skipped track");
                 }
                 self.emit_toast("info", "弹幕切歌", reason);
-                if manual_all_skip {
-                    // In ManualAll mode, never pop & auto-play the host's manual queue on danmaku skip.
-                    self.stop();
+                let paused_or_ducked = {
+                    let st = self.state.read();
+                    st.status == PlayerStatus::Paused
+                        || self
+                            .stage_router
+                            .lock()
+                            .is_external_ducking_active(&st.config.capture)
+                };
+                if manual_all_skip || paused_or_ducked {
+                    // Never pop & blast the next BGM track from viewer danmaku while paused,
+                    // ducked by WeSing/external player, or in ManualAll mode!
+                    self.stop_quiet_preserve_ducking();
                 } else {
-                    let _ = self.play_next().await;
+                    let _ = self.play_next_with_reason(false, false).await;
                 }
                 return;
             }
@@ -1140,11 +1919,18 @@ impl FireflyEngine {
         let manual_only = auto_mode == AutoPlayMode::ManualAll;
         let defer_videos = auto_mode == AutoPlayMode::AudioOnlyAuto;
 
-        // Resolve direct ID/URL/BV/b23 first (always resolves BV/av/b23.tv so browser jump has real title & bvid)
+        // Resolve direct ID/URL/BV/b23 first (skip `local` direct filesystem path matching for
+        // untrusted live danmaku so viewers can only request indexed local songs by title/artist!)
         let mut found_media: Option<MediaInfo> = None;
+        let danmaku_resolve_sources: Vec<String> = cmd
+            .sources
+            .iter()
+            .filter(|s| s.as_str() != "local")
+            .cloned()
+            .collect();
         if let Some(meta) = self
             .registry
-            .resolve_media_across(&cmd.sources, &cmd.keyword)
+            .resolve_media_across(&danmaku_resolve_sources, &cmd.keyword)
             .await
         {
             match self.registry.get_media_info(&meta).await {
@@ -1323,11 +2109,18 @@ impl FireflyEngine {
                     item.sc_price_cny = qualifying_sc_price;
                 }
 
+                // Never blast internal BGM over an active WeSing singer or ducking external player!
+                let external_ducking = self
+                    .stage_router
+                    .lock()
+                    .is_external_ducking_active(&st.config.capture);
                 let is_idle_now = !defer_this_item
+                    && !external_ducking
                     && (sc_skip_current
                         || st.status == PlayerStatus::Idle
                         || st.status == PlayerStatus::Error
-                        || (st.config.diange.skip_idle_on_request
+                        || (st.status == PlayerStatus::Playing
+                            && st.config.diange.skip_idle_on_request
                             && st
                                 .now_playing
                                 .as_ref()
@@ -1534,6 +2327,10 @@ impl FireflyEngine {
             false,
         );
 
+        if play_now {
+            self.stage_router.lock().notify_manual_internal_action();
+        }
+        let external_ducking = self.is_external_ducking_active();
         let reserved_slot = {
             let mut st = self.state.write();
             let auto_mode = st.config.diange.effective_auto_play_mode();
@@ -1541,7 +2338,8 @@ impl FireflyEngine {
                 || (auto_mode == AutoPlayMode::AudioOnlyAuto
                     && item.media.media_kind == MediaKind::Video);
             if play_now
-                || ((st.status == PlayerStatus::Idle || st.status == PlayerStatus::Error)
+                || (!external_ducking
+                    && (st.status == PlayerStatus::Idle || st.status == PlayerStatus::Error)
                     && !defer_auto)
             {
                 st.consecutive_play_errors = 0;
@@ -1835,6 +2633,7 @@ impl FireflyEngine {
             item.is_idle = true;
             item
         };
+        self.stage_router.lock().notify_manual_internal_action();
         self.play_item(picked).await
     }
 
@@ -1954,6 +2753,7 @@ impl FireflyEngine {
     /// Uses a monotonic `play_generation` token so rapid manual skips or concurrent track starts
     /// never let a slow stale network fetch overwrite or abort a newer track.
     pub async fn play_item(self: &Arc<Self>, item: QueueItem) -> Result<()> {
+        self.stage_router.lock().notify_manual_internal_action();
         let slot = {
             let mut st = self.state.write();
             st.consecutive_play_errors = 0;
@@ -1972,7 +2772,7 @@ impl FireflyEngine {
 
         let my_gen = slot.generation;
         let effective_mode = slot.effective_mode;
-        let server_port = slot.server_port;
+        let server_port = self.runtime_port();
         let video_quality_pref = slot.video_quality_pref;
         let auto_enrich_lyrics = slot.auto_enrich_lyrics;
         let upgrade_lrc_to_karaoke = slot.upgrade_lrc_to_karaoke;
@@ -2281,6 +3081,7 @@ impl FireflyEngine {
             );
             eng.events
                 .publish(EngineEvent::NowPlayingChanged(Some(updated_np)));
+            eng.reconcile_stage_router(true);
         });
     }
 
@@ -2324,9 +3125,10 @@ impl FireflyEngine {
             );
         }
         self.publish_full_snapshot();
-        if auto_next {
+        self.reconcile_stage_router(false);
+        if auto_next && !self.is_external_ducking_active() {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            if self.is_current_generation(my_gen) {
+            if self.is_current_generation(my_gen) && !self.is_external_ducking_active() {
                 let _ = Box::pin(self.play_next_with_reason(true, true)).await;
             }
         }
@@ -2336,6 +3138,7 @@ impl FireflyEngine {
     /// Manually advance to the next track (host Next button / danmaku `切歌`).
     /// Explicitly skips past the current song even when `PlayOrderMode::RepeatOne` is active.
     pub async fn play_next(self: &Arc<Self>) -> Result<()> {
+        self.stage_router.lock().notify_manual_internal_action();
         self.play_next_with_reason(false, false).await
     }
 
@@ -2449,6 +3252,16 @@ impl FireflyEngine {
     }
 
     pub fn pause(&self) {
+        self.stage_router.lock().notify_manual_internal_action();
+        self.pause_internal_impl();
+        self.reconcile_stage_router(false);
+    }
+
+    fn pause_for_prior_ducking(&self) {
+        self.pause_internal_impl();
+    }
+
+    fn pause_internal_impl(&self) {
         let mut changed = false;
         {
             let mut st = self.state.write();
@@ -2503,6 +3316,12 @@ impl FireflyEngine {
     }
 
     pub fn resume(&self) {
+        self.stage_router.lock().notify_manual_internal_action();
+        self.resume_internal_only();
+        self.reconcile_stage_router(false);
+    }
+
+    fn resume_internal_only(&self) {
         let mut changed = false;
         {
             let mut st = self.state.write();
@@ -2546,7 +3365,24 @@ impl FireflyEngine {
         }
     }
 
+    pub fn runtime_port(&self) -> u16 {
+        self.runtime_port.load(Ordering::Acquire)
+    }
+
+    pub fn set_runtime_port(&self, port: u16) {
+        if port > 0 {
+            self.runtime_port.store(port, Ordering::Release);
+        }
+    }
+
     pub fn stop(&self) {
+        self.stage_router.lock().notify_manual_internal_action();
+        self.stop_quiet_preserve_ducking();
+    }
+
+    /// Stop internal playback without setting host manual-override flags (used when EOF arrives
+    /// during pause/duck fade-out or when viewer danmaku skips while ducked/paused).
+    fn stop_quiet_preserve_ducking(&self) {
         {
             let mut st = self.state.write();
             st.play_generation = st.play_generation.wrapping_add(1);
@@ -2562,6 +3398,7 @@ impl FireflyEngine {
         }
         self.persist_queue();
         self.publish_full_snapshot();
+        self.reconcile_stage_router(false);
     }
 
     pub fn seek(self: &Arc<Self>, secs: f64) {
@@ -2673,7 +3510,7 @@ impl FireflyEngine {
                     None
                 }
             });
-            (active, st.config.server_port, qgen)
+            (active, self.runtime_port(), qgen)
         };
 
         if let Some((track_id, meta, fallback_pos)) = active_video {
@@ -2771,7 +3608,7 @@ impl FireflyEngine {
             }
         }
         if let Some(pw) = password {
-            if st.config.obs_ws.password != pw {
+            if pw != config::REDACTED_OBS_PASSWORD && st.config.obs_ws.password != pw {
                 st.config.obs_ws.password = pw;
                 changed = true;
             }
@@ -2806,8 +3643,10 @@ impl FireflyEngine {
         host: Option<String>,
         port: Option<u16>,
         password: Option<String>,
+        source: Option<String>,
     ) -> Result<obs::ObsInjectResult> {
-        let (h, p, pw, cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        let (h, p, pw, mut cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        cfg.server_port = self.runtime_port();
         let res = obs::inject_firefly_sources(
             &cfg,
             &h,
@@ -2815,6 +3654,7 @@ impl FireflyEngine {
             &pw,
             scene_name.as_deref(),
             &widgets,
+            source.as_deref(),
         )
         .await?;
         self.emit_toast("success", "OBS 源已一键加入", res.message.clone());
@@ -2828,8 +3668,8 @@ impl FireflyEngine {
         port: Option<u16>,
         password: Option<String>,
     ) -> Result<Vec<String>> {
-        let (h, p, pw, cfg) = self.resolve_and_save_obs_ws(host, port, password);
-        let list = obs::refresh_firefly_sources(cfg.server_port, &h, p, &pw).await?;
+        let (h, p, pw, _cfg) = self.resolve_and_save_obs_ws(host, port, password);
+        let list = obs::refresh_firefly_sources(self.runtime_port(), &h, p, &pw).await?;
         if list.is_empty() {
             self.emit_toast(
                 "info",
@@ -3046,6 +3886,7 @@ impl FireflyEngine {
         }
         self.persist_queue();
         self.publish_full_snapshot();
+        self.reconcile_stage_router(false);
     }
 
     pub fn promote_queue_item(&self, item_id: &str) {
@@ -3059,6 +3900,7 @@ impl FireflyEngine {
         }
         self.persist_queue();
         self.publish_full_snapshot();
+        self.reconcile_stage_router(false);
     }
 
     pub fn reorder_queue(&self, from: usize, to: usize) {
@@ -3071,6 +3913,7 @@ impl FireflyEngine {
         }
         self.persist_queue();
         self.publish_full_snapshot();
+        self.reconcile_stage_router(false);
     }
 
     pub fn clear_queue(&self) {
@@ -3079,6 +3922,7 @@ impl FireflyEngine {
         }
         self.persist_queue();
         self.publish_full_snapshot();
+        self.reconcile_stage_router(false);
     }
 
     pub fn remove_idle_item(&self, item_id: &str) {
@@ -3205,6 +4049,9 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
+            // P0 security/integrity guard: preserve real stored OBS WebSocket password and saved
+            // live room credentials whenever any client echoes the redaction sentinel!
+            new_cfg.restore_redacted_secrets(&st.config);
             new_cfg.sanitize();
             // Keep `auto_play_mode` and legacy `manual_only_mode` cleanly synchronized without letting
             // a stale `manual_only_mode = true` trap the user out of switching back to `AutoAll`!
@@ -3241,9 +4088,20 @@ impl FireflyEngine {
             st.config = new_cfg.clone();
             self.storage.save_config(&st.config)?;
         }
+        if let Some(mgr) = self.capture_manager.lock().as_ref() {
+            mgr.update_settings(CaptureRuntimeSettings {
+                enabled: new_cfg.capture.enabled,
+                wesing_enabled: new_cfg.capture.wesing_enabled,
+                gsmtc_enabled: new_cfg.capture.gsmtc_enabled,
+                gsmtc_ignore_browsers: new_cfg.capture.gsmtc_ignore_browsers,
+                gsmtc_ignored_apps: new_cfg.capture.gsmtc_ignored_apps.clone(),
+            });
+        }
         self.persist_queue();
+        self.reconcile_stage_router(false);
         self.events.publish(EngineEvent::ConfigUpdated(new_cfg));
         self.publish_full_snapshot();
+        self.loopback_wake.notify_one();
         Ok(())
     }
 
@@ -3256,14 +4114,14 @@ impl FireflyEngine {
         mpv::probe_mpv(&target)
     }
 
-    /// Export portable JSON backup containing config, saved playlists, and blacklist (no sensitive cookies).
+    /// Export portable JSON backup containing config, saved playlists, and blacklist (secrets redacted).
     pub fn export_backup(&self) -> FireflyBackupBundle {
         let st = self.state.read();
         FireflyBackupBundle {
             format_version: 1,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             exported_at_ms: chrono::Utc::now().timestamp_millis(),
-            config: st.config.clone(),
+            config: st.config.redacted(),
             saved_playlists: st.saved_playlists.clone(),
             blacklist: st.blacklist.clone(),
         }
@@ -3274,6 +4132,10 @@ impl FireflyEngine {
         let defaults = AppConfig::default();
         for (k, v) in defaults.diange.sources {
             bundle.config.diange.sources.entry(k).or_insert(v);
+        }
+        {
+            let st = self.state.read();
+            bundle.config.restore_redacted_secrets(&st.config);
         }
         bundle.config.sanitize();
         bundle.blacklist.retain(|b| !b.value.trim().is_empty());
@@ -3307,33 +4169,62 @@ impl FireflyEngine {
         self.storage.save_idle_playlist(&active_items)?;
         self.storage.save_blacklist(&bundle.blacklist)?;
 
-        {
+        let removed_room_ids: Vec<String> = {
             let mut st = self.state.write();
             st.saved_playlists = final_playlists;
             st.blacklist = bundle.blacklist;
             st.idle_cursor = 0;
             st.last_idle_index = None;
 
+            // Collect removed or changed room slots so we disconnect their background WebSockets
+            let mut to_disconnect = Vec::new();
+            for old_prof in &st.config.saved_rooms {
+                let kept_same = bundle
+                    .config
+                    .saved_rooms
+                    .iter()
+                    .any(|p| p.id == old_prof.id && p.target == old_prof.target);
+                if !kept_same {
+                    to_disconnect.push(old_prof.id.clone());
+                }
+            }
+            for old_id in st.room_statuses.keys() {
+                if !bundle.config.saved_rooms.iter().any(|p| p.id == *old_id)
+                    && !to_disconnect.contains(old_id)
+                {
+                    to_disconnect.push(old_id.clone());
+                }
+            }
+
             // Sync room_statuses with restored saved_rooms so deleted rooms disappear and restored rooms appear.
             let mut next_statuses = HashMap::new();
             for prof in &bundle.config.saved_rooms {
-                if let Some(existing) = st.room_statuses.get(&prof.id) {
-                    next_statuses.insert(prof.id.clone(), existing.clone());
-                } else {
-                    next_statuses.insert(
-                        prof.id.clone(),
-                        RoomStatusInfo {
-                            id: prof.id.clone(),
-                            label: prof.label.clone(),
-                            kind: prof.target.kind_name().into(),
-                            room_id: prof.target.initial_room_id(),
-                            state: ConnectionState::Disconnected,
-                            message: Some("未连接".into()),
-                        },
-                    );
+                if !to_disconnect.contains(&prof.id) {
+                    if let Some(existing) = st.room_statuses.get(&prof.id) {
+                        next_statuses.insert(prof.id.clone(), existing.clone());
+                        continue;
+                    }
                 }
+                next_statuses.insert(
+                    prof.id.clone(),
+                    RoomStatusInfo {
+                        id: prof.id.clone(),
+                        label: prof.label.clone(),
+                        kind: prof.target.kind_name().into(),
+                        room_id: prof.target.initial_room_id(),
+                        state: ConnectionState::Disconnected,
+                        message: Some("未连接".into()),
+                    },
+                );
             }
             st.room_statuses = next_statuses;
+            to_disconnect
+        };
+        if !removed_room_ids.is_empty() {
+            let mut lr = self.liveroom.lock();
+            for id in &removed_room_ids {
+                lr.disconnect_slot(id);
+            }
         }
 
         self.update_config(bundle.config)?;
@@ -3346,15 +4237,57 @@ impl FireflyEngine {
         Ok(summary)
     }
 
-    pub async fn check_for_updates(&self) -> UpdateCheckResult {
-        let current = env!("CARGO_PKG_VERSION");
-        let res = updater::check_github_release(current, updater::DEFAULT_GITHUB_REPO).await;
+    fn publish_update_state(&self, res: UpdateCheckResult, full_snapshot: bool) {
         {
             self.state.write().last_update_check = Some(res.clone());
         }
-        self.events.publish(EngineEvent::UpdateChecked(res.clone()));
-        self.publish_full_snapshot();
+        self.events.publish(EngineEvent::UpdateChecked(res));
+        if full_snapshot {
+            self.publish_full_snapshot();
+        }
+    }
+
+    pub async fn check_for_updates(&self) -> UpdateCheckResult {
+        let res = self
+            .updater
+            .check(|state| self.publish_update_state(state, false))
+            .await;
+        self.publish_update_state(res.clone(), true);
         res
+    }
+
+    pub async fn download_update(&self) -> Result<UpdateCheckResult, String> {
+        let res = self
+            .updater
+            .download(|state| self.publish_update_state(state, false))
+            .await;
+        match res {
+            Ok(state) => {
+                self.publish_update_state(state.clone(), true);
+                if state.stage == "ready" {
+                    self.emit_toast(
+                        "success",
+                        "新版本安装包已就绪",
+                        "已完成 SHA-256 完整性校验，点击更新弹窗即可一键安装",
+                    );
+                }
+                Ok(state)
+            }
+            Err(err) => {
+                let latest = self.updater.current_result();
+                self.publish_update_state(latest, true);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn cancel_update_download(&self) -> bool {
+        self.updater.cancel_download()
+    }
+
+    pub fn prepare_verified_installer_path(&self) -> Result<PathBuf, String> {
+        self.updater
+            .prepare_verified_installer_path(|state| self.publish_update_state(state, true))
     }
 
     /// Connect & persist a room profile (Direct WSS or OpenBLive), supporting concurrent multi-room mounting!
@@ -3557,7 +4490,7 @@ impl FireflyEngine {
     pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {
         // Atomically claim the end-of-video event inside the write lock so simultaneous `ended`
         // signals from OBS Overlay and Desktop Preview NEVER pop two tracks from the queue!
-        let (claimed, mode) = {
+        let (claimed, mode, should_stay_stopped) = {
             let mut st = self.state.write();
             let matches = st
                 .now_playing
@@ -3565,16 +4498,21 @@ impl FireflyEngine {
                 .map(|np| np.item.id == track_id && np.effective_mode == PlaybackMode::VideoStage)
                 .unwrap_or(false);
             let already_handled = st.video_ended_for_track.as_deref() == Some(track_id);
+            let paused_or_ducked = st.status == PlayerStatus::Paused
+                || self
+                    .stage_router
+                    .lock()
+                    .is_external_ducking_active(&st.config.capture);
             if matches && !already_handled {
                 st.video_ended_for_track = Some(track_id.to_string());
-                (true, st.config.diange.effective_auto_play_mode())
+                (true, st.config.diange.effective_auto_play_mode(), paused_or_ducked)
             } else {
-                (false, st.config.diange.effective_auto_play_mode())
+                (false, st.config.diange.effective_auto_play_mode(), paused_or_ducked)
             }
         };
         if claimed {
-            if mode == AutoPlayMode::ManualAll {
-                self.stop();
+            if mode == AutoPlayMode::ManualAll || should_stay_stopped {
+                self.stop_quiet_preserve_ducking();
             } else {
                 // Natural video EOF -> honor RepeatOne, skip deferred videos in AudioOnlyAuto, or play idle!
                 self.play_next_with_reason(false, true).await?;
@@ -3709,7 +4647,6 @@ impl FireflyEngine {
 struct ReservedPlaySlot {
     generation: u64,
     effective_mode: PlaybackMode,
-    server_port: u16,
     video_quality_pref: String,
     auto_enrich_lyrics: bool,
     upgrade_lrc_to_karaoke: bool,
@@ -3752,7 +4689,6 @@ fn reserve_play_slot(st: &mut EngineState, item: &QueueItem) -> ReservedPlaySlot
     ReservedPlaySlot {
         generation,
         effective_mode,
-        server_port: st.config.server_port,
         video_quality_pref: st.config.video_quality.clone(),
         auto_enrich_lyrics: st.config.auto_enrich_lyrics,
         upgrade_lrc_to_karaoke: st.config.upgrade_lrc_to_karaoke,
@@ -3877,10 +4813,127 @@ fn compute_active_lyrics(
     firefly_miaosic::lyric::align_active_lyrics_rich(lyrics, adjusted)
 }
 
+fn strip_bracketed_segments(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' | '（' | '[' | '【' => depth = depth.saturating_add(1),
+            ')' | '）' | ']' | '】' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn normalize_title_for_cover_match(s: &str) -> String {
+    let cleaned = strip_bracketed_segments(s);
+    let norm: String = cleaned
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !norm.is_empty() {
+        return norm;
+    }
+    // Fallback for titles made entirely of bracketed tokens (e.g. "(G)I-DLE")
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn titles_roughly_match(a: &str, b: &str) -> bool {
+    let na = normalize_title_for_cover_match(a);
+    let nb = normalize_title_for_cover_match(b);
+    if na.is_empty() || nb.is_empty() {
+        return false;
+    }
+    if na == nb || na.contains(&nb) || nb.contains(&na) {
+        return true;
+    }
+    // Character overlap fallback for slight punctuation/variant differences
+    let shorter = if na.chars().count() <= nb.chars().count() {
+        &na
+    } else {
+        &nb
+    };
+    let longer = if std::ptr::eq(shorter, &na) { &nb } else { &na };
+    let total = shorter.chars().count();
+    if total < 2 {
+        return false;
+    }
+    let matched = shorter.chars().filter(|ch| longer.contains(*ch)).count();
+    matched * 100 / total >= 70
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use firefly_miaosic::{MediaMeta, Picture};
+
+    #[test]
+    fn wesing_cover_title_match_rejects_unrelated_song_mid_collisions() {
+        assert!(!titles_roughly_match(
+            "Fantasia in D minor, K. 397 (D小调幻想曲，作品397)",
+            "高，还没富，但帅"
+        ));
+        assert!(titles_roughly_match("高，还没富，但帅 (Explicit)", "高，还没富，但帅"));
+        assert!(titles_roughly_match("Lemon (《非自然死亡》主题曲)", "Lemon"));
+        assert!(titles_roughly_match("[Official] Lemon", "Lemon"));
+        assert!(titles_roughly_match("【国风】权御天下", "权御天下"));
+        assert!(titles_roughly_match("(G)I-DLE", "(G)I-DLE"));
+    }
+
+    #[tokio::test]
+    async fn update_config_preserves_obs_password_on_redaction_sentinel_and_cover_store_blocks_svg() {
+        let dir = std::env::temp_dir().join(format!("firefly_sec_test_{}", Uuid::new_v4().simple()));
+        let engine = FireflyEngine::new_without_capture(Some(dir.clone())).expect("init engine");
+
+        let mut cfg = engine.snapshot().config;
+        cfg.obs_ws.password = "super_secret_obs_pw".into();
+        cfg.capture.gsmtc_ignored_apps = vec![
+            "  VLC.exe ".into(),
+            "".into(),
+            "vlc.exe".into(),
+            "PotPlayer".into(),
+        ];
+        engine.update_config(cfg).expect("save real obs pw");
+        assert_eq!(engine.snapshot().config.obs_ws.password, "super_secret_obs_pw");
+        assert_eq!(
+            engine.snapshot().config.capture.gsmtc_ignored_apps,
+            vec!["VLC.exe".to_string(), "PotPlayer".to_string()]
+        );
+
+        // Echoing the redaction sentinel (e.g. from desktop-lyrics or HTTP client) MUST NOT clobber password!
+        let mut redacted_cfg = engine.snapshot().config;
+        redacted_cfg.obs_ws.password = config::REDACTED_OBS_PASSWORD.into();
+        redacted_cfg.lyric_offset_ms = 200;
+        engine.update_config(redacted_cfg).expect("update with sentinel");
+        assert_eq!(engine.snapshot().config.obs_ws.password, "super_secret_obs_pw");
+        assert_eq!(engine.snapshot().config.lyric_offset_ms, 200);
+
+        // set_lyric_offset_ms updates cleanly & clamps bounds
+        assert_eq!(engine.set_lyric_offset_ms(9999).unwrap(), 2000);
+        assert_eq!(engine.snapshot().config.obs_ws.password, "super_secret_obs_pw");
+
+        // CaptureCoverStore rejects SVG/HTML XSS payloads and accepts valid PNG
+        assert!(engine
+            .capture_covers
+            .store("image/svg+xml".into(), b"<svg onload=alert(1)></svg>".to_vec())
+            .is_none());
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0u8; 16]);
+        let tok = engine
+            .capture_covers
+            .store("image/svg+xml".into(), png)
+            .expect("valid png accepted");
+        let (mime, _) = engine.capture_covers.get(&tok).expect("stored png");
+        assert_eq!(mime, "image/png", "must serve sniffed raster MIME, never claimed MIME");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test]
     async fn manual_only_mode_queues_without_auto_playing() {
@@ -5135,6 +6188,81 @@ mod tests {
             Some("测试曲rep_next"),
             "manual play_next in RepeatOne must skip to next track!"
         );
+
+        // 7. Secret redaction & restoration covers OBS password AND all saved_rooms credentials
+        {
+            let mut st = engine.state.write();
+            st.config.obs_ws.password = "super_obs_secret".into();
+            st.config.saved_rooms = vec![
+                SavedRoomProfile {
+                    id: "direct1".into(),
+                    label: "直连房".into(),
+                    auto_connect: false,
+                    target: RoomConnectionKind::BilibiliDirect {
+                        room_id: 12345,
+                        cookie_override: Some("SESSDATA=secret_cookie".into()),
+                    },
+                },
+                SavedRoomProfile {
+                    id: "open1".into(),
+                    label: "开放平台房".into(),
+                    auto_connect: false,
+                    target: RoomConnectionKind::BilibiliOpenLive {
+                        auth_code: "AUTH_SECRET".into(),
+                        app_id: 999,
+                        access_key_id: "AK_SECRET".into(),
+                        access_key_secret: "SK_SECRET".into(),
+                        endpoint: None,
+                    },
+                },
+            ];
+        }
+        let backup = engine.export_backup();
+        assert_eq!(backup.config.obs_ws.password, config::REDACTED_OBS_PASSWORD);
+        match &backup.config.saved_rooms[0].target {
+            RoomConnectionKind::BilibiliDirect { cookie_override, .. } => {
+                assert_eq!(cookie_override.as_deref(), Some(config::REDACTED_OBS_PASSWORD));
+            }
+            _ => panic!("expected BilibiliDirect"),
+        }
+        match &backup.config.saved_rooms[1].target {
+            RoomConnectionKind::BilibiliOpenLive {
+                auth_code,
+                access_key_id,
+                access_key_secret,
+                ..
+            } => {
+                assert_eq!(auth_code, config::REDACTED_OBS_PASSWORD);
+                assert_eq!(access_key_id, config::REDACTED_OBS_PASSWORD);
+                assert_eq!(access_key_secret, config::REDACTED_OBS_PASSWORD);
+            }
+            _ => panic!("expected BilibiliOpenLive"),
+        }
+        let mut restored = backup.config.clone();
+        {
+            let st = engine.state.read();
+            restored.restore_redacted_secrets(&st.config);
+        }
+        assert_eq!(restored.obs_ws.password, "super_obs_secret");
+        match &restored.saved_rooms[0].target {
+            RoomConnectionKind::BilibiliDirect { cookie_override, .. } => {
+                assert_eq!(cookie_override.as_deref(), Some("SESSDATA=secret_cookie"));
+            }
+            _ => panic!("expected BilibiliDirect"),
+        }
+        match &restored.saved_rooms[1].target {
+            RoomConnectionKind::BilibiliOpenLive {
+                auth_code,
+                access_key_id,
+                access_key_secret,
+                ..
+            } => {
+                assert_eq!(auth_code, "AUTH_SECRET");
+                assert_eq!(access_key_id, "AK_SECRET");
+                assert_eq!(access_key_secret, "SK_SECRET");
+            }
+            _ => panic!("expected BilibiliOpenLive"),
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

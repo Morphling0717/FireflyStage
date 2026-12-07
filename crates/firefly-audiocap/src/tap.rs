@@ -1,4 +1,5 @@
 use crate::dsp::{SpectrumAnalyzer, SpectrumFrame};
+use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ enum DspCommand {
 pub struct SpectrumSubscription {
     rx: watch::Receiver<SpectrumFrame>,
     subscribers: Arc<AtomicUsize>,
+    sub_lock: Arc<Mutex<()>>,
+    sub_count_tx: watch::Sender<usize>,
     watch_tx: watch::Sender<SpectrumFrame>,
     reset_gen: Arc<AtomicU64>,
 }
@@ -39,7 +42,11 @@ impl SpectrumSubscription {
 
 impl Drop for SpectrumSubscription {
     fn drop(&mut self) {
-        if self.subscribers.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let _guard = self.sub_lock.lock();
+        let prev = self.subscribers.fetch_sub(1, Ordering::AcqRel);
+        let now_count = prev.saturating_sub(1);
+        let _ = self.sub_count_tx.send(now_count);
+        if now_count == 0 {
             // Last subscriber disconnected: invalidate stale visual state so the next subscriber
             // never inherits a frozen active frame from an earlier playback session.
             self.reset_gen.fetch_add(1, Ordering::AcqRel);
@@ -60,6 +67,8 @@ pub struct SpectrumHub {
     watch_tx: watch::Sender<SpectrumFrame>,
     cmd_tx: mpsc::SyncSender<DspCommand>,
     subscribers: Arc<AtomicUsize>,
+    sub_lock: Arc<Mutex<()>>,
+    sub_count_tx: watch::Sender<usize>,
     reset_gen: Arc<AtomicU64>,
 }
 
@@ -73,8 +82,10 @@ impl SpectrumHub {
     pub fn new() -> Self {
         let initial = SpectrumFrame::silence(chrono::Utc::now().timestamp_millis());
         let (watch_tx, _rx) = watch::channel(initial);
+        let (sub_count_tx, _sub_rx) = watch::channel(0usize);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DspCommand>(32);
         let subscribers = Arc::new(AtomicUsize::new(0));
+        let sub_lock = Arc::new(Mutex::new(()));
         let reset_gen = Arc::new(AtomicU64::new(0));
 
         let worker_tx = watch_tx.clone();
@@ -89,6 +100,8 @@ impl SpectrumHub {
             watch_tx,
             cmd_tx,
             subscribers,
+            sub_lock,
+            sub_count_tx,
             reset_gen,
         }
     }
@@ -105,13 +118,23 @@ impl SpectrumHub {
 
     /// Subscribe to real-time Drop-Oldest `SpectrumFrame` updates.
     pub fn subscribe(&self) -> SpectrumSubscription {
-        self.subscribers.fetch_add(1, Ordering::AcqRel);
+        let _guard = self.sub_lock.lock();
+        let now_count = self.subscribers.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.sub_count_tx.send(now_count);
         SpectrumSubscription {
             rx: self.watch_tx.subscribe(),
             subscribers: Arc::clone(&self.subscribers),
+            sub_lock: Arc::clone(&self.sub_lock),
+            sub_count_tx: self.sub_count_tx.clone(),
             watch_tx: self.watch_tx.clone(),
             reset_gen: Arc::clone(&self.reset_gen),
         }
+    }
+
+    /// Observe live subscriber count transitions (0 <-> N) so Process Loopback helpers wake/sleep
+    /// immediately on demand with 0% idle CPU.
+    pub fn watch_subscriber_count(&self) -> watch::Receiver<usize> {
+        self.sub_count_tx.subscribe()
     }
 
     /// Non-blocking PCM push from audio playback tap.
@@ -153,7 +176,7 @@ fn dsp_worker_loop(
     reset_gen: Arc<AtomicU64>,
 ) {
     let mut analyzer = SpectrumAnalyzer::new();
-    let mut last_emit = Instant::now() - Duration::from_millis(50);
+    let mut last_emit: Option<Instant> = None;
     let min_interval = Duration::from_millis(30); // ~33 fps cap
     let mut last_pcm_at = Instant::now();
     let mut active = false;
@@ -180,8 +203,8 @@ fn dsp_worker_loop(
                 last_pcm_at = now;
                 active = true;
                 analyzer.ingest_interleaved(sample_rate, channels, &samples);
-                if now.duration_since(last_emit) >= min_interval {
-                    last_emit = now;
+                if last_emit.is_none_or(|t| now.duration_since(t) >= min_interval) {
+                    last_emit = Some(now);
                     let ts_ms = chrono::Utc::now().timestamp_millis();
                     let frame = analyzer.compute_frame(ts_ms);
                     let _ = watch_tx.send(frame);

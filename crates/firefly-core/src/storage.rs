@@ -78,10 +78,24 @@ impl Storage {
             [],
             |row| row.get(0),
         );
-        let mut cfg = res
-            .ok()
-            .and_then(|raw| serde_json::from_str::<AppConfig>(&raw).ok())
-            .unwrap_or_default();
+        let mut cfg = match res {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        "Failed to deserialize stored app_config; archiving raw JSON to app_config_corrupt_backup"
+                    );
+                    let _ = conn.execute(
+                        "INSERT INTO kv_store (k, v) VALUES ('app_config_corrupt_backup', ?1)
+                         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                        params![raw],
+                    );
+                    AppConfig::default()
+                }
+            },
+            Err(_) => AppConfig::default(),
+        };
         // Backfill any newly added providers into existing saved configs
         let defaults = AppConfig::default();
         for (k, v) in defaults.diange.sources {

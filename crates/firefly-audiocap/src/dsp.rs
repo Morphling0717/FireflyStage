@@ -414,6 +414,8 @@ impl SpectrumAnalyzer {
         {
             self.mono_ring.fill(0.0);
             self.ring_pos = 0;
+            self.active_secs = 0.0;
+            self.agc_initialized = false;
         }
         SpectrumFrame {
             ts_ms,

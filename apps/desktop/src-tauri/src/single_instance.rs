@@ -8,6 +8,38 @@ pub struct SingleInstanceGuard {
 }
 
 #[cfg(target_os = "windows")]
+unsafe impl Send for SingleInstanceGuard {}
+
+/// If relaunched with `--wait-pid <OLD_PID>` (e.g. from `restart_as_admin`), wait up to 6 seconds
+/// for the old process to finish shutting down and releasing its mutex & TCP port before continuing.
+pub fn wait_for_parent_exit_if_requested() {
+    #[cfg(target_os = "windows")]
+    {
+        let mut wait_pid: Option<u32> = None;
+        let mut iter = std::env::args().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--wait-pid" {
+                if let Some(val) = iter.next() {
+                    wait_pid = val.trim().parse::<u32>().ok().filter(|&p| p > 0);
+                }
+            } else if let Some(rest) = arg.strip_prefix("--wait-pid=") {
+                wait_pid = rest.trim().parse::<u32>().ok().filter(|&p| p > 0);
+            }
+        }
+        if let Some(pid) = wait_pid {
+            const SYNCHRONIZE: u32 = 0x0010_0000;
+            unsafe {
+                let h = win32::OpenProcess(SYNCHRONIZE, 0, pid);
+                if !h.is_null() {
+                    let _ = win32::WaitForSingleObject(h, 6000);
+                    let _ = win32::CloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.handle.is_null() {
@@ -32,15 +64,23 @@ pub fn acquire_or_focus_existing() -> Option<SingleInstanceGuard> {
             .chain(std::iter::once(0))
             .collect();
 
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+
         let handle = unsafe { win32::CreateMutexW(std::ptr::null_mut(), 0, wide_name.as_ptr()) };
         if handle.is_null() {
-            // If mutex creation unexpectedly fails, allow launch rather than locking the user out.
+            let err = unsafe { win32::GetLastError() };
+            if err == ERROR_ACCESS_DENIED {
+                // An elevated FireflyStage instance already owns the mutex -> focus it & exit!
+                notify_existing_instance();
+                return None;
+            }
+            // If mutex creation unexpectedly fails for another reason, allow launch rather than locking the user out.
             return Some(SingleInstanceGuard {
                 handle: std::ptr::null_mut(),
             });
         }
 
-        const ERROR_ALREADY_EXISTS: u32 = 183;
         let last_err = unsafe { win32::GetLastError() };
         if last_err == ERROR_ALREADY_EXISTS {
             unsafe {
@@ -131,6 +171,12 @@ mod win32 {
         ) -> *mut c_void;
         pub fn GetLastError() -> u32;
         pub fn CloseHandle(h_object: *mut c_void) -> i32;
+        pub fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        pub fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
     }
 
     #[link(name = "user32")]

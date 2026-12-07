@@ -1,9 +1,93 @@
 use crate::config::{AppConfig, AudioBackendKind};
 use crate::updater::UpdateCheckResult;
+use firefly_capture::CaptureSourceStatus;
 use firefly_liveroom::{ConnectionState, DanmakuMessage, LiveUser, RoomStatusInfo};
 use firefly_miaosic::{LyricContext, LyricLine, Lyrics, MediaInfo};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+/// Active stage source family selected by `StageRouter`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum StageSourceKind {
+    #[default]
+    Internal,
+    WeSing,
+    Gsmtc,
+}
+
+/// Stage routing phase for the active output view.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum StageRoutingState {
+    #[default]
+    Idle,
+    Active,
+    Holding {
+        remaining_ms: u64,
+    },
+}
+
+/// Unified stage payload driving OBS (`?widget=lyrics` / `?widget=spectrum` / `?widget=board`)
+/// and the Tauri desktop teleprompter regardless of whether playback comes from FireflyStage,
+/// WeSing, or a WinRT GSMTC external player.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageOutputView {
+    pub source: StageSourceKind,
+    pub source_id: String,
+    pub source_label: String,
+    pub routing_state: StageRoutingState,
+    pub status: PlayerStatus,
+    /// FNV-1a 64-bit hex fingerprint for anti-flicker deduplication
+    pub track_key: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub cover_url: String,
+    #[serde(default)]
+    pub requester_name: Option<String>,
+    pub duration_secs: f64,
+    pub position_secs: f64,
+    #[serde(default)]
+    pub position_at_ms: i64,
+    #[serde(default = "default_stage_rate")]
+    pub playback_rate: f32,
+    #[serde(default)]
+    pub lyrics: Vec<Lyrics>,
+    #[serde(default)]
+    pub lyric_now: Option<LyricContext>,
+    #[serde(default)]
+    pub lyric_trans: Option<LyricLine>,
+    #[serde(default)]
+    pub lyric_roma: Option<LyricLine>,
+    #[serde(default)]
+    pub audio_pid: Option<u32>,
+}
+
+fn default_stage_rate() -> f32 {
+    1.0
+}
+
+/// Live external capture & stage router status summary surfaced in the desktop control plane.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CaptureOverview {
+    pub active_source: StageSourceKind,
+    pub active_source_id: String,
+    pub active_source_label: String,
+    pub routing_state: StageRoutingState,
+    pub internal_ducked_by_prior: bool,
+    /// True whenever internal BGM is auto-paused for EITHER WeSing (Prior) OR an external GSMTC player
+    #[serde(default)]
+    pub internal_ducked_by_external: bool,
+    /// Friendly label of the external player that currently holds BGM ducking (e.g. "全民K歌", "Spotify")
+    #[serde(default)]
+    pub ducked_by_label: Option<String>,
+    pub wasapi_helper_active: bool,
+    #[serde(default)]
+    pub wasapi_helper_pid: Option<u32>,
+    #[serde(default)]
+    pub sources: Vec<CaptureSourceStatus>,
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -239,6 +323,15 @@ pub struct StageSnapshot {
     #[serde(default)]
     pub last_update_check: Option<UpdateCheckResult>,
     pub vote_skip_count: usize,
+    /// Unified auto-routed stage output (Prior WeSing > Normal Internal / GSMTC)
+    #[serde(default)]
+    pub stage_output: Option<StageOutputView>,
+    /// Dedicated WeSing stage output for OBS `?source=wesing`
+    #[serde(default)]
+    pub wesing_output: Option<StageOutputView>,
+    /// Live capture collectors & StageRouter status overview
+    #[serde(default)]
+    pub capture: CaptureOverview,
     pub config: AppConfig,
 }
 

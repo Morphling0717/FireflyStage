@@ -165,22 +165,42 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onClick={onCheckUpdate}
           disabled={checkingUpdate}
           className={`mt-1 flex w-full items-center justify-between rounded-xl border px-2.5 py-1.5 text-[11px] transition-colors ${
-            lastUpdate?.has_update
+            lastUpdate?.stage === "ready"
+              ? "border-emerald-300/45 bg-emerald-400/18 text-emerald-200 hover:bg-emerald-400/28"
+              : lastUpdate?.stage === "downloading" || lastUpdate?.stage === "verifying"
+              ? "border-sky-300/45 bg-sky-400/18 text-sky-200 hover:bg-sky-400/28"
+              : lastUpdate?.has_update
               ? "border-amber-300/40 bg-amber-400/15 text-amber-200 hover:bg-amber-400/25"
               : "border-white/[0.07] bg-white/[0.03] text-slate-400 hover:border-white/15 hover:text-slate-200"
           }`}
         >
-          <span className="inline-flex items-center gap-1.5">
-            <ArrowUpCircle className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-            {checkingUpdate
-              ? "检查更新中..."
-              : lastUpdate?.has_update
-              ? `新版本 v${lastUpdate.latest_version}`
-              : `v${lastUpdate?.current_version ?? pkg.version} · 检查更新`}
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <ArrowUpCircle
+              className={`h-3.5 w-3.5 shrink-0 ${
+                checkingUpdate || lastUpdate?.stage === "downloading" || lastUpdate?.stage === "verifying"
+                  ? "animate-spin"
+                  : ""
+              }`}
+            />
+            <span className="truncate">
+              {checkingUpdate
+                ? "检查更新中..."
+                : lastUpdate?.stage === "downloading"
+                ? `下载更新 ${lastUpdate.percent ?? 0}%`
+                : lastUpdate?.stage === "verifying"
+                ? "校验安装包中..."
+                : lastUpdate?.stage === "ready"
+                ? `v${lastUpdate.latest_version} 已就绪 · 安装`
+                : lastUpdate?.has_update
+                ? `新版本 v${lastUpdate.latest_version}`
+                : `v${lastUpdate?.current_version ?? pkg.version} · 检查更新`}
+            </span>
           </span>
-          {lastUpdate?.has_update && (
-            <span className="h-1.5 w-1.5 rounded-full bg-amber-300 shadow-[0_0_8px_#fcd34d]" />
-          )}
+          {lastUpdate?.stage === "ready" ? (
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-300 shadow-[0_0_8px_#6ee7b7]" />
+          ) : lastUpdate?.has_update ? (
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-300 shadow-[0_0_8px_#fcd34d]" />
+          ) : null}
         </button>
       </div>
     </aside>

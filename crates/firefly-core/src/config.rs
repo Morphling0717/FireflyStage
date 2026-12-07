@@ -801,6 +801,85 @@ impl Default for ObsWebSocketConfig {
     }
 }
 
+/// Sentinel string used when redacting the OBS WebSocket password over HTTP/WS/backup payloads.
+/// `FireflyEngine::update_config` preserves the stored real password whenever this sentinel is echoed back.
+pub const REDACTED_OBS_PASSWORD: &str = "__FIREFLY_REDACTED__";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaptureRouterConfig {
+    /// Master enable switch for external player capture & multi-source stage routing
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Native read-only WeSing (`WeSing.exe`) dual-track lyric + PCM clock capture
+    #[serde(default = "default_true")]
+    pub wesing_enabled: bool,
+    /// WinRT GSMTC universal external player capture (QQMusic / NetEase / Kugou / Spotify / Apple Music)
+    #[serde(default = "default_true")]
+    pub gsmtc_enabled: bool,
+    /// Automatically enrich GSMTC external tracks with word-level karaoke lyrics & romanization
+    #[serde(default = "default_true")]
+    pub gsmtc_auto_enrich_lyrics: bool,
+    /// Ignore web browsers (Edge / Chrome / Firefox) in GSMTC so browser tabs don't hijack OBS
+    #[serde(default = "default_true")]
+    pub gsmtc_ignore_browsers: bool,
+    /// Additional custom process/AUMID substrings ignored by GSMTC
+    #[serde(default)]
+    pub gsmtc_ignored_apps: Vec<String>,
+    /// Capture isolated external player audio spectrum via Win10 2004+ WASAPI Process Loopback
+    #[serde(default = "default_true")]
+    pub process_loopback_spectrum: bool,
+    /// Grace hold duration (seconds) after Prior source (WeSing) pauses before releasing OBS (0..=60)
+    #[serde(default = "default_prior_holding_secs")]
+    pub prior_holding_secs: u32,
+    /// 「唱见自动避让」: smoothly fade-pause internal BGM when Prior source (WeSing) starts singing
+    #[serde(default = "default_true")]
+    pub auto_pause_internal_on_prior: bool,
+    /// Optionally fade-resume the auto-paused internal BGM after Prior finishes & holding expires
+    #[serde(default)]
+    pub auto_resume_internal_after_holding: bool,
+    /// Smoothly fade-pause internal BGM when an external GSMTC player starts playing
+    #[serde(default = "default_true")]
+    pub auto_pause_internal_on_gsmtc: bool,
+    /// Smoothly fade-resume auto-paused internal BGM after external GSMTC player pauses/stops
+    #[serde(default = "default_true")]
+    pub auto_resume_internal_after_gsmtc: bool,
+    /// Anti-flicker grace delay (seconds) after external GSMTC stops before resuming BGM (0..=30, default 3s)
+    #[serde(default = "default_gsmtc_resume_grace_secs")]
+    pub gsmtc_resume_grace_secs: u32,
+    /// Show active external singing song in OBS board header when board runs in `?source=auto`
+    #[serde(default = "default_true")]
+    pub show_external_on_board: bool,
+}
+
+fn default_prior_holding_secs() -> u32 {
+    15
+}
+
+fn default_gsmtc_resume_grace_secs() -> u32 {
+    3
+}
+
+impl Default for CaptureRouterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            wesing_enabled: true,
+            gsmtc_enabled: true,
+            gsmtc_auto_enrich_lyrics: true,
+            gsmtc_ignore_browsers: true,
+            gsmtc_ignored_apps: Vec::new(),
+            process_loopback_spectrum: true,
+            prior_holding_secs: default_prior_holding_secs(),
+            auto_pause_internal_on_prior: true,
+            auto_resume_internal_after_holding: false,
+            auto_pause_internal_on_gsmtc: true,
+            auto_resume_internal_after_gsmtc: true,
+            gsmtc_resume_grace_secs: default_gsmtc_resume_grace_secs(),
+            show_external_on_board: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TextInfoConfig {
     pub enabled: bool,
@@ -904,6 +983,8 @@ pub struct AppConfig {
     pub overlay: OverlayConfig,
     #[serde(default)]
     pub obs_ws: ObsWebSocketConfig,
+    #[serde(default)]
+    pub capture: CaptureRouterConfig,
     pub textinfo: TextInfoConfig,
 }
 
@@ -934,6 +1015,26 @@ impl AppConfig {
         };
         self.lyric_offset_ms = self.lyric_offset_ms.clamp(-2000, 2000);
         self.pause_fade_ms = self.pause_fade_ms.min(1500);
+        self.capture.prior_holding_secs = self.capture.prior_holding_secs.min(60);
+        self.capture.gsmtc_resume_grace_secs = self.capture.gsmtc_resume_grace_secs.min(30);
+        {
+            let mut seen = std::collections::HashSet::new();
+            let mut cleaned = Vec::new();
+            for raw in &self.capture.gsmtc_ignored_apps {
+                let t = raw.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let key = t.to_ascii_lowercase();
+                if seen.insert(key) {
+                    cleaned.push(t.to_string());
+                    if cleaned.len() >= 64 {
+                        break;
+                    }
+                }
+            }
+            self.capture.gsmtc_ignored_apps = cleaned;
+        }
         self.loudness = self.loudness.sanitized();
 
         let min_v = if self.yinliang.min_volume.is_finite() {
@@ -988,6 +1089,130 @@ impl AppConfig {
             Vec::new()
         };
     }
+
+    /// Replace all persisted secrets (OBS WebSocket password + saved live room cookies/OpenBLive
+    /// keys) with `REDACTED_OBS_PASSWORD` before transmitting over HTTP/WS or writing JSON backups.
+    pub fn redact_secrets(&mut self) {
+        if !self.obs_ws.password.is_empty() {
+            self.obs_ws.password = REDACTED_OBS_PASSWORD.to_string();
+        }
+        for prof in &mut self.saved_rooms {
+            match &mut prof.target {
+                firefly_liveroom::RoomConnectionKind::BilibiliDirect {
+                    cookie_override, ..
+                } => {
+                    if cookie_override
+                        .as_deref()
+                        .is_some_and(|c| !c.trim().is_empty())
+                    {
+                        *cookie_override = Some(REDACTED_OBS_PASSWORD.to_string());
+                    }
+                }
+                firefly_liveroom::RoomConnectionKind::BilibiliOpenLive {
+                    auth_code,
+                    access_key_id,
+                    access_key_secret,
+                    ..
+                } => {
+                    if !auth_code.is_empty() {
+                        *auth_code = REDACTED_OBS_PASSWORD.to_string();
+                    }
+                    if !access_key_id.is_empty() {
+                        *access_key_id = REDACTED_OBS_PASSWORD.to_string();
+                    }
+                    if !access_key_secret.is_empty() {
+                        *access_key_secret = REDACTED_OBS_PASSWORD.to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Return a cloned copy with all secrets redacted.
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        out.redact_secrets();
+        out
+    }
+
+    /// Preserve existing stored secrets whenever a client echoes back `REDACTED_OBS_PASSWORD`.
+    pub fn restore_redacted_secrets(&mut self, current: &AppConfig) {
+        if self.obs_ws.password == REDACTED_OBS_PASSWORD {
+            self.obs_ws.password = current.obs_ws.password.clone();
+        }
+        for prof in &mut self.saved_rooms {
+            let Some(prev) = current.saved_rooms.iter().find(|p| p.id == prof.id) else {
+                // Unknown room carrying raw redaction placeholder -> blank it out safely
+                match &mut prof.target {
+                    firefly_liveroom::RoomConnectionKind::BilibiliDirect {
+                        cookie_override,
+                        ..
+                    } => {
+                        if cookie_override.as_deref() == Some(REDACTED_OBS_PASSWORD) {
+                            *cookie_override = None;
+                        }
+                    }
+                    firefly_liveroom::RoomConnectionKind::BilibiliOpenLive {
+                        auth_code,
+                        access_key_id,
+                        access_key_secret,
+                        ..
+                    } => {
+                        if auth_code == REDACTED_OBS_PASSWORD {
+                            auth_code.clear();
+                        }
+                        if access_key_id == REDACTED_OBS_PASSWORD {
+                            access_key_id.clear();
+                        }
+                        if access_key_secret == REDACTED_OBS_PASSWORD {
+                            access_key_secret.clear();
+                        }
+                    }
+                }
+                continue;
+            };
+            match (&mut prof.target, &prev.target) {
+                (
+                    firefly_liveroom::RoomConnectionKind::BilibiliDirect {
+                        cookie_override, ..
+                    },
+                    firefly_liveroom::RoomConnectionKind::BilibiliDirect {
+                        cookie_override: prev_cookie,
+                        ..
+                    },
+                ) => {
+                    if cookie_override.as_deref() == Some(REDACTED_OBS_PASSWORD) {
+                        *cookie_override = prev_cookie.clone();
+                    }
+                }
+                (
+                    firefly_liveroom::RoomConnectionKind::BilibiliOpenLive {
+                        auth_code,
+                        access_key_id,
+                        access_key_secret,
+                        ..
+                    },
+                    firefly_liveroom::RoomConnectionKind::BilibiliOpenLive {
+                        auth_code: prev_code,
+                        access_key_id: prev_id,
+                        access_key_secret: prev_sec,
+                        ..
+                    },
+                ) => {
+                    if auth_code == REDACTED_OBS_PASSWORD {
+                        *auth_code = prev_code.clone();
+                    }
+                    if access_key_id == REDACTED_OBS_PASSWORD {
+                        *access_key_id = prev_id.clone();
+                    }
+                    if access_key_secret == REDACTED_OBS_PASSWORD {
+                        *access_key_secret = prev_sec.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -1030,6 +1255,7 @@ impl Default for AppConfig {
             yinliang: YinliangConfig::default(),
             overlay: OverlayConfig::default(),
             obs_ws: ObsWebSocketConfig::default(),
+            capture: CaptureRouterConfig::default(),
             textinfo: TextInfoConfig::default(),
         }
     }

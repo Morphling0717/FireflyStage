@@ -457,7 +457,9 @@ async fn mpv_ipc_loop(
                     Some(MpvCommand::Stop) => {
                         active_fade = None;
                         current_track_id = None;
-                        pending_loads = 0;
+                        // Keep `pending_loads` intact: any in-flight `loadfile` still emits
+                        // `start-file` on mpv's IPC pipeline and must be matched cleanly so a
+                        // subsequent `PlayFile` never inherits stale events from the stopped load!
                         is_paused = false;
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
                             "command": ["stop"]

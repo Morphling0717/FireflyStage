@@ -28,6 +28,7 @@ export interface LyricStageProps {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -136,6 +137,7 @@ export function useInterpolatedPosition(
   lyricOffsetMs: number,
   demoClockLoop: boolean,
   demoSpan: { start: number; end: number } | null,
+  anchorAtMs?: number,
 ): number {
   const anchorRef = useRef({
     trackId,
@@ -150,31 +152,44 @@ export function useInterpolatedPosition(
   useEffect(() => {
     const nowPerf = performance.now();
     const cur = anchorRef.current;
-    // Integrate elapsed time using the PREVIOUS playing flag & rate so pause->resume
-    // or playbackRate changes never jump forward/backward!
-    const est = cur.wasPlaying
-      ? cur.pos + (Math.max(0, nowPerf - cur.perfMs) / 1000) * cur.rate
-      : cur.pos;
+    // Compensate for transport/poll age when backend reports `position_at_ms` (clamped 0..500ms)
+    const ageSecs =
+      isPlaying && anchorAtMs && Number.isFinite(anchorAtMs)
+        ? clamp((Date.now() - anchorAtMs) / 1000, 0, 0.5)
+        : 0;
+    const rawCompensated = anchorPos + ageSecs * playbackRate;
+    const compensatedAnchor =
+      duration > 0 ? Math.min(duration, rawCompensated) : rawCompensated;
+
+    // Integrate elapsed time using the PREVIOUS playing flag & rate (with the exact same 15s
+    // watchdog cap as `advance()` so `est` and displayed `livePos` never diverge!).
+    const elapsedSinceAnchor = cur.wasPlaying
+      ? Math.min(Math.max(0, nowPerf - cur.perfMs) / 1000, 15)
+      : 0;
+    const est = cur.pos + elapsedSinceAnchor * cur.rate;
 
     const trackChanged = cur.trackId !== trackId;
     const playStateChanged = cur.wasPlaying !== isPlaying;
     const rateChanged = Math.abs(cur.rate - playbackRate) > 0.001;
-    const drift = anchorPos - est;
-    const bigJump = Math.abs(drift) > 0.25;
+    const drift = compensatedAnchor - est;
+    // Asymmetric jump thresholds: snap forward past 350ms, snap backward on real user seeks (>0.9s),
+    // eliminating 4Hz sawtooth stutter from external WeSing/GSMTC 250ms polling jitter while staying snappy on rewinds!
+    const bigJump = drift > 0.35 || drift < -0.9;
 
     if (trackChanged || !isPlaying || bigJump) {
+      const targetPos = isPlaying ? compensatedAnchor : anchorPos;
       anchorRef.current = {
         trackId,
-        pos: anchorPos,
+        pos: targetPos,
         perfMs: nowPerf,
         rate: playbackRate,
         wasPlaying: isPlaying,
       };
-      lastEmittedRef.current = anchorPos;
-      setLivePos(anchorPos);
+      lastEmittedRef.current = targetPos;
+      setLivePos(targetPos);
     } else if (playStateChanged || rateChanged) {
       // Re-anchor smoothly at `nowPerf` using the current extrapolated position (or anchorPos if ahead)
-      const rebased = Math.max(est, anchorPos);
+      const rebased = Math.max(est, compensatedAnchor);
       anchorRef.current = {
         trackId,
         pos: rebased,
@@ -186,7 +201,7 @@ export function useInterpolatedPosition(
       setLivePos(rebased);
     } else if (drift > 0.012) {
       // Backend audio is slightly ahead of local extrapolation -> advance monotonically
-      const nextPos = Math.max(lastEmittedRef.current, anchorPos);
+      const nextPos = Math.max(lastEmittedRef.current, compensatedAnchor);
       anchorRef.current = {
         trackId,
         pos: nextPos,
@@ -197,7 +212,8 @@ export function useInterpolatedPosition(
       lastEmittedRef.current = nextPos;
       setLivePos(nextPos);
     } else if (drift < -0.045) {
-      // Local clock ran slightly fast due to WASAPI jitter: absorb drift gently without snapping backwards!
+      // Local clock ran slightly fast due to WASAPI / external player jitter:
+      // absorb drift smoothly by sliding anchor slightly behind without snapping displayed time backwards!
       const dampedAnchor = est + drift * 0.35;
       anchorRef.current = {
         trackId,
@@ -206,8 +222,20 @@ export function useInterpolatedPosition(
         rate: playbackRate,
         wasPlaying: isPlaying,
       };
+    } else {
+      // In-sync sweet spot (-45ms..+12ms): ALWAYS refresh `perfMs` on every arriving tick!
+      // Otherwise steady wall-clock sources (NetEase/QQ/Apple Music/Spotify GSMTC) never trip
+      // the drift branches, causing `now - perfMs` to exceed 15s and freeze lyrics in `advance()`!
+      const continuousPos = Math.max(lastEmittedRef.current, est);
+      anchorRef.current = {
+        trackId,
+        pos: continuousPos,
+        perfMs: nowPerf,
+        rate: playbackRate,
+        wasPlaying: isPlaying,
+      };
     }
-  }, [trackId, anchorPos, isPlaying, playbackRate]);
+  }, [trackId, anchorPos, anchorAtMs, duration, isPlaying, playbackRate]);
 
   useEffect(() => {
     if (demoClockLoop && demoSpan && demoSpan.end > demoSpan.start) {
@@ -300,7 +328,11 @@ function buildRenderPieces(
     const furiJoined = furi.map((s) => s.text).join("");
     const leadTrim = wordsJoined.length - wordsJoined.trimStart().length;
 
-    if (wordsJoined.trim() === furiJoined.trim() && charWordMap.length >= leadTrim) {
+    if (
+      charWordMap.length > 0 &&
+      wordsJoined.trim() === furiJoined.trim() &&
+      charWordMap.length >= leadTrim
+    ) {
       let cursor = Array.from(wordsJoined.slice(0, leadTrim)).length;
       const pieces: RenderPiece[] = [];
       for (let si = 0; si < furi.length; si++) {
@@ -467,7 +499,9 @@ export const LyricStage: React.FC<LyricStageProps> = ({
   }, [demoClockLoop, nowPlaying?.lyric_now?.now]);
 
   const effectiveRate =
-    nowPlaying?.effective_mode === "video_stage" ? clamp(videoPlaybackRate, 0.5, 2.0) : 1.0;
+    nowPlaying?.effective_mode === "video_stage" || Math.abs(videoPlaybackRate - 1.0) > 0.001
+      ? clamp(videoPlaybackRate, 0.5, 2.0)
+      : 1.0;
 
   const lyricTime = useInterpolatedPosition(
     nowPlaying?.item.id ?? null,
@@ -478,6 +512,7 @@ export const LyricStage: React.FC<LyricStageProps> = ({
     demoClockLoop ? 0 : lyricOffsetMs,
     demoClockLoop,
     demoSpan,
+    nowPlaying?.position_at_ms,
   );
 
   // Resolve active line & 5-line context directly at 60fps when full `nowPlaying.lyrics` is present;

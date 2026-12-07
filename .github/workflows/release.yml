@@ -17,7 +17,7 @@ jobs:
       - name: Install Linux audio dev libs
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
       - name: Run core crate tests
-        run: cargo test -p firefly-audiocap -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server
+        run: cargo test -p firefly-audiocap -p firefly-capture -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server
 
   build-windows:
     runs-on: windows-latest
@@ -51,31 +51,150 @@ jobs:
           tagName: v__VERSION__
           releaseName: "萤幕 FireflyStage v__VERSION__"
           releaseBody: |
-            ## 萤幕 FireflyStage v__VERSION__（视觉、逐字卡拉 OK 与全栈稳定里程碑版）
+            ## 萤幕 FireflyStage v__VERSION__（唱见融合舞台 · 全播放器捕获与全栈稳定版）
 
             Windows x64 原生 Rust + Tauri v2 安装包（NSIS `.exe` / 简体中文 MSI `.msi`），零外部依赖双击即用。
+            > **从 v0.3.x 升级提示**：v0.4.0 起采用系统级（`perMachine`）安装与管理员提权清单以完整支持全民K歌和进程树隔离频谱；建议先卸载旧版 v0.3.x 再安装（您所有的歌单、规则、OBS 排版和平台登录 Cookie 均存放在用户数据目录，升级或卸载均**不会丢失**）。
 
             ### 核心新特性
-            - **5 维逐字卡拉 OK 歌词引擎与跨源自动补全**：
-              - 全面解封 **QQ 音乐 QRC 逐字 + `[kana:]` 日语 `<ruby>` 振假名**、**网易云 `/weapi/song/lyric/v1` YRC 逐字 + 粤语逐字音译**、**酷狗 KRC 逐字 + 译文 + 逐字音译**、以及本地曲库 `lofty` 内嵌歌词与 `.krc/.qrc/.yrc/.lrc` 侧车；
-              - 新增后台异步跨源补词引擎与 **LCS 字级音译借用**（B 站 BV 翻唱、本地曲库及缺词曲目零起播延迟自动补齐逐字歌词、振假名与音译），支持全局 `lyric_offset_ms`（`-2000ms ~ +2000ms`）热调校准。
-            - **60fps 特效字幕工坊 & 独立透明穿透桌面提词窗**：
-              - 新增 5 套 60fps 实时渲染特效预设（**卡拉 OK 渐进扫光 / 逐字弹跳发光 / Apple Music 景深 / 霓虹渐变描边 / 高对比清晰字幕**），普通逐行 LRC 自动平滑降级并清晰提示；
-              - 新增独立 **Tauri 桌面悬浮穿透提词窗**（无边框透明置顶、悬停调提前量、一键锁定鼠标穿透、托盘/主控台随时解锁，内置防 Windows WebView2 后台节流与缩窗防重叠自适应）。
-            - **真 2048 点 FFT 音频频谱引擎与封面动态流光**：
-              - 新增原生 Rust 零依赖频谱引擎 `firefly-audiocap`（2048 点基-2 FFT + Hann 窗 + 对数 32 频段 + EMA-AGC 视觉归一化），零订阅自动休眠 0% CPU，经 Drop-Oldest 独立 `/ws/spectrum` 通道零背压推送；
-              - 新增第 4 个 OBS 独立源 **`?widget=spectrum`**（居中镜面 / 律动柱 / 丝滑声波 / 圆形星环，支持封面主色自动提取），同步接入 OBS WS v5 一键加源；
-              - 新增带严格 SSRF 防护与栅格魔数校验的 `/proxy/image` 封面代理，驱动点歌板与频谱的封面流光氛围灯。
-            - **音乐 & BV 视频暂停柔和淡出 / 恢复轻柔淡入**：
-              - 全链路支持暂停平滑余弦淡出与恢复轻柔淡入（覆盖 Rust 原生音频内核、外部 mpv IPC 与 HTML5 `<video>` OBS/后台审片窗），默认 `450ms`，可在「规则与引擎」内自由开关或调节 `0~1500ms`；切歌与停止保持即时响应。
+            - **唱见融合舞台 · 全平台外部播放器无缝接管**：
+              - **全民K歌（WeSing）深度原生融合**：只读实时捕获伴奏进度、逐字 QRC 歌词 + 译文/音译，支持点歌台 BGM 自动淡出避让与切歌宽限防闪烁；
+              - **全播放器 SMTC 实时接管**：完整支持 **网易云音乐、QQ音乐、Apple Music、酷狗音乐、酷我音乐、Spotify、汽水音乐** 及系统媒体播放器，自动跨源补全 5 维逐字卡拉 OK 歌词、振假名与高清封面；
+              - **网易云音乐 PC x64 毫秒级只读实时时钟**：零硬编码 PE64/RTTI 运行时解析，彻底解决网易云 SMTC 进度条停在 `00:00` 导致提词器歌词卡住的问题，支持拖动进度条瞬时回弹同步；
+              - **智能双向自动避让（Auto-Ducking）**：任意外部音乐播放器开播时自动淡出暂停点歌 BGM，外部播放器暂停或播完后可按设定的冷却时间自动恢复续播。
+            - **Win10 2004+ 进程树独占 WASAPI 频谱隔离**：
+              - 通过独立只读隔离助手 `firefly-wasapi-helper.exe` 精准捕获当前外部播放器进程树的音频流，OBS 频谱与桌面可视化彻底屏蔽麦克风人声与游戏杂音，并具备进程重启自动重连与指数退避自愈。
+            - **5 维逐字卡拉 OK 歌词引擎、桌面穿透提词窗与 OBS 四源工坊**：
+              - 支持 5 套 60fps 歌词特效、透明鼠标穿透桌面提词窗（含倍速校正与断线自愈）、真 2048 点 FFT 音频频谱与封面氛围灯、以及 OBS WebSocket v5 一键注入四源。
+            - **中国区高速更新镜像 & 应用内签名自动更新**：
+              - 优先直连中国大陆免代理高速镜像（`firefly.uliuli.cn`，Ed25519 数字签名校验），支持应用内流式下载进度条、SHA-256 双重完整性校验与下播后一键安全升级，镜像不可达时自动回退 GitHub Releases。
 
-            ### 稳定性加固、线上接口升级与体验打磨
-            - **全栈安全与稳定性加固（86 项离线单测/压测 + 5 组实机在线冒烟全绿）**：
-              - 脱敏 HTTP/WS/备份中的 OBS WebSocket 密码、收紧 API CORS 与回环限定、封禁 SVG 代理与 4 MiB 解压炸弹防护、全平台歌单防 SSRF 校验；
-              - 加固 SQLite `busy_timeout` + 原子写盘、核心播放槽位并发防护、加载中暂停、单曲循环放行手动切歌、OpenBLive/直连 WSS 槽位代数防护与优雅断连；
-              - 升级 **QQ 音乐检索**优先走桌面端标准接口 `DoSearchForQQMusicDesktop` + 随机 QIMEI36 兜底与 `code 2001` 自动轮换重试，解决游客态风控报错。
-            - **软件本体 & OBS 四源缩放防叠加全面重构**：
-              - 重构 6 大主页面与侧边栏滚动/响应式布局，彻底消除窗口变窄或变矮时的卡片压缩重叠；
-              - 新增精确占位与视口自适应缩放容器 `ScaledStageBox`，OBS 四源与桌面提词窗无论调小缩放比例还是拉小画布尺寸均等比贴合、零裁切零叠加。
+            ### v0.4.0 稳定化除虫与安全加固
+            - **播放引擎与路由状态机全面除虫**：修复暂停后切歌误选、外部避让期间自动连播、全民K歌切歌闪烁与最小化回弹、GSMTC 暂停/恢复时间轴跳变与旧曲封面残留、以及 10Hz 全量快照广播风暴；
+            - **安全与权限边界加固**：本地曲库路径严格目录越界拦截与 UNC 路径阻断、直播间 Cookie/OpenBLive 密钥全链路脱敏与恢复、非本机局域网请求禁止篡改敏感路径与系统目录操作；
+            - **前端与双机直播体验打磨**：新增 `<CoverImage>` 自动代理防裂图、双机局域网封面取色与 OBS 地址自适应、防进度条重复 Seek、以及规则页中文输入法与数字草稿无卡顿编辑。
           releaseDraft: false
           prerelease: false
+
+      - name: Generate SHA256SUMS.txt and upload to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          $setup = "target/release/bundle/nsis/FireflyStage_${version}_x64-setup.exe"
+          $msi = Get-ChildItem "target/release/bundle/msi/FireflyStage_${version}_x64_*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not (Test-Path $setup)) {
+            throw "Expected NSIS installer not found at $setup"
+          }
+          $hashes = @("$((Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant())  $(Split-Path -Leaf $setup)")
+          if ($msi) {
+            $hashes += "$((Get-FileHash -Algorithm SHA256 $msi.FullName).Hash.ToLowerInvariant())  $($msi.Name)"
+          }
+          $sumsPath = "target/release/SHA256SUMS.txt"
+          Set-Content -Path $sumsPath -Value (($hashes -join "`n") + "`n") -Encoding UTF8 -NoNewline
+          gh release upload $tag $sumsPath --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Sign and publish China mirror update feed to firefly.uliuli.cn
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FIREFLY_UPDATE_PRIVATE_KEY: ${{ secrets.FIREFLY_UPDATE_PRIVATE_KEY }}
+          MIA_SSH_KEY: ${{ secrets.MIA_SSH_KEY }}
+          MIA_SSH_HOST: ${{ secrets.MIA_SSH_HOST }}
+        run: |
+          if (-not $env:FIREFLY_UPDATE_PRIVATE_KEY -or -not $env:MIA_SSH_KEY -or -not $env:MIA_SSH_HOST) {
+            Write-Host 'China mirror secrets not configured; skipping firefly.uliuli.cn publish.'
+            exit 0
+          }
+          $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          $tag = "v$version"
+          $setup = "target/release/bundle/nsis/FireflyStage_${version}_x64-setup.exe"
+          $msi = Get-ChildItem "target/release/bundle/msi/FireflyStage_${version}_x64_*.msi" -ErrorAction SilentlyContinue | Select-Object -First 1
+          $fileName = Split-Path -Leaf $setup
+          $manifest = "target/release/latest.json"
+          $sumsPath = "target/release/SHA256SUMS.txt"
+          $notesFile = "target/release/release-notes.md"
+          $expectedSha = (Get-FileHash -Algorithm SHA256 $setup).Hash.ToLowerInvariant()
+          $releaseUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$fileName"
+
+          $ghBody = gh release view $tag --json body -q .body 2>$null
+          if (-not $ghBody) { $ghBody = "萤幕 FireflyStage v$version" }
+          [IO.File]::WriteAllText((Join-Path (Get-Location) $notesFile), $ghBody, [Text.UTF8Encoding]::new($false))
+
+          $genArgs = @(
+            'scripts/generate-update-manifest.mjs',
+            '--version', $version,
+            '--setup', $setup,
+            '--notes-file', $notesFile,
+            '--out', $manifest,
+            '--sha256-out', $sumsPath,
+            '--title', "萤幕 FireflyStage v$version",
+            '--repo', $env:GITHUB_REPOSITORY
+          )
+          if ($msi) { $genArgs += @('--msi', $msi.FullName) }
+          node @genArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $keyPath = "$env:RUNNER_TEMP\mia_deploy_key"
+          [IO.File]::WriteAllText($keyPath, $env:MIA_SSH_KEY.Replace("`r`n", "`n") + "`n", [Text.UTF8Encoding]::new($false))
+          icacls $keyPath /inheritance:r /grant:r "$($env:USERNAME):R" | Out-Null
+          try {
+            $sshOpts = @('-i', $keyPath, '-o', 'StrictHostKeyChecking=accept-new', '-o', 'BatchMode=yes')
+            $remoteHost = "root@$($env:MIA_SSH_HOST)"
+
+            # Fast path: pull the just-published installer directly onto the Hong Kong mirror from GitHub Release and verify SHA-256.
+            $pullScript = @(
+              'set -euo pipefail'
+              'file_name="$1"'
+              'expected_sha="$2"'
+              'release_url="$3"'
+              'mkdir -p /opt/firefly-updates'
+              'tmp="/opt/firefly-updates/${file_name}.dl"'
+              'target="/opt/firefly-updates/${file_name}"'
+              'rm -f "$tmp"'
+              'curl -fSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time 180 -o "$tmp" "$release_url"'
+              'actual="$(sha256sum "$tmp" | awk ''{print tolower($1)}'' )"'
+              'if [ "$actual" != "$expected_sha" ]; then'
+              '  echo "SHA-256 mismatch: $actual != $expected_sha" >&2'
+              '  rm -f "$tmp"'
+              '  exit 42'
+              'fi'
+              'chmod 644 "$tmp"'
+              'mv "$tmp" "$target"'
+            ) -join "`n"
+            $pullB64 = [Convert]::ToBase64String([Text.UTF8Encoding]::new($false).GetBytes($pullScript + "`n"))
+            Write-Host "Pulling $fileName directly onto HK mirror from $releaseUrl ..."
+            ssh @sshOpts $remoteHost "printf '%s' '$pullB64' | base64 -d | bash -s -- '$fileName' '$expectedSha' '$releaseUrl'"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Host "Direct pull on HK mirror failed (exit $LASTEXITCODE); falling back to scp upload..."
+              scp @sshOpts $setup "${remoteHost}:/opt/firefly-updates/${fileName}.tmp"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              ssh @sshOpts $remoteHost "chmod 644 /opt/firefly-updates/${fileName}.tmp && mv /opt/firefly-updates/${fileName}.tmp /opt/firefly-updates/${fileName}"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+
+            scp @sshOpts $sumsPath "${remoteHost}:/opt/firefly-updates/SHA256SUMS.txt"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            scp @sshOpts $manifest "${remoteHost}:/opt/firefly-updates/latest.json.tmp"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            ssh @sshOpts $remoteHost "test -f /opt/firefly-updates/${fileName} && chmod 644 /opt/firefly-updates/SHA256SUMS.txt /opt/firefly-updates/latest.json.tmp && mv /opt/firefly-updates/latest.json.tmp /opt/firefly-updates/latest.json && ln -sf ${fileName} /opt/firefly-updates/FireflyStage-latest-setup.exe && ls -t /opt/firefly-updates/FireflyStage_*_x64-setup.exe | tail -n +3 | xargs -r rm -f"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Verify live public HTTPS mirror returns 200 with exact Content-Length and matching latest.json
+            $liveHead = Invoke-WebRequest -Method Head -Uri "https://firefly.uliuli.cn/updates/$fileName" -UseBasicParsing
+            $liveLen = [int64]($liveHead.Headers['Content-Length'] | Select-Object -First 1)
+            $expectedLen = (Get-Item $setup).Length
+            if ($liveHead.StatusCode -ne 200 -or $liveLen -ne $expectedLen) {
+              throw "Live mirror verification failed: status=$($liveHead.StatusCode) len=$liveLen expected=$expectedLen"
+            }
+            $liveManifest = Invoke-RestMethod -Uri "https://firefly.uliuli.cn/updates/latest.json" -UseBasicParsing
+            if ($liveManifest.version -ne $version -or $liveManifest.windows.sha256 -ne $expectedSha) {
+              throw "Live mirror manifest mismatch: got version=$($liveManifest.version) sha=$($liveManifest.windows.sha256)"
+            }
+            Write-Host "Verified live China mirror: https://firefly.uliuli.cn/updates/$fileName ($liveLen bytes)"
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $keyPath
+          }

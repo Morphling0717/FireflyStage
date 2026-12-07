@@ -22,6 +22,7 @@ import {
   X,
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
+import { CoverImage } from "./CoverImage";
 import {
   formatTime,
   providerBadge,
@@ -132,6 +133,11 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     setStatusBanner({ tone, text });
   };
 
+  const selectPlaylistPending = (id: string) => {
+    pendingSelectIdRef.current = playlists.some((p) => p.id === id) ? null : id;
+    setSelectedId(id);
+  };
+
   const handleImport = async () => {
     const uri = importUri.trim();
     if (!uri) return;
@@ -147,14 +153,11 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
       const fresh = await fireflyApi.getSnapshot();
       const created = fresh.saved_playlists.find((p) => !beforeIds.has(p.id));
       if (created) {
-        pendingSelectIdRef.current = created.id;
-        setSelectedId(created.id);
+        selectPlaylistPending(created.id);
       } else if (uri.includes("discover/recommend/taste")) {
-        pendingSelectIdRef.current = "netease_daily_recommend";
-        setSelectedId("netease_daily_recommend");
+        selectPlaylistPending("netease_daily_recommend");
       } else if (target) {
-        pendingSelectIdRef.current = target;
-        setSelectedId(target);
+        selectPlaylistPending(target);
       }
     } catch (e) {
       showBanner("err", `导入歌单失败：${String(e)}`);
@@ -168,8 +171,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     setStatusBanner(null);
     try {
       const count = await fireflyApi.syncNetEaseDaily();
-      pendingSelectIdRef.current = "netease_daily_recommend";
-      setSelectedId("netease_daily_recommend");
+      selectPlaylistPending("netease_daily_recommend");
       showBanner(
         "ok",
         `已同步今日「网易云每日推荐」（共 ${count} 首），之后每天都会自动更新！`,
@@ -201,8 +203,7 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
     try {
       const pl = await fireflyApi.createPlaylist(name);
       setNewPlaylistName("");
-      pendingSelectIdRef.current = pl.id;
-      setSelectedId(pl.id);
+      selectPlaylistPending(pl.id);
       showBanner("ok", `已创建新歌单「${pl.name}」`);
     } catch (e) {
       showBanner("err", `创建失败：${String(e)}`);
@@ -234,16 +235,20 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
   };
 
   const handlePlayPlaylistFromStart = async (pl: SavedPlaylist) => {
-    await fireflyApi.setActivePlaylist(pl.id);
-    if (pl.items.length > 0) {
-      const idx =
-        snapshot.config.play_order_mode === "shuffle"
-          ? Math.floor(Math.random() * pl.items.length)
-          : 0;
-      await fireflyApi.playPlaylistItem(pl.id, pl.items[idx].id);
-      showBanner("ok", `已切换并开播歌单「${pl.name}」`);
-    } else {
-      showBanner("info", `已将「${pl.name}」设为当前轮播歌单（当前暂无曲目）`);
+    try {
+      await fireflyApi.setActivePlaylist(pl.id);
+      if (pl.items.length > 0) {
+        const idx =
+          snapshot.config.play_order_mode === "shuffle"
+            ? Math.floor(Math.random() * pl.items.length)
+            : 0;
+        await fireflyApi.playPlaylistItem(pl.id, pl.items[idx].id);
+        showBanner("ok", `已切换并开播歌单「${pl.name}」`);
+      } else {
+        showBanner("info", `已将「${pl.name}」设为当前轮播歌单（当前暂无曲目）`);
+      }
+    } catch (e) {
+      showBanner("err", `切换播放失败：${String(e)}`);
     }
   };
 
@@ -259,12 +264,34 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
   };
 
   const copySourceUri = async (uri: string) => {
+    let ok = false;
     try {
-      await navigator.clipboard.writeText(uri);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(uri);
+        ok = true;
+      }
+    } catch {
+      // Fallback for non-HTTPS LAN webviews
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = uri;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
       setCopiedUri(true);
       window.setTimeout(() => setCopiedUri(false), 1800);
-    } catch {
-      // ignore
     }
   };
 
@@ -452,7 +479,10 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
               return (
                 <div
                   key={pl.id}
-                  onClick={() => setSelectedId(pl.id)}
+                  onClick={() => {
+                    pendingSelectIdRef.current = null;
+                    setSelectedId(pl.id);
+                  }}
                   className={`group cursor-pointer rounded-2xl border p-3 transition-all ${
                     isSelected
                       ? "border-amber-300/45 bg-gradient-to-r from-amber-400/16 via-amber-300/8 to-transparent shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
@@ -715,18 +745,17 @@ export const PlaylistsPanel: React.FC<PlaylistsPanelProps> = ({
                           {idx + 1}
                         </span>
                         <div className="h-9 w-9 shrink-0 overflow-hidden rounded-lg border border-white/10 bg-slate-900">
-                          {item.media.cover.url ? (
-                            <img
-                              src={item.media.cover.url}
-                              alt={item.media.title}
-                              className="h-full w-full object-cover"
-                              referrerPolicy="no-referrer"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-slate-600">
-                              <Music2 className="h-4 w-4" />
-                            </div>
-                          )}
+                          <CoverImage
+                            src={item.media.cover.url}
+                            alt={item.media.title}
+                            className="h-full w-full object-cover"
+                            serverPort={snapshot.config.server_port}
+                            fallback={
+                              <div className="flex h-full w-full items-center justify-center text-slate-600">
+                                <Music2 className="h-4 w-4" />
+                              </div>
+                            }
+                          />
                         </div>
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">

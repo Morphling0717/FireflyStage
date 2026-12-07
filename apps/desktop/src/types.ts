@@ -123,6 +123,15 @@ export interface MpvProbeResult {
   message: string;
 }
 
+export type UpdateStage =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "error";
+
 export interface UpdateCheckResult {
   current_version: string;
   latest_version?: string | null;
@@ -134,6 +143,18 @@ export interface UpdateCheckResult {
   published_at?: string | null;
   checked_at_ms: number;
   status_message: string;
+  source?: "china_mirror" | "github" | string;
+  verified?: boolean;
+  can_download?: boolean;
+  stage?: UpdateStage;
+  installer_file_name?: string | null;
+  installer_size?: number;
+  installer_sha256?: string | null;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  percent?: number;
+  speed_bytes_per_sec?: number;
+  error?: string | null;
 }
 
 export type RoomConnectionKind =
@@ -292,6 +313,8 @@ export interface BlacklistEntry {
   reason: string;
 }
 
+export const REDACTED_OBS_PASSWORD = "__FIREFLY_REDACTED__";
+
 export interface NowPlaying {
   item: QueueItem;
   effective_mode: PlaybackMode;
@@ -300,6 +323,7 @@ export interface NowPlaying {
   duration_secs: number;
   position_secs: number;
   position_at_ms?: number;
+  source_label?: string | null;
   video_quality_label?: string | null;
   initial_seek_secs?: number;
   measured_lufs?: number | null;
@@ -573,6 +597,154 @@ export interface ObsInjectResult {
   message: string;
 }
 
+export type StageSourceKind = "internal" | "we_sing" | "gsmtc";
+export type CapturePhase = "idle" | "loading" | "playing" | "paused";
+export type ObsSourceParam = "auto" | "internal" | "wesing";
+
+export type StageRoutingState =
+  | { state: "idle" }
+  | { state: "active" }
+  | { state: "holding"; remaining_ms: number };
+
+export type CapturePermissionState =
+  | { state: "ok" }
+  | { state: "needs_elevation"; target_exe: string }
+  | { state: "unsupported_platform" };
+
+export interface CaptureSourceStatus {
+  kind: "we_sing" | "gsmtc" | string;
+  id: string;
+  label: string;
+  enabled: boolean;
+  phase: CapturePhase;
+  permission: CapturePermissionState;
+  active_title?: string | null;
+  active_artist?: string | null;
+  audio_pid?: number | null;
+  message?: string | null;
+}
+
+export interface StageOutputView {
+  source: StageSourceKind;
+  source_id: string;
+  source_label: string;
+  routing_state: StageRoutingState;
+  status: PlayerStatus;
+  track_key: string;
+  title: string;
+  artist: string;
+  album: string;
+  cover_url: string;
+  requester_name?: string | null;
+  duration_secs: number;
+  position_secs: number;
+  position_at_ms?: number;
+  playback_rate?: number;
+  lyrics: Lyrics[];
+  lyric_now?: LyricContext | null;
+  lyric_trans?: LyricLine | null;
+  lyric_roma?: LyricLine | null;
+  audio_pid?: number | null;
+}
+
+export interface CaptureOverview {
+  active_source: StageSourceKind;
+  active_source_id: string;
+  active_source_label: string;
+  routing_state: StageRoutingState;
+  internal_ducked_by_prior: boolean;
+  internal_ducked_by_external?: boolean;
+  ducked_by_label?: string | null;
+  wasapi_helper_active: boolean;
+  wasapi_helper_pid?: number | null;
+  sources: CaptureSourceStatus[];
+}
+
+export interface CaptureRouterConfig {
+  enabled: boolean;
+  wesing_enabled: boolean;
+  gsmtc_enabled: boolean;
+  gsmtc_auto_enrich_lyrics: boolean;
+  gsmtc_ignore_browsers: boolean;
+  gsmtc_ignored_apps: string[];
+  process_loopback_spectrum: boolean;
+  prior_holding_secs: number;
+  auto_pause_internal_on_prior: boolean;
+  auto_resume_internal_after_holding: boolean;
+  auto_pause_internal_on_gsmtc: boolean;
+  auto_resume_internal_after_gsmtc: boolean;
+  gsmtc_resume_grace_secs: number;
+  show_external_on_board: boolean;
+}
+
+export const DEFAULT_CAPTURE_ROUTER_CONFIG: CaptureRouterConfig = {
+  enabled: true,
+  wesing_enabled: true,
+  gsmtc_enabled: true,
+  gsmtc_auto_enrich_lyrics: true,
+  gsmtc_ignore_browsers: true,
+  gsmtc_ignored_apps: [],
+  process_loopback_spectrum: true,
+  prior_holding_secs: 15,
+  auto_pause_internal_on_prior: true,
+  auto_resume_internal_after_holding: false,
+  auto_pause_internal_on_gsmtc: true,
+  auto_resume_internal_after_gsmtc: true,
+  gsmtc_resume_grace_secs: 3,
+  show_external_on_board: true,
+};
+
+export function resolveCaptureConfig(cfg?: AppConfig | null): CaptureRouterConfig {
+  return {
+    ...DEFAULT_CAPTURE_ROUTER_CONFIG,
+    ...(cfg?.capture ?? {}),
+  };
+}
+
+/** Adapt a routed `StageOutputView` (Internal / WeSing / GSMTC) into `NowPlaying` for `LyricStage` & OBS widgets. */
+export function stageOutputToNowPlaying(view: StageOutputView): NowPlaying {
+  const providerKey = view.source === "we_sing" ? "wesing" : view.source_id;
+  return {
+    item: {
+      id: `stage:${view.source_id}:${view.track_key}`,
+      media: {
+        title: view.title,
+        artist: view.artist,
+        artists: view.artist ? [view.artist] : [],
+        album: view.album || view.source_label,
+        cover: { url: view.cover_url || "" },
+        duration_secs: view.duration_secs > 0 ? Math.round(view.duration_secs) : null,
+        media_kind: "audio",
+        meta: {
+          provider: providerKey,
+          identifier: view.track_key,
+        },
+      },
+      requester: {
+        uid: "stage",
+        name: view.requester_name ?? "",
+        is_admin: false,
+        guard_level: 0,
+      },
+      playback_mode: "audio_only",
+      priority: "normal",
+      requested_at_ms: view.position_at_ms ?? Date.now(),
+      is_idle: false,
+    },
+    effective_mode: "audio_only",
+    stream_token: null,
+    proxy_url: null,
+    duration_secs: view.duration_secs,
+    position_secs: view.position_secs,
+    position_at_ms: view.position_at_ms ?? Date.now(),
+    source_label: view.source_label,
+    lyrics: view.lyrics ?? [],
+    lyric_now: view.lyric_now ?? null,
+    lyric_trans: view.lyric_trans ?? null,
+    lyric_roma: view.lyric_roma ?? null,
+  };
+}
+
 export interface TextInfoConfig {
   enabled: boolean;
   output_dir: string;
@@ -618,6 +790,7 @@ export interface AppConfig {
   yinliang: YinliangConfig;
   overlay: OverlayConfig;
   obs_ws?: ObsWebSocketConfig;
+  capture?: CaptureRouterConfig;
   textinfo: TextInfoConfig;
 }
 
@@ -646,6 +819,9 @@ export interface StageSnapshot {
   active_audio_backend: AudioBackendKind;
   last_update_check?: UpdateCheckResult | null;
   vote_skip_count: number;
+  stage_output?: StageOutputView | null;
+  wesing_output?: StageOutputView | null;
+  capture?: CaptureOverview | null;
   config: AppConfig;
 }
 
@@ -720,6 +896,29 @@ export type EngineEvent =
   | { event: "update_checked"; data: UpdateCheckResult }
   | { event: "video_seek"; data: { track_id: string; position_secs: number } }
   | { event: "video_playback_rate_changed"; data: number }
+  | {
+      event: "stage_output_changed";
+      data: {
+        auto_view?: StageOutputView | null;
+        wesing_view?: StageOutputView | null;
+        capture: CaptureOverview;
+      };
+    }
+  | {
+      event: "stage_progress_tick";
+      data: {
+        source: StageSourceKind;
+        source_id: string;
+        position_secs: number;
+        duration_secs: number;
+        lyric_now?: LyricContext | null;
+        lyric_trans?: LyricLine | null;
+        lyric_roma?: LyricLine | null;
+        server_ts_ms?: number;
+        is_paused?: boolean;
+        playback_rate?: number;
+      };
+    }
   | { event: "toast"; data: ToastNotice };
 
 export function formatTime(secs?: number | null): string {
@@ -730,7 +929,10 @@ export function formatTime(secs?: number | null): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-export function providerBadge(provider: string): { label: string; color: string } {
+export function providerBadge(
+  provider: string,
+  sourceLabel?: string | null,
+): { label: string; color: string } {
   switch (provider) {
     case "netease":
       return { label: "网易云", color: "bg-rose-500/20 text-rose-300 border-rose-500/30" };
@@ -752,8 +954,30 @@ export function providerBadge(provider: string): { label: string; color: string 
       return { label: "本地", color: "bg-amber-500/20 text-amber-300 border-amber-500/30" };
     case "manual":
       return { label: "手动点歌", color: "bg-violet-500/20 text-violet-200 border-violet-400/35" };
+    case "wesing":
+      return { label: "全民K歌", color: "bg-amber-500/25 text-amber-200 border-amber-400/50" };
+    case "gsmtc:apple_music":
+      return { label: "Apple Music", color: "bg-rose-500/25 text-rose-200 border-rose-400/45" };
+    case "gsmtc:qqmusic":
+      return { label: "QQ音乐 · 外源", color: "bg-emerald-500/25 text-emerald-200 border-emerald-400/45" };
+    case "gsmtc:netease":
+      return { label: "网易云 · 外源", color: "bg-rose-500/25 text-rose-200 border-rose-400/45" };
+    case "gsmtc:kugou":
+      return { label: "酷狗 · 外源", color: "bg-blue-500/25 text-blue-200 border-blue-400/45" };
+    case "gsmtc:kuwo":
+      return { label: "酷我 · 外源", color: "bg-yellow-500/25 text-yellow-200 border-yellow-400/45" };
+    case "gsmtc:spotify":
+      return { label: "Spotify", color: "bg-emerald-500/25 text-emerald-200 border-emerald-400/45" };
+    case "gsmtc:soda":
+      return { label: "汽水音乐", color: "bg-cyan-500/25 text-cyan-200 border-cyan-400/45" };
     default:
-      return { label: provider, color: "bg-slate-500/20 text-slate-300 border-slate-500/30" };
+      if (provider.startsWith("gsmtc:")) {
+        return {
+          label: sourceLabel?.trim() || "外部播放器",
+          color: "bg-cyan-500/20 text-cyan-200 border-cyan-400/40",
+        };
+      }
+      return { label: sourceLabel?.trim() || provider, color: "bg-slate-500/20 text-slate-300 border-slate-500/30" };
   }
 }
 

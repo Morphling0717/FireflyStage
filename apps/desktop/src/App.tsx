@@ -1,6 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Download, ExternalLink, ShieldAlert, Sparkles, X } from "lucide-react";
-import { fireflyApi } from "./api/bridge";
+import {
+  CheckCircle2,
+  Download,
+  ExternalLink,
+  Loader2,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { fireflyApi, isTauriRuntime } from "./api/bridge";
 import { OverlayStudio } from "./components/OverlayStudio";
 import { PlaylistsPanel } from "./components/PlaylistsPanel";
 import { RoomAccountPanel } from "./components/RoomAccountPanel";
@@ -8,14 +18,24 @@ import { RulesPanel } from "./components/RulesPanel";
 import { SearchRequestPanel } from "./components/SearchRequestPanel";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { StageDashboard } from "./components/StageDashboard";
+import { applyEngineEvent } from "./utils/engineEvents";
 import { getAutoPlayMode, type EngineEvent, type StageSnapshot, type ToastNotice, type UpdateCheckResult } from "./types";
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<NavTab>("stage");
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
-  const [updateModal, setUpdateModal] = useState<UpdateCheckResult | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [fallbackUpdate, setFallbackUpdate] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const [videoSeekSignal, setVideoSeekSignal] = useState<{
     seq: number;
     trackId: string;
@@ -35,99 +55,20 @@ export const App: React.FC = () => {
 
     const unsub = fireflyApi.subscribeEvents((ev: EngineEvent) => {
       if (!mounted) return;
-      switch (ev.event) {
-        case "snapshot":
-          setSnapshot(ev.data);
-          break;
-        case "status_changed":
-          setSnapshot((prev) => (prev ? { ...prev, status: ev.data } : prev));
-          break;
-        case "now_playing_changed":
-          setSnapshot((prev) => (prev ? { ...prev, now_playing: ev.data } : prev));
-          break;
-        case "progress_tick":
-          setSnapshot((prev) => {
-            if (!prev || !prev.now_playing) return prev;
-            return {
-              ...prev,
-              now_playing: {
-                ...prev.now_playing,
-                position_secs: ev.data.position_secs,
-                position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
-                duration_secs: ev.data.duration_secs,
-                lyric_now: ev.data.lyric_now,
-                lyric_trans: ev.data.lyric_trans,
-                lyric_roma: ev.data.lyric_roma,
-              },
-            };
-          });
-          break;
-        case "queue_updated":
-          setSnapshot((prev) => (prev ? { ...prev, queue: ev.data } : prev));
-          break;
-        case "danmaku_received":
-          setSnapshot((prev) => {
-            if (!prev) return prev;
-            const next = [...prev.recent_danmaku, ev.data].slice(-100);
-            return { ...prev, recent_danmaku: next };
-          });
-          break;
-        case "room_status_changed":
-          setSnapshot((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  room_id: ev.data.room_id,
-                  room_state: ev.data.state,
-                  room_message: ev.data.message,
-                }
-              : prev,
-          );
-          break;
-        case "rooms_updated":
-          setSnapshot((prev) => (prev ? { ...prev, rooms: ev.data } : prev));
-          break;
-        case "config_updated":
-          setSnapshot((prev) => (prev ? { ...prev, config: ev.data } : prev));
-          break;
-        case "update_checked":
-          setSnapshot((prev) => (prev ? { ...prev, last_update_check: ev.data } : prev));
-          break;
-        case "video_seek":
-          setVideoSeekSignal((prev) => ({
-            seq: (prev?.seq ?? 0) + 1,
-            trackId: ev.data.track_id,
-            secs: ev.data.position_secs,
-          }));
-          setSnapshot((prev) =>
-            prev && prev.now_playing && prev.now_playing.item.id === ev.data.track_id
-              ? {
-                  ...prev,
-                  now_playing: {
-                    ...prev.now_playing,
-                    position_secs: ev.data.position_secs,
-                  },
-                }
-              : prev,
-          );
-          break;
-        case "video_playback_rate_changed":
-          setSnapshot((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  config: { ...prev.config, video_playback_rate: ev.data },
-                }
-              : prev,
-          );
-          break;
-        case "toast":
-          setToasts((prev) => [...prev.slice(-3), ev.data]);
-          window.setTimeout(() => {
-            setToasts((prev) => prev.filter((t) => t.id !== ev.data.id));
-          }, 4200);
-          break;
+      if (ev.event === "video_seek") {
+        setVideoSeekSignal((prev) => ({
+          seq: (prev?.seq ?? 0) + 1,
+          trackId: ev.data.track_id,
+          secs: ev.data.position_secs,
+        }));
+      } else if (ev.event === "toast") {
+        setToasts((prev) => [...prev.slice(-3), ev.data]);
+        window.setTimeout(() => {
+          setToasts((prev) => prev.filter((t) => t.id !== ev.data.id));
+        }, 4200);
+        return;
       }
+      setSnapshot((prev) => applyEngineEvent(prev, ev));
     });
 
     return () => {
@@ -164,7 +105,7 @@ export const App: React.FC = () => {
 
       if (e.code === "Space" && !e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        if (snap.now_playing) {
+        if (snap.now_playing && snap.status !== "error") {
           fireflyApi.togglePause();
         } else if (getAutoPlayMode(snap.config.diange) !== "manual_all") {
           fireflyApi.playNext();
@@ -187,15 +128,73 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  const pushLocalToast = (level: ToastNotice["level"], title: string, detail = "") => {
+    const notice: ToastNotice = {
+      id: `upd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      level,
+      title,
+      detail,
+      timestamp_ms: Date.now(),
+    };
+    setToasts((prev) => [...prev.slice(-3), notice]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== notice.id));
+    }, 4500);
+  };
+
   const handleCheckUpdate = async () => {
+    const currentUpd = snapshotRef.current?.last_update_check;
+    if (
+      currentUpd &&
+      (currentUpd.stage === "downloading" ||
+        currentUpd.stage === "verifying" ||
+        currentUpd.stage === "ready")
+    ) {
+      setUpdateModalOpen(true);
+      return;
+    }
     setCheckingUpdate(true);
     try {
       const res = await fireflyApi.checkForUpdates();
-      setUpdateModal(res);
+      setFallbackUpdate(res);
+      setUpdateModalOpen(true);
+    } catch (e) {
+      pushLocalToast("error", "检查更新失败", String(e));
     } finally {
       setCheckingUpdate(false);
     }
   };
+
+  const handleDownloadUpdate = async () => {
+    try {
+      const res = await fireflyApi.downloadUpdate();
+      setFallbackUpdate(res);
+    } catch (e) {
+      pushLocalToast("error", "下载更新失败", String(e));
+    }
+  };
+
+  const handleCancelUpdateDownload = async () => {
+    try {
+      await fireflyApi.cancelUpdateDownload();
+    } catch {
+      // ignore cancel race
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (installingUpdate) return;
+    setInstallingUpdate(true);
+    try {
+      await fireflyApi.installDownloadedUpdate();
+    } catch (e) {
+      setInstallingUpdate(false);
+      pushLocalToast("error", "启动安装程序失败", String(e));
+    }
+  };
+
+  const activeUpdate: UpdateCheckResult | null =
+    snapshot?.last_update_check ?? fallbackUpdate;
 
   if (!snapshot) {
     return (
@@ -248,10 +247,12 @@ export const App: React.FC = () => {
                 </button>
                 <button
                   onClick={() =>
-                    fireflyApi.updateConfig({
-                      ...snapshot.config,
-                      privilege_notice_acknowledged: true,
-                    })
+                    fireflyApi
+                      .updateConfig({
+                        ...snapshot.config,
+                        privilege_notice_acknowledged: true,
+                      })
+                      .catch(() => {})
                   }
                   className="rounded-lg border border-white/15 bg-white/10 px-3 py-1 text-[11px] text-slate-200 hover:bg-white/20"
                 >
@@ -308,60 +309,188 @@ export const App: React.FC = () => {
           </div>
         )}
 
-        {/* GitHub Release Update Modal */}
-        {updateModal && (
+        {/* Signed China-Mirror & GitHub Update Modal */}
+        {updateModalOpen && activeUpdate && (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-            <div className="glass-panel animate-toast-in w-full max-w-md rounded-3xl p-6">
+            <div className="glass-panel animate-toast-in w-full max-w-lg rounded-3xl p-6">
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-2.5">
-                  <div className="flex h-9 w-9 items-center justify-center rounded-2xl border border-amber-300/30 bg-amber-400/15 text-amber-300">
-                    <Sparkles className="h-4 w-4" />
+                  <div
+                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl border ${
+                      activeUpdate.stage === "ready"
+                        ? "border-emerald-300/35 bg-emerald-400/15 text-emerald-300"
+                        : "border-amber-300/30 bg-amber-400/15 text-amber-300"
+                    }`}
+                  >
+                    {activeUpdate.stage === "ready" ? (
+                      <CheckCircle2 className="h-4 w-4" />
+                    ) : (
+                      <Sparkles className="h-4 w-4" />
+                    )}
                   </div>
-                  <div>
-                    <h3 className="text-sm font-bold text-white">
-                      {updateModal.has_update ? "发现 FireflyStage 新版本" : "版本更新检查"}
-                    </h3>
-                    <p className="text-xs text-slate-400">{updateModal.status_message}</p>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-bold text-white">
+                        {activeUpdate.has_update
+                          ? activeUpdate.release_name || `发现新版本 v${activeUpdate.latest_version}`
+                          : "版本更新检查"}
+                      </h3>
+                      {activeUpdate.verified && activeUpdate.source === "china_mirror" && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/12 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                          <ShieldCheck className="h-3 w-3" /> 中国高速镜像 · Ed25519 已验签
+                        </span>
+                      )}
+                      {activeUpdate.source === "github" && (
+                        <span className="inline-flex items-center gap-1 rounded-full border border-slate-400/30 bg-white/5 px-2 py-0.5 text-[10px] text-slate-300">
+                          GitHub 备用源
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-400">{activeUpdate.status_message}</p>
                   </div>
                 </div>
                 <button
-                  onClick={() => setUpdateModal(null)}
+                  onClick={() => setUpdateModalOpen(false)}
                   className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                  title="关闭弹窗（下载将在后台继续）"
                 >
                   <X className="h-4 w-4" />
                 </button>
               </div>
 
-              {updateModal.release_notes && (
-                <div className="mt-4 max-h-52 overflow-y-auto rounded-2xl border border-white/10 bg-black/35 p-3 text-xs whitespace-pre-wrap text-slate-300">
-                  {updateModal.release_notes}
+              {activeUpdate.release_notes && (
+                <div className="mt-4 max-h-52 overflow-y-auto rounded-2xl border border-white/10 bg-black/35 p-3 text-xs leading-relaxed whitespace-pre-wrap text-slate-300">
+                  {activeUpdate.release_notes}
                 </div>
               )}
 
-              <div className="mt-5 flex items-center justify-end gap-2">
-                {updateModal.html_url && (
+              {/* Streaming download progress bar */}
+              {(activeUpdate.stage === "downloading" || activeUpdate.stage === "verifying") && (
+                <div className="mt-4 rounded-2xl border border-sky-400/25 bg-sky-950/35 p-3.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-sky-200">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      {activeUpdate.stage === "verifying"
+                        ? "正在校验 SHA-256 完整性..."
+                        : `正在高速下载 ${activeUpdate.installer_file_name ?? ""}`}
+                    </span>
+                    <span className="font-mono text-sky-300">
+                      {activeUpdate.stage === "verifying" ? "100%" : `${activeUpdate.percent ?? 0}%`}
+                    </span>
+                  </div>
+                  <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-white/10">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-sky-400 via-cyan-300 to-amber-300 transition-all duration-200"
+                      style={{
+                        width: `${activeUpdate.stage === "verifying" ? 100 : Math.max(2, activeUpdate.percent ?? 0)}%`,
+                      }}
+                    />
+                  </div>
+                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      {formatBytes(activeUpdate.downloaded_bytes)} /{" "}
+                      {formatBytes(activeUpdate.total_bytes || activeUpdate.installer_size)}
+                    </span>
+                    {activeUpdate.stage === "downloading" && (activeUpdate.speed_bytes_per_sec ?? 0) > 0 && (
+                      <span className="font-mono text-sky-300/90">
+                        {formatBytes(activeUpdate.speed_bytes_per_sec)}/s
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Ready-to-install banner */}
+              {activeUpdate.stage === "ready" && (
+                <div className="mt-4 rounded-2xl border border-emerald-400/30 bg-emerald-950/35 p-3 text-xs leading-relaxed text-emerald-100">
+                  <div className="font-semibold text-emerald-200">
+                    安装包已通过 SHA-256 完整性校验（{formatBytes(activeUpdate.installer_size)}）
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-emerald-200/80">
+                    直播中请勿立即重启，可先关闭此弹窗，下播后再点左下角按钮一键安装。你的歌单、规则、OBS 排版与账号登录态均会完整保留。
+                  </div>
+                </div>
+              )}
+
+              {/* Error banner */}
+              {activeUpdate.stage === "error" && activeUpdate.error && (
+                <div className="mt-4 rounded-2xl border border-rose-400/30 bg-rose-950/35 p-3 text-xs text-rose-200">
+                  {activeUpdate.error}
+                </div>
+              )}
+
+              <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
+                {activeUpdate.html_url && (
                   <button
-                    onClick={() => fireflyApi.openExternalUrl(updateModal.html_url!).catch(() => {})}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-200 hover:bg-white/10"
+                    onClick={() => fireflyApi.openExternalUrl(activeUpdate.html_url!).catch(() => {})}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-200 hover:bg-white/10"
                   >
                     <ExternalLink className="h-3.5 w-3.5" /> Release 页面
                   </button>
                 )}
-                {updateModal.has_update && updateModal.asset_download_url && (
+
+                {activeUpdate.has_update &&
+                  activeUpdate.asset_download_url &&
+                  activeUpdate.stage !== "downloading" &&
+                  activeUpdate.stage !== "verifying" &&
+                  activeUpdate.stage !== "ready" && (
+                    <button
+                      onClick={() =>
+                        fireflyApi.openExternalUrl(activeUpdate.asset_download_url!).catch(() => {})
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 py-2 text-xs text-slate-200 hover:bg-white/10"
+                    >
+                      <Download className="h-3.5 w-3.5" /> 浏览器下载
+                    </button>
+                  )}
+
+                {activeUpdate.stage === "downloading" && (
                   <button
-                    onClick={() =>
-                      fireflyApi.openExternalUrl(updateModal.asset_download_url!).catch(() => {})
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                    onClick={handleCancelUpdateDownload}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/30 bg-rose-500/15 px-3.5 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
                   >
-                    <Download className="h-3.5 w-3.5" /> 下载 Windows 安装包
+                    取消下载
                   </button>
                 )}
+
+                {activeUpdate.has_update &&
+                  activeUpdate.can_download &&
+                  (activeUpdate.stage === "available" || activeUpdate.stage === "error") && (
+                    <button
+                      onClick={handleDownloadUpdate}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      {activeUpdate.stage === "error"
+                        ? "重试高速下载"
+                        : `应用内高速下载${
+                            activeUpdate.installer_size
+                              ? ` (${formatBytes(activeUpdate.installer_size)})`
+                              : ""
+                          }`}
+                    </button>
+                  )}
+
+                {activeUpdate.stage === "ready" && isTauriRuntime() && (
+                  <button
+                    onClick={handleInstallUpdate}
+                    disabled={installingUpdate}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-emerald-300 disabled:opacity-60"
+                  >
+                    {installingUpdate ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    {installingUpdate ? "正在启动安装程序..." : "立即安装并退出"}
+                  </button>
+                )}
+
                 <button
-                  onClick={() => setUpdateModal(null)}
+                  onClick={() => setUpdateModalOpen(false)}
                   className="rounded-xl border border-white/10 bg-white/5 px-3.5 py-2 text-xs text-slate-300 hover:bg-white/10"
                 >
-                  关闭
+                  {activeUpdate.stage === "downloading" ? "后台下载" : "关闭"}
                 </button>
               </div>
             </div>

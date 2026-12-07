@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from "react";
 import { isTauriRuntime } from "../api/bridge";
 import { ScaledStageBox } from "./ScaledStageBox";
 import type {
+  ObsSourceParam,
   SpectrumColorMode,
   SpectrumFrame,
   SpectrumStyle,
@@ -9,7 +10,8 @@ import type {
 } from "../types";
 import type { CoverPalette } from "../utils/coverColor";
 
-function buildSpectrumWsUrl(serverPort = 29580): string {
+function buildSpectrumWsUrl(serverPort = 29580, source: ObsSourceParam = "auto"): string {
+  const qs = source && source !== "auto" ? `?source=${encodeURIComponent(source)}` : "?source=auto";
   // On Windows Tauri v2, window.location is `http://tauri.localhost/` (NOT the Axum server!).
   // Always route directly to the local FireflyStage server when inside Tauri or Vite dev.
   if (typeof window !== "undefined" && !isTauriRuntime()) {
@@ -21,10 +23,10 @@ function buildSpectrumWsUrl(serverPort = 29580): string {
       host === "tauri.localhost";
     if ((protocol === "http:" || protocol === "https:") && !isLocalDevOrTauri) {
       const wsProto = protocol === "https:" ? "wss:" : "ws:";
-      return `${wsProto}//${host}/ws/spectrum`;
+      return `${wsProto}//${host}/ws/spectrum${qs}`;
     }
   }
-  return `ws://127.0.0.1:${serverPort}/ws/spectrum`;
+  return `ws://127.0.0.1:${serverPort}/ws/spectrum${qs}`;
 }
 
 /**
@@ -33,6 +35,7 @@ function buildSpectrumWsUrl(serverPort = 29580): string {
 function useSpectrumStreamRef(
   enabled: boolean,
   serverPort = 29580,
+  source: ObsSourceParam = "auto",
   onFrameRef?: React.MutableRefObject<(() => void) | null>,
 ) {
   const frameRef = useRef<SpectrumFrame>({
@@ -47,6 +50,17 @@ function useSpectrumStreamRef(
   const connectedRef = useRef(false);
 
   useEffect(() => {
+    // Reset stale energy whenever source/port changes so frames never bleed across sources
+    frameRef.current = {
+      ts_ms: 0,
+      bands: new Array(32).fill(0),
+      rms: 0,
+      peak_l: 0,
+      peak_r: 0,
+      active: false,
+    };
+    lastRecvPerfRef.current = 0;
+
     if (!enabled) {
       connectedRef.current = false;
       return;
@@ -59,7 +73,7 @@ function useSpectrumStreamRef(
     const connect = () => {
       if (closed) return;
       try {
-        ws = new WebSocket(buildSpectrumWsUrl(serverPort));
+        ws = new WebSocket(buildSpectrumWsUrl(serverPort, source));
       } catch {
         retryTimer = window.setTimeout(connect, 1800);
         return;
@@ -99,12 +113,13 @@ function useSpectrumStreamRef(
       if (retryTimer) window.clearTimeout(retryTimer);
       if (ws) ws.close();
     };
-  }, [enabled, serverPort]);
+  }, [enabled, serverPort, source]);
 
   return { frameRef, lastRecvPerfRef, connectedRef };
 }
 
 function clamp(v: number, lo: number, hi: number): number {
+  if (!Number.isFinite(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
 }
 
@@ -158,6 +173,7 @@ export interface SpectrumStageProps {
   isPlaying: boolean;
   coverPalette?: CoverPalette | null;
   serverPort?: number;
+  stageSource?: ObsSourceParam;
   isLiveObs?: boolean;
   demoPreview?: boolean;
   surfaceClassName?: string;
@@ -168,6 +184,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
   isPlaying,
   coverPalette = null,
   serverPort = 29580,
+  stageSource = "auto",
   isLiveObs = false,
   demoPreview = false,
   surfaceClassName = "",
@@ -179,6 +196,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
   const { frameRef, lastRecvPerfRef } = useSpectrumStreamRef(
     isLiveObs || isPlaying || !demoPreview,
     serverPort,
+    stageSource,
     wakeRef,
   );
 
@@ -216,6 +234,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
     glow,
     isPlaying,
     demoPreview,
+    stageSource,
   });
   cfgRef.current = {
     style,
@@ -229,6 +248,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
     glow,
     isPlaying,
     demoPreview,
+    stageSource,
   };
 
   useEffect(() => {
@@ -270,7 +290,9 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
       const frame = frameRef.current;
       const lastPerf = lastRecvPerfRef.current;
       const isFresh = lastPerf > 0 && nowMs - lastPerf < 1800;
-      const hasBandEnergy = isFresh && (frame.active || frame.bands.some((v) => v > 1));
+      const allowLiveSource = c.stageSource === "wesing" ? c.isPlaying : true;
+      const hasBandEnergy =
+        allowLiveSource && isFresh && (frame.active || frame.bands.some((v) => v > 1));
 
       // Mirror mode maps the FULL 32-band spectrum onto `halfCount` mirrored slots (center = bass, outer = treble)
       const effectiveSlots =
@@ -340,8 +362,13 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
         const centerY = c.height / 2;
         const halfSpan = drawW / 2;
         const slotW = halfSpan / halfCount;
-        const barW = Math.max(3, slotW * 0.62);
+        const barW = Math.max(1.5, Math.min(slotW * 0.68, Math.max(1.5, slotW - 0.8)));
         const maxHalfH = drawH * 0.46;
+        // Hoist identical vertical gradient once per frame instead of allocating per bar
+        const sharedMirroredGrad =
+          c.colorMode === "rainbow"
+            ? null
+            : makeLinearGrad(centerX, centerY - maxHalfH, centerX, centerY + maxHalfH);
 
         for (let i = 0; i < halfCount; i++) {
           const val = smoothed[i];
@@ -354,7 +381,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
             const hue = (i / halfCount) * 260 + 20;
             fill = `hsl(${hue}, 92%, 64%)`;
           } else {
-            fill = makeLinearGrad(centerX, centerY - maxHalfH, centerX, centerY + maxHalfH);
+            fill = sharedMirroredGrad!;
           }
           ctx.fillStyle = fill;
 
@@ -383,8 +410,10 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
       } else if (c.style === "bars") {
         // Classic bottom-rising equalizer bars + falling peak caps
         const slotW = drawW / c.barCount;
-        const barW = Math.max(3, slotW * 0.64);
+        const barW = Math.max(1.5, Math.min(slotW * 0.72, Math.max(1.5, slotW - 0.8)));
         const baseY = c.height - padY;
+        const sharedBarsGrad =
+          c.colorMode === "rainbow" ? null : makeLinearGrad(0, baseY, 0, padY);
 
         for (let i = 0; i < c.barCount; i++) {
           const val = smoothed[i];
@@ -396,7 +425,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
             const hue = (i / c.barCount) * 300;
             ctx.fillStyle = `hsl(${hue}, 90%, 62%)`;
           } else {
-            ctx.fillStyle = makeLinearGrad(x, baseY, x, padY);
+            ctx.fillStyle = sharedBarsGrad!;
           }
 
           drawRoundedRect(ctx, x, baseY - h, barW, h, Math.min(barW / 2, 5));
@@ -459,21 +488,23 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
         const cx = c.width / 2;
         const cy = c.height / 2;
         const minDim = Math.min(c.width, c.height);
-        const baseR = minDim * 0.26 + smoothRms * minDim * 0.05;
-        const maxLen = minDim * 0.2;
+        const glowPad = c.glow ? 8 : 2;
+        const usableDim = Math.max(24, minDim - glowPad * 2);
+        const baseR = usableDim * 0.26 + smoothRms * usableDim * 0.05;
+        const maxLen = usableDim * 0.2;
 
         // Inner breathing ring
         ctx.beginPath();
-        ctx.arc(cx, cy, baseR - 2, 0, Math.PI * 2);
+        ctx.arc(cx, cy, Math.max(4, baseR - 2), 0, Math.PI * 2);
         ctx.strokeStyle = makeLinearGrad(cx - baseR, cy - baseR, cx + baseR, cy + baseR);
-        ctx.lineWidth = 2;
+        ctx.lineWidth = Math.min(2, Math.max(1, usableDim * 0.025));
         ctx.globalAlpha = 0.55 + smoothRms * 0.4;
         ctx.stroke();
         ctx.globalAlpha = 1;
 
         for (let i = 0; i < c.barCount; i++) {
           const angle = (i / c.barCount) * Math.PI * 2 - Math.PI / 2;
-          const len = Math.max(3, smoothed[i] * maxLen);
+          const len = Math.max(2, smoothed[i] * maxLen);
           const x0 = cx + Math.cos(angle) * baseR;
           const y0 = cy + Math.sin(angle) * baseR;
           const x1 = cx + Math.cos(angle) * (baseR + len);
@@ -484,7 +515,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
           } else {
             ctx.strokeStyle = i % 2 === 0 ? c.primaryColor : c.secondaryColor;
           }
-          ctx.lineWidth = Math.max(2.5, (baseR * 2 * Math.PI) / c.barCount * 0.52);
+          ctx.lineWidth = Math.min(6, Math.max(1.5, ((baseR * 2 * Math.PI) / c.barCount) * 0.52));
           ctx.lineCap = "round";
           ctx.beginPath();
           ctx.moveTo(x0, y0);
@@ -520,6 +551,7 @@ export const SpectrumStage: React.FC<SpectrumStageProps> = ({
   }, [
     isPlaying,
     demoPreview,
+    stageSource,
     style,
     width,
     height,
@@ -569,9 +601,14 @@ export const MiniSpectrumBars: React.FC<{
   isPlaying: boolean;
   isLiveObs: boolean;
   serverPort?: number;
-}> = ({ accent, isPlaying, isLiveObs, serverPort = 29580 }) => {
+  stageSource?: ObsSourceParam;
+}> = ({ accent, isPlaying, isLiveObs, serverPort = 29580, stageSource = "auto" }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const { frameRef, lastRecvPerfRef } = useSpectrumStreamRef(isLiveObs && isPlaying, serverPort);
+  const { frameRef, lastRecvPerfRef } = useSpectrumStreamRef(
+    isLiveObs && isPlaying,
+    serverPort,
+    stageSource,
+  );
 
   useEffect(() => {
     if (!isLiveObs || !isPlaying) return;

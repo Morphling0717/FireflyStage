@@ -43,6 +43,7 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
   const [authActionError, setAuthActionError] = useState<string | null>(null);
   const [qrSession, setQrSession] = useState<QrLoginSession | null>(null);
   const [qrStatusMsg, setQrStatusMsg] = useState<string>("");
+  const [startingQr, setStartingQr] = useState(false);
 
   const refreshAuth = async () => {
     try {
@@ -92,13 +93,20 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
   }, [qrSession]);
 
   const startQr = async (provider: string, channel?: string) => {
+    if (startingQr) return;
+    setStartingQr(true);
+    setAuthActionError(null);
     setQrStatusMsg("正在生成二维码...");
     try {
       const sess = await fireflyApi.qrLoginStart(provider, channel);
       setQrSession(sess);
       setQrStatusMsg("请使用手机 App 扫码确认登录");
     } catch (e) {
-      setQrStatusMsg(`获取二维码失败：${String(e)}`);
+      const msg = `获取二维码失败：${String(e)}`;
+      setQrStatusMsg(msg);
+      setAuthActionError(msg);
+    } finally {
+      setStartingQr(false);
     }
   };
 
@@ -501,8 +509,9 @@ export const RoomAccountPanel: React.FC<RoomAccountPanelProps> = ({ snapshot }) 
                         channels.map((ch) => (
                           <button
                             key={ch}
+                            disabled={startingQr}
                             onClick={() => startQr(st.provider, ch === "default" ? undefined : ch)}
-                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors ${
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
                               ch === "wechat"
                                 ? "border-emerald-400/35 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25"
                                 : ch === "qq"

@@ -9,9 +9,10 @@
 
 - **100% 原生 Rust 核心 Workspace**
   - `crates/firefly-miaosic`：原生 Rust 多音源库（**100% 9/9 对齐 `miaosic` 全平台**），支持 **网易云音乐**（WEAPI + YRC 逐字/粤语音译 + 扫码登录）、**QQ 音乐**（`zzb` 签名 + QRC 逐字/日语 `<ruby>` 振假名 + 双渠道扫码）、**酷狗音乐**（Android/Web 签名 + KRC 逐字双语/音译 + 扫码登录）、**酷狗伴奏**（`点伴奏` 唱见神器）、**酷我音乐**（纯 64 位 KuwoDES + MP3/FLAC 直链）、**咪咕音乐**（多品质 + 歌单）、**B站视频/音频**（`BV`/`av`/`b23.tv`/分 P/合集/收藏夹 + WBI + 扫码 + **音视频双流**）、**B站音频区 (`au`)** 与 **本地曲库**（`lofty` 自动读标签与内嵌/侧车歌词），内置后台异步跨源补词与 LCS 字级音译借用。
-  - `crates/firefly-audiocap`：零外部依赖原生 Rust **2048 点 FFT 实时音频频谱引擎**（Hann 窗 + 对数 32 频段 + EMA-AGC 视觉归一化 + 零订阅 0% CPU 休眠）。
+  - `crates/firefly-audiocap`：零外部依赖原生 Rust **2048 点 FFT 实时音频频谱引擎**（Hann 窗 + 对数 32 频段 + EMA-AGC 视觉归一化 + Win10 2004+ 进程树独占 WASAPI Loopback `--audio-helper` 与 Win32 Job Object 零孤儿隔离 + 零订阅 0% CPU 休眠）。
+  - `crates/firefly-capture`：纯 Rust Windows 只读外部播放器采集内核（全民K歌 PC 原生 PE32 导出表 + MSVC RTTI 双轨逐字歌词/音译与毫秒级 PCM 时钟采集；WinRT GSMTC 通用外部播放器识别、防回环过滤与真实发声进程 PID 映射）。
   - `crates/firefly-liveroom`：原生 Rust B站直播间弹幕长连客户端（多房直连 WSS + 官方 OpenBLive v2 + `Brotli/Zlib` 解压 + 断线重连 + 离线 9 身份模拟弹幕注入测试）。
-  - `crates/firefly-core`：强类型异步事件总线、纯 Rust 音频解码内核（`rodio + symphonia` + 可选外部 `mpv` IPC，内置 EBU R128 响度均衡与**余弦暂停柔和淡出**）、SQLite 队列与配置持久化、8 级点歌优先权 + SC 醒目留言插队、撤回点歌、OBS WS v5 一键加源与日志/备份恢复。
+  - `crates/firefly-core`：强类型异步事件总线、纯 Rust 音频解码内核（`rodio + symphonia` + 可选外部 `mpv` IPC，内置 EBU R128 响度均衡与**余弦暂停柔和淡出**）、对称式多源 `StageRouter` 与独创**「唱见自动避让」**、SQLite 队列与配置持久化、8 级点歌优先权 + SC 醒目留言插队、撤回点歌、OBS WS v5 一键加源与日志/备份恢复。
   - `crates/firefly-server`：Axum HTTP + WebSocket 服务、Drop-Oldest 独立 `/ws/spectrum` 高频通道、防盗链 Range 流媒体代理与带 SSRF 防护的 `/proxy/image` 封面代理。
 - **「点歌仅音频 / 点视频出画面」双模式自由切换 + 独立透明穿透桌面提词窗**
   - 观众发送 `点歌 夜曲` / `点w歌 ...` / `点q歌 ...` / `点b歌 BV...` 走点歌音频 + 60fps 逐字卡拉 OK 歌词；
@@ -28,7 +29,8 @@
 FireflyStage/
 ├── Cargo.toml                  # Rust Workspace 根配置
 ├── crates/
-│   ├── firefly-audiocap/       # 零依赖 2048 点 FFT 实时音频频谱引擎与 EMA-AGC
+│   ├── firefly-audiocap/       # 零依赖 2048 点 FFT 频谱引擎 + 进程树 WASAPI Loopback (--audio-helper)
+│   ├── firefly-capture/        # Windows 只读外源采集（全民K歌 PE/RTTI 逐字与 PCM 时钟 + WinRT GSMTC）
 │   ├── firefly-miaosic/        # 多音源库（全 9 源 + 5 维逐字歌词/振假名/音译 + 跨源补词）
 │   ├── firefly-liveroom/       # B站多直播间直连 WSS / OpenBLive v2 弹幕与 SC 客户端
 │   ├── firefly-core/           # 核心引擎（事件总线 / 暂停淡出播放内核 / SQLite / 8 级优先权 / OBS WS）
@@ -43,7 +45,7 @@ FireflyStage/
 
 ### 1. 运行 Rust 单元测试
 ```bash
-cargo test -p firefly-audiocap -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server
+cargo test -p firefly-audiocap -p firefly-capture -p firefly-miaosic -p firefly-liveroom -p firefly-core -p firefly-server
 ```
 
 ### 2. 启动前端与 Tauri v2 桌面端
@@ -74,6 +76,6 @@ pnpm tauri build
 
 ## 致谢与许可
 
-本项目架构设计与多音源抽象深受开源项目 [AynaLivePlayer](https://github.com/AynaLivePlayer/AynaLivePlayer) 与 [miaosic](https://github.com/AynaLivePlayer/miaosic)（MIT License）启发，核心功能以原生 Rust 完全重写并扩展。
+本项目架构设计与多音源抽象深受开源项目 [AynaLivePlayer](https://github.com/AynaLivePlayer/AynaLivePlayer) 与 [miaosic](https://github.com/AynaLivePlayer/miaosic)（MIT License）启发，外源采集与频谱视觉归一化思路致谢 [VTB-LINK/Metabox-Nexus-PlayerCap](https://github.com/VTB-LINK/Metabox-Nexus-PlayerCap)（MIT License），核心功能均以原生 Rust 完全重写并扩展。
 
 采用 [MIT License](./LICENSE) 开源。

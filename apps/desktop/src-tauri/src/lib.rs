@@ -18,12 +18,15 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Emitter, Manager};
 
 fn locate_overlay_dist_dir(app: &tauri::App) -> Option<PathBuf> {
-    // 1. Dev tree relative to cargo manifest (`apps/desktop/dist`)
-    let dev_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
-    if dev_dist.is_dir() {
-        return Some(dev_dist);
+    #[cfg(debug_assertions)]
+    {
+        // In debug dev builds, prefer live workspace `apps/desktop/dist` first
+        let dev_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+        if dev_dist.is_dir() {
+            return Some(dev_dist);
+        }
     }
-    // 2. Bundled resource dir (when packaged for Windows/macOS)
+    // In release builds, always prefer bundled resource dir over compile-time manifest path!
     if let Ok(res_dir) = app.path().resource_dir() {
         let bundled = res_dir.join("dist");
         if bundled.is_dir() {
@@ -33,16 +36,27 @@ fn locate_overlay_dist_dir(app: &tauri::App) -> Option<PathBuf> {
             return Some(res_dir);
         }
     }
+    #[cfg(not(debug_assertions))]
+    {
+        let dev_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+        if dev_dist.is_dir() {
+            return Some(dev_dist);
+        }
+    }
     None
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // If relaunched via `restart_as_admin --wait-pid <PID>`, wait for old instance to exit first
+    single_instance::wait_for_parent_exit_if_requested();
+
     // Enforce single running desktop instance (auto-restores existing tray window on duplicate launch)
-    let _single_instance = match single_instance::acquire_or_focus_existing() {
+    let single_instance_guard = match single_instance::acquire_or_focus_existing() {
         Some(guard) => guard,
         None => return,
     };
+    let single_instance_slot = std::sync::Mutex::new(Some(single_instance_guard));
 
     let logs_dir = FireflyEngine::default_data_dir().join("logs");
     let log_writer = DailyLogWriter::new(logs_dir, 7);
@@ -50,14 +64,15 @@ pub fn run() {
         .with_ansi(false)
         .with_writer(move || log_writer.make_guard())
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "firefly_core=info,firefly_server=info,firefly_liveroom=info,firefly_miaosic=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "firefly_core=info,firefly_server=info,firefly_liveroom=info,firefly_miaosic=info,firefly_capture=info,firefly_audiocap=info".into()
+            }),
         )
         .init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
-        .setup(|app| {
+        .setup(move |app| {
             let engine = tauri::async_runtime::block_on(async {
                 FireflyEngine::new(None).expect("failed to initialize FireflyEngine")
             });
@@ -66,8 +81,8 @@ pub fn run() {
             let dist_dir = locate_overlay_dist_dir(app);
             let server_engine = Arc::clone(&engine);
             let port = snap.config.server_port;
+            engine.set_runtime_port(port);
             let allow_lan = snap.config.allow_lan_remote;
-            let _ = std::fs::write(engine.data_dir().join("runtime_port"), port.to_string());
 
             tauri::async_runtime::spawn(async move {
                 firefly_server::spawn_server(server_engine, port, allow_lan, dist_dir);
@@ -196,12 +211,16 @@ pub fn run() {
                         });
                     }
                     "toggle_pause" => {
-                        let st = tray_engine.snapshot().status;
-                        if matches!(st, PlayerStatus::Idle | PlayerStatus::Error) {
-                            let eng = Arc::clone(&tray_engine);
-                            tauri::async_runtime::spawn(async move {
-                                let _ = eng.play_next().await;
-                            });
+                        let snap = tray_engine.snapshot();
+                        let is_manual = snap.config.diange.effective_auto_play_mode()
+                            == firefly_core::config::AutoPlayMode::ManualAll;
+                        if matches!(snap.status, PlayerStatus::Idle | PlayerStatus::Error) {
+                            if !is_manual {
+                                let eng = Arc::clone(&tray_engine);
+                                tauri::async_runtime::spawn(async move {
+                                    let _ = eng.play_next().await;
+                                });
+                            }
                         } else {
                             tray_engine.toggle_pause();
                         }
@@ -240,10 +259,12 @@ pub fn run() {
                 app.manage(smtc_ctrl);
             }
 
+            let taken_guard = single_instance_slot.lock().ok().and_then(|mut g| g.take());
             app.manage(AppState {
                 engine,
                 desktop_lyrics_click_through,
                 desktop_lyrics_lock,
+                single_instance: parking_lot::Mutex::new(taken_guard),
             });
             Ok(())
         })
@@ -293,6 +314,7 @@ pub fn run() {
             commands::add_blacklist,
             commands::remove_blacklist,
             commands::update_config,
+            commands::set_lyric_offset_ms,
             commands::connect_room,
             commands::disconnect_room,
             commands::connect_room_profile,
@@ -322,6 +344,9 @@ pub fn run() {
             commands::sync_netease_daily,
             commands::probe_mpv,
             commands::check_for_updates,
+            commands::download_update,
+            commands::cancel_update_download,
+            commands::install_downloaded_update,
             commands::set_manual_only_mode,
             commands::set_auto_play_mode,
             commands::play_queue_item,
@@ -339,6 +364,7 @@ pub fn run() {
             commands::toggle_desktop_lyrics,
             commands::set_desktop_lyrics_click_through,
             commands::get_desktop_lyrics_state,
+            commands::restart_as_admin,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FireflyStage desktop application")

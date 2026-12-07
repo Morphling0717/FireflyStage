@@ -13,6 +13,7 @@ import type {
   MpvProbeResult,
   ObsInjectResult,
   ObsProbeStatus,
+  ObsSourceParam,
   PlaybackMode,
   PlayOrderMode,
   ProviderAuthStatus,
@@ -147,6 +148,7 @@ export const fireflyApi = {
     host?: string,
     port?: number,
     password?: string,
+    source?: ObsSourceParam | null,
   ): Promise<ObsInjectResult> {
     if (isTauriRuntime()) {
       return invoke<ObsInjectResult>("inject_obs_sources", {
@@ -155,6 +157,7 @@ export const fireflyApi = {
         host: host ?? null,
         port: port ?? null,
         password: password ?? null,
+        source: source ?? null,
       });
     }
     return apiJson<ObsInjectResult>("/api/obs/inject", {
@@ -165,6 +168,7 @@ export const fireflyApi = {
         host: host ?? null,
         port: port ?? null,
         password: password ?? null,
+        source: source ?? null,
       }),
     });
   },
@@ -332,6 +336,14 @@ export const fireflyApi = {
     await apiJson("/api/config", {
       method: "POST",
       body: JSON.stringify(config),
+    });
+  },
+
+  async setLyricOffsetMs(offsetMs: number): Promise<void> {
+    if (isTauriRuntime()) return invoke("set_lyric_offset_ms", { offsetMs });
+    await apiJson("/api/config/lyric_offset", {
+      method: "POST",
+      body: JSON.stringify({ offset_ms: offsetMs }),
     });
   },
 
@@ -602,6 +614,28 @@ export const fireflyApi = {
     return apiJson<UpdateCheckResult>("/api/system/check_update");
   },
 
+  async downloadUpdate(): Promise<UpdateCheckResult> {
+    if (isTauriRuntime()) return invoke<UpdateCheckResult>("download_update");
+    return apiJson<UpdateCheckResult>("/api/system/download_update", {
+      method: "POST",
+    });
+  },
+
+  async cancelUpdateDownload(): Promise<boolean> {
+    if (isTauriRuntime()) return invoke<boolean>("cancel_update_download");
+    const data = await apiJson<{ cancelled: boolean }>("/api/system/cancel_update_download", {
+      method: "POST",
+    });
+    return Boolean(data.cancelled);
+  },
+
+  async installDownloadedUpdate(): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new Error("应用内安装仅支持桌面客户端，请使用浏览器下载安装包");
+    }
+    await invoke<void>("install_downloaded_update");
+  },
+
   async exportBackup(): Promise<FireflyBackupBundle> {
     if (isTauriRuntime()) return invoke<FireflyBackupBundle>("export_backup");
     return apiJson<FireflyBackupBundle>("/api/system/backup");
@@ -660,6 +694,13 @@ export const fireflyApi = {
       disposed = true;
       if (unlisten) unlisten();
     };
+  },
+
+  async restartAsAdmin(): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke("restart_as_admin");
+    }
+    throw new Error("管理员权限重启仅在桌面客户端中可用");
   },
 
   subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {

@@ -33,6 +33,8 @@ pub struct AppState {
     /// Serializes lazy creation/show/hide/click-through changes so rapid double-clicks
     /// can never race to create two `"desktop-lyrics"` windows simultaneously.
     pub desktop_lyrics_lock: Arc<parking_lot::Mutex<()>>,
+    /// Held for the process lifetime and released cleanly before `restart_as_admin` relaunches.
+    pub single_instance: parking_lot::Mutex<Option<crate::single_instance::SingleInstanceGuard>>,
 }
 
 pub fn current_desktop_lyrics_status(
@@ -236,10 +238,11 @@ pub async fn inject_obs_sources(
     host: Option<String>,
     port: Option<u16>,
     password: Option<String>,
+    source: Option<String>,
 ) -> Result<ObsInjectResult, String> {
     state
         .engine
-        .inject_obs_sources(scene_name, widgets, host, port, password)
+        .inject_obs_sources(scene_name, widgets, host, port, password, source)
         .await
         .map_err(|e| e.to_string())
 }
@@ -353,6 +356,14 @@ pub fn remove_blacklist(state: State<'_, AppState>, id: String) {
 #[tauri::command]
 pub fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<(), String> {
     state.engine.update_config(config).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_lyric_offset_ms(state: State<'_, AppState>, offset_ms: i32) -> Result<i32, String> {
+    state
+        .engine
+        .set_lyric_offset_ms(offset_ms)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -601,6 +612,101 @@ pub async fn check_for_updates(state: State<'_, AppState>) -> Result<UpdateCheck
 }
 
 #[tauri::command]
+pub async fn download_update(state: State<'_, AppState>) -> Result<UpdateCheckResult, String> {
+    state.engine.download_update().await
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, AppState>) -> bool {
+    state.engine.cancel_update_download()
+}
+
+/// Live-safe installer launcher: re-verifies SHA-256 on disk (TOCTOU guard), launches the verified
+/// NSIS installer with CWD set to the updates folder (never inheriting the install directory handle),
+/// cleanly tears down audio/OBS/danmaku & single-instance mutex, and exits FireflyStage.
+#[tauri::command]
+pub async fn install_downloaded_update(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let eng = Arc::clone(&state.engine);
+        let installer_path = tokio::task::spawn_blocking(move || {
+            eng.prepare_verified_installer_path()
+        })
+        .await
+        .map_err(|e| format!("校验安装包任务异常: {e}"))??;
+
+        let installer_dir = installer_path
+            .parent()
+            .ok_or_else(|| "无法解析安装包所在目录".to_string())?;
+
+        let verb: Vec<u16> = OsStr::new("runas")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = installer_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir: Vec<u16> = installer_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Release single-instance mutex before spawning the installer so the upgraded app can launch cleanly.
+        let prev_guard = state.single_instance.lock().take();
+        drop(prev_guard);
+
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                dir.as_ptr(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if ret <= 32 {
+            *state.single_instance.lock() = crate::single_instance::acquire_or_focus_existing();
+            return Err("启动安装程序失败或已取消管理员授权弹窗".into());
+        }
+
+        if let Some(w) = app.get_webview_window(DESKTOP_LYRICS_LABEL) {
+            let _ = w.destroy();
+        }
+        state.engine.prepare_shutdown();
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+        Err("应用内自动安装目前仅支持 Windows 平台".into())
+    }
+}
+
+#[tauri::command]
 pub fn set_manual_only_mode(state: State<'_, AppState>, enabled: bool) {
     state.engine.set_manual_only_mode(enabled);
 }
@@ -696,4 +802,74 @@ pub fn get_desktop_lyrics_state(
     state: State<'_, AppState>,
 ) -> DesktopLyricsStatus {
     current_desktop_lyrics_status(&app, &state.desktop_lyrics_click_through)
+}
+
+/// Defense-in-depth fallback command: relaunch FireflyStage elevated via Windows `ShellExecuteW("runas")`.
+#[tauri::command]
+pub fn restart_as_admin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+        let verb: Vec<u16> = OsStr::new("runas")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let file: Vec<u16> = exe
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let params_str = format!("--wait-pid {}", std::process::id());
+        let params: Vec<u16> = OsStr::new(&params_str)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Release our single-instance mutex BEFORE launching the elevated child; if the user
+        // cancels the UAC prompt, re-acquire cleanly without exiting.
+        let prev_guard = state.single_instance.lock().take();
+        drop(prev_guard);
+
+        let ret = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if ret <= 32 {
+            *state.single_instance.lock() = crate::single_instance::acquire_or_focus_existing();
+            return Err("未获得管理员权限或用户取消了 UAC 提权弹窗".into());
+        }
+        if let Some(w) = app.get_webview_window(DESKTOP_LYRICS_LABEL) {
+            let _ = w.destroy();
+        }
+        state.engine.prepare_shutdown();
+        app.exit(0);
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, state);
+        Err("管理员权限重启仅支持 Windows 平台".into())
+    }
 }
