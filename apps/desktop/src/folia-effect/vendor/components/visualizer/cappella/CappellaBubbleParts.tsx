@@ -109,16 +109,19 @@ export const AnimatedBubbleFrame: React.FC<{
                 } : {}),
             }}
             style={{
+                minWidth: targetSize ? targetSize.width : undefined,
                 width: targetSize ? targetSize.width : 'fit-content',
-                height: targetSize ? targetSize.height : 'auto',
+                minHeight: targetSize ? targetSize.height : undefined,
+                height: 'auto',
             }}
         >
             <div
                 className={className}
                 style={{
                     ...style,
-                    height: targetSize ? '100%' : 'auto',
-                    overflow: 'hidden',
+                    minHeight: targetSize ? targetSize.height : undefined,
+                    height: 'auto',
+                    overflow: 'visible',
                     whiteSpace: 'pre-wrap',
                     overflowWrap: 'anywhere',
                 }}

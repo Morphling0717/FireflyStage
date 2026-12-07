@@ -447,3 +447,22 @@
 4. **全量校验与实机 Computer-Use 闭环验收**：
    - `cargo test --workspace --exclude firefly-stage-desktop` **123/123 通过**、`cargo clippy` **0 错误 0 警告**、`tsc --noEmit` & `vite build` & `verify-effect-bundle-isolation.mjs` 全绿。
    - 完成 6 种主流比例全特效视觉矩阵验收与实机 Computer-Use 全功能闭环（主控台传输与 R128、B 站 BV 1080P 免歌词与倍速隔离、弹幕防搞事与 SC 插队、规则页失焦持久化、中国高速镜像 Ed25519 验签更新弹窗、独立悬浮提词窗、PixiJS 8 蓝闪蝶/52Hz 模组、PlayerCap v4 `8765`、以及 Spotify / QQ 音乐 / 酷狗 / 全民K歌与自动避让续播），正式封版 **`v0.5.0`**。
+
+
+### 五、v0.5.1 正式版：OBS 特效字幕真「所见即所得」全栈修复
+针对 `v0.5.0` 上线后实测暴露的工坊预览与 OBS 浏览器源四大割裂问题（字号比例差 2×~4.44×、少字/裁切、少特效/透明背景失活、双机跨端字体不一致），一次性完成从 Rust 后端到全量 18 套特效引擎的底层重写与真机对拍验收：
+1. **1:1 真实画布预览与全引擎字号基准统一**：
+   - `OverlayStudio` 特效工坊预览 iframe 不再按小卡片 CSS 视口排版，改为按目标真实像素（如 `2560×1600` / `1920×1080` / `1080×1920`）渲染后再通过 `transform: scale(...)` 等比微缩展示，同时通过 `postMessage` 下发 `previewVisualScale` 与 VRAM 安全分辨率限幅（OBS 侧单边上限 `3840px` 防 PixiJS 8 跨 `4096` 跳入 `8192×8192` 纹理池、预览侧按视口等比限幅 ≤ `2048px`）。
+   - 新增 `apps/desktop/src/folia-effect/utils/stageResScale.ts` 与动态根字号缩放（`document.documentElement.style.fontSize = 16 * clamp(min(w, h) / 1080, 0.5, 2.5)`），确保 `1080p` / `2560×1600` / `4K` / 竖屏下 DOM `rem`、`Pendolo`、四大 PixiJS 8 特效（`Sonnet` / `Tempera` / `Lumiere` / `Hanabi`）及角落歌曲卡在工坊预览与 OBS 中 **1:1 等比所见即所得**。
+   - 新增工坊预览三态底布切换（`透明棋盘` / `深色画面` / `亮色画面`）、`1:1 真实画布` 缩放徽章与 OBS `60fps` 提示；OBS WebSocket 一键同步时默认写入 `fps_custom: true, fps: 60` 与透明背景 CSS。
+2. **四大 PixiJS 8 特效与 `Pendolo` 时钟专项根治**：
+   - 补全 `Hanabi` 与 `Lumiere` 缺失的 `lyricsFontScale` 完整传递链路；修复 `pixiWebGLContext.ts` 死代码版本判断；通过 `createPixiSafeCanvasSource` 根治 PixiJS 8 `CanvasSource` 小数分辨率 `resize()` 清空画布导致的 `Hanabi` 贴纸/胶片/文字空白。
+   - 修复透明叠加模式下的混合模式失活与暗色遮罩伪影：`Pendolo` WebGL 预乘 alpha 保护 + 光晕切 `normal`、`Sonnet` 透明去黑 vignette 盒与色差字切 `normal`、`Tempera` 透明禁用反色背景、`Lumiere` 透明改软边径向对比垫层、`Hanabi` 烟花/环境/光字透明切 `normal`。
+   - 为 `Sonnet` / `Tempera` / `Pendolo` 等引擎打通 `fontRevision` 缓存失效联动，字体就绪后立即重算字宽并重排，消除右侧截字与文字裁切。
+3. **其余引擎少字、少特效与透明 OSR 全量对齐**：
+   - `fireflyEffectAdapter.ts` 重写普通 LRC 分词与逐字时间对账：杜绝吞掉空格/标点或尾部省略字符，为重叠合唱短句提供 `0.45s` 最小可读驻留时长；`Classic` / `Partita` 默认开启 `avoidOverlap`。
+   - 逐一修复 `Machi`（`lensPass` 透明天空光晕 alpha 保留 + 30fps 降级阈值放宽至 `46ms`）、`Diorama`（去除 `-10000px` 离屏阴影偏移 hack 与透明模式雾效黑块）、`Nebbia`（预乘 alpha 守恒 + 复杂繁体/生僻字骨架防断笔，实测「阿鲲」笔画 100% 完整）、`Tilt`（修复 `ctx.font` 非法尾置 `italic`）、`Cappella`（移除高度硬截断并加安全边距）、`Claddagh` / `Partita` / `Monet` / `Cadenza` / `Fume` 等分辨率缩放与裁切细节。
+4. **纯 Rust 系统字体服务与双机推流字体一致**：
+   - 新增 `crates/firefly-core/src/fonts.rs`（纯 Rust 解析 OpenType/TTF/TTC `name` 表，联合 Windows 注册表索引并白名单限定系统字体目录）与 `GET /api/fonts/aliases`、`GET /api/fonts/face` 只读跨域端点（支持双机局域网 OBS 通过 `@font-face` 自动拉取主播机选中字体，字体堆栈统一锁定确定性中文显式回退，不再依赖系统默认 `system-ui`）。
+5. **全量验证**：
+   - `cargo test --workspace --exclude firefly-stage-desktop` **125/125 通过**、`cargo clippy` **0 错误 0 警告**、`tsc --noEmit` & `vite build` & `verify-effect-bundle-isolation.mjs` 全绿；实机对 `2560×1600`、`1920×1080`、`1080×1920` 下的 `Pendolo` / `Sonnet` / `Tempera` / `Lumiere` / `Hanabi` / `Tilt` / `Cappella` / `Machi` / `Diorama` / `Nebbia` 及工坊三态底布完成逐屏截图对比验收，正式打包 **`v0.5.1`**。

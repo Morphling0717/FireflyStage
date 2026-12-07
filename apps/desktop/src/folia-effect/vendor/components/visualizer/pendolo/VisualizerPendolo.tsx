@@ -25,6 +25,7 @@ import PendoloRotatingLine, { type PendoloStandUp } from './PendoloRotatingLine'
 import { resolvePendoloWaveReach, usePendoloBeatFx } from './usePendoloBeatFx';
 import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import { smartBeatActive } from '../../../services/beatFx/beatEffects';
+import { getStageResScale } from '../../../../utils/stageResScale';
 
 const PENDOLO_SCROLL_IDLE_RESET_MS = 2500;
 /** Peak alpha of the beat halo's front, at full strength (additive). */
@@ -424,6 +425,9 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
     // 智能动感模式 (usePendoloBeatFx): the shockwave on the lyric lines and the shake. Off, every
     // MotionValue it returns stays 0. The wheel itself keeps to the lyrics; beats move the lower gears.
     const smartBeatEnabled = useVisualizerSettingsStore(state => smartBeatActive(state.smartBeat));
+    const effectTransparent = useVisualizerSettingsStore(state => state.effectTransparent);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const resScale = getStageResScale(viewportSize.width, viewportSize.height);
     const beatFx = usePendoloBeatFx(
         smartBeatEnabled,
         {
@@ -463,7 +467,7 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
                 return 0;
             }
             // Always pre-allocate space for the focal state to prevent overlapping when scaled up
-            const fontPx = Math.round(28 * lyricsFontScale);
+            const fontPx = Math.round(28 * lyricsFontScale * resScale);
             const mainHeight = buildPendoloTextLayout(
                 line.fullText,
                 `${fontWeight} ${fontPx}px ${fontFamily}`,
@@ -476,7 +480,7 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
                 mode: resolvedMode,
                 hidden: hideTranslationSubtitle,
                 focal: true,
-                subtitleFontScale: subtitleFontScale ?? 1,
+                subtitleFontScale: (subtitleFontScale ?? 1) * resScale,
             });
             const translationHeight = sumPendoloSubtitleTrackHeights(subtitleTracks, track => buildPendoloTextLayout(
                 track.text,
@@ -487,7 +491,7 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
 
             return (mainHeight + translationHeight) * pendoloTuning.activeScale;
         });
-    }, [availableTextWidth, fontFamily, fontWeight, hideTranslationSubtitle, lines, lyricsFontScale, pendoloTuning.activeScale, resolvedMode, subtitleFontFamily, subtitleFontScale, subtitleTheme, targetLineIndex, theme]);
+    }, [availableTextWidth, fontFamily, fontRevision, fontWeight, hideTranslationSubtitle, lines, lyricsFontScale, pendoloTuning.activeScale, resScale, resolvedMode, subtitleFontFamily, subtitleFontScale, subtitleTheme, targetLineIndex, theme]);
 
     // Calculate line items for wheel
     const lineItems = useMemo(() => {
@@ -605,7 +609,7 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
                             height: haloReach * 2,
                             zIndex: 0,
                             background: haloBackground,
-                            mixBlendMode: 'plus-lighter',
+                            mixBlendMode: effectTransparent ? 'normal' : 'plus-lighter',
                             willChange: 'transform',
                             x: beatFx.haloX,
                             y: beatFx.haloY,
@@ -694,12 +698,12 @@ const VisualizerPendolo: React.FC<VisualizerSharedProps> = (props) => {
                                 motionProfile,
                             );
                             const maxTextWidth = availableTextWidth / item.scale;
-                            const fontPx = Math.round((isFocal ? 28 : 22) * lyricsFontScale);
+                            const fontPx = Math.round((isFocal ? 28 : 22) * lyricsFontScale * resScale);
                             const subtitleTracks = resolvePendoloSubtitleTracks(item.line, {
                                 mode: resolvedMode,
                                 hidden: hideTranslationSubtitle,
                                 focal: isFocal,
-                                subtitleFontScale: subtitleFontScale ?? 1,
+                                subtitleFontScale: (subtitleFontScale ?? 1) * resScale,
                             });
 
                             return (

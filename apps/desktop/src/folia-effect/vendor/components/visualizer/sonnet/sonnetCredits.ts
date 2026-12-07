@@ -1,6 +1,7 @@
 import type { Theme } from '../../../types';
 import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../utils/fontStacks';
 import { clamp01, easeSonnetInOut } from './sonnetMotion';
+import { getStageResScale } from '../../../../utils/stageResScale';
 
 // src/components/visualizer/sonnet/sonnetCredits.ts
 // Builds and times the deterministic end-credits poster shown after the final lyric.
@@ -75,8 +76,9 @@ export const buildSonnetCreditsPoster = (
     const left = Math.max(38, width * 0.105);
     const right = Math.max(38, width * 0.09);
     const contentWidth = Math.max(220, width - left - right);
-    const titleSize = Math.max(42, Math.min(118, width * 0.088 * lyricsFontScale));
-    const detailSize = Math.max(13, Math.min(25, width * 0.018 * lyricsFontScale));
+    const resScale = getStageResScale(width, height);
+    const titleSize = Math.max(42 * resScale, Math.min(118 * resScale, width * 0.088 * lyricsFontScale));
+    const detailSize = Math.max(13 * resScale, Math.min(25 * resScale, width * 0.018 * lyricsFontScale));
     const accent = pixi.Color.shared.setValue(theme.accentColor).toNumber();
     const primary = pixi.Color.shared.setValue(theme.primaryColor).toNumber();
     const secondary = pixi.Color.shared.setValue(theme.secondaryColor).toNumber();

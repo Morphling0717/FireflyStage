@@ -5,6 +5,7 @@ import { segmentLyricWords } from '../../../../utils/lyrics/wordSegmentation';
 import { createRng } from '../hanabiRandom';
 import type { Line } from '../../../../types';
 import { resolveThemeFontStack, resolveThemeFontWeight } from '../../../../utils/fontStacks';
+import { useVisualizerSettingsStore } from '../../../../stores/useVisualizerSettingsStore';
 import { hanabiBackdropOf, resolveHanabiGlyphColors } from '../color';
 import type { CreateHanabiText, GlyphAnchor, HanabiTextOptions, HanabiTextView } from '../types';
 import {
@@ -243,6 +244,8 @@ export const buildHanabiText = (options: HanabiTextOptions, deps: HanabiTextDeps
         return sprite;
     };
     const slideDistance = (Math.max(options.regionWidth, options.regionHeight) * 0.8) / Math.max(1, placement.fontPx) + 3;
+    const isTransparentStage = useVisualizerSettingsStore.getState().effectTransparent;
+    const additiveBlendMode = isTransparentStage ? 'normal' : 'add';
     const rigs: Rig[] = visibleIndices.map((index, ordinal) => {
         const glyph = glyphs[index]!;
         const entry = atlas.entry(glyph.char);
@@ -305,7 +308,7 @@ export const buildHanabiText = (options: HanabiTextOptions, deps: HanabiTextDeps
         if (rig.outline) rig.outline.tint = outlineTint;
         if (rig.halo) {
             rig.halo.tint = palette.glow;
-            rig.halo.blendMode = 'add';
+            rig.halo.blendMode = additiveBlendMode;
         }
         rig.main.tint = tint;
         return rig;
@@ -447,8 +450,8 @@ export const buildHanabiText = (options: HanabiTextOptions, deps: HanabiTextDeps
         rig.fxA.anchor.set(0.5);
         rig.fxB.anchor.set(0.5);
         if (mode === 'rgb') {
-            rig.fxA.blendMode = 'add';
-            rig.fxB.blendMode = 'add';
+            rig.fxA.blendMode = additiveBlendMode;
+            rig.fxB.blendMode = additiveBlendMode;
             rig.fxA.tint = 0xff2850;
             rig.fxB.tint = 0x20e8ff;
         } else {

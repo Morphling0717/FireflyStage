@@ -86,6 +86,7 @@ fn is_allowed_cors_origin(origin: &HeaderValue, req: &axum::http::request::Parts
     let path = req.uri.path();
     if path.starts_with("/proxy/")
         || path.starts_with("/api/capture/cover/")
+        || path.starts_with("/api/fonts/")
         || path.starts_with("/effects/")
         || path == "/overlay.html"
         || path == "/overlay"
@@ -316,6 +317,8 @@ pub fn build_router_with_playercap(
             post(api_cancel_update_download),
         )
         .route("/api/system/fonts", get(api_system_fonts))
+        .route("/api/fonts/aliases", get(api_font_aliases))
+        .route("/api/fonts/face", get(api_font_face))
         .route("/api/system/backup", get(api_export_backup))
         .route("/api/system/restore", post(api_import_backup))
         .route("/api/system/focus_window", post(api_focus_window))
@@ -1187,6 +1190,62 @@ async fn api_cancel_update_download(
 
 async fn api_system_fonts(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
     Json(engine.list_system_fonts())
+}
+
+#[derive(Deserialize)]
+struct FontFamilyQuery {
+    family: String,
+}
+
+async fn api_font_aliases(Query(q): Query<FontFamilyQuery>) -> impl IntoResponse {
+    let family = q.family;
+    let info = tokio::task::spawn_blocking(move || firefly_core::fonts::resolve_font_info(&family))
+        .await
+        .unwrap_or_else(|_| firefly_core::fonts::FontResolutionInfo {
+            family: String::new(),
+            aliases: Vec::new(),
+            has_file: false,
+        });
+    (
+        StatusCode::OK,
+        [(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"))],
+        Json(info),
+    )
+}
+
+async fn api_font_face(Query(q): Query<FontFamilyQuery>) -> impl IntoResponse {
+    let family = q.family;
+    let resolved =
+        tokio::task::spawn_blocking(move || firefly_core::fonts::resolve_system_font_file(&family))
+            .await
+            .ok()
+            .flatten();
+    let Some(font) = resolved else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(bytes) = tokio::fs::read(&font.path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static(font.content_type)),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=86400"),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2521,6 +2580,100 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("application/json; charset=utf-8")
         );
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn font_endpoints_enforce_whitelist_and_serve_cors_safe_faces() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "firefly-font-http-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let engine = FireflyEngine::new_without_capture(Some(tmp_dir.clone())).unwrap();
+        let app = build_router(engine, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Path-traversal and missing fonts MUST return 404
+        for bad in ["../../Windows/win.ini", "C:\\Windows\\win.ini", "", "NoSuchFont_XYZ_999"] {
+            let res = http
+                .get(format!("{base}/api/fonts/face"))
+                .query(&[("family", bad)])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "invalid font query {bad:?} must return 404"
+            );
+        }
+
+        // 2. Aliases endpoint returns valid JSON with UTF-8 charset and LAN CORS support
+        let alias_resp = http
+            .get(format!("{base}/api/fonts/aliases"))
+            .query(&[("family", "微软雅黑")])
+            .header("Origin", "http://192.168.1.50:29580")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(alias_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            alias_resp
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("http://192.168.1.50:29580")
+        );
+        let alias_json: serde_json::Value = alias_resp.json().await.unwrap();
+        assert_eq!(alias_json["family"], "微软雅黑");
+
+        // 3. On Windows, standard TrueType Arial must be served with font/ttf + ACAO: * + nosniff
+        #[cfg(windows)]
+        {
+            let face_resp = http
+                .get(format!("{base}/api/fonts/face"))
+                .query(&[("family", "Arial")])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(face_resp.status(), reqwest::StatusCode::OK);
+            assert_eq!(
+                face_resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok()),
+                Some("font/ttf")
+            );
+            assert_eq!(
+                face_resp
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+            assert_eq!(
+                face_resp
+                    .headers()
+                    .get("x-content-type-options")
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            let bytes = face_resp.bytes().await.unwrap();
+            assert!(bytes.len() > 10_000, "Arial TTF payload should be non-trivial");
+        }
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

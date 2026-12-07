@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { clearCache as clearPretextCache, setLocale as setPretextLocale } from "@chenglou/pretext";
 import {
   DEFAULT_EFFECT_WIDGET,
   resolveEffectWidget,
@@ -60,6 +61,9 @@ import {
   resetFireflyBeatTrack,
 } from "./vendor/services/beatFx/beatFxLive";
 import { useVisualizerSettingsStore } from "./vendor/stores/useVisualizerSettingsStore";
+import { resolveThemeFontStack } from "./vendor/utils/fontStacks";
+import { setPreviewBackingScale } from "./vendor/utils/lyricRenderQuality";
+import { createSeededRandom, getStageResScale } from "./utils/stageResScale";
 import {
   buildCustomEffectTheme,
   EFFECT_PREVIEW_DEMO_DURATION,
@@ -181,18 +185,64 @@ function expand32BandsTo128(bands: number[] | undefined, target: Uint8Array<Arra
   }
 }
 
+const DEFAULT_COVER_PALETTE = ["#f5b95f", "#38bdf8", "#a78bfa", "#f472b6", "#0f172a"];
+
 export const EffectStageApp: React.FC = () => {
   const query = useMemo(() => parseQueryParams(), []);
   const [snapshot, setSnapshot] = useState<StageSnapshot | null>(null);
   const [previewOverride, setPreviewOverride] = useState<EffectWidgetConfig | null>(null);
   const [previewOffsetMsOverride, setPreviewOffsetMsOverride] = useState<number | null>(null);
+  const [previewVisualScale, setPreviewVisualScale] = useState<number>(query.preview ? 0.35 : 1);
   const [previewDemoFlag, setPreviewDemoFlag] = useState<boolean>(query.forceDemo);
   const [modSyncNonce, setModSyncNonce] = useState<number>(0);
   const [currentLineIndex, setCurrentLineIndex] = useState<number>(-1);
+  const [resolvedFontMeta, setResolvedFontMeta] = useState<{
+    requested: string;
+    primary: string | null;
+    fallbacks: string[];
+  }>({ requested: "", primary: null, fallbacks: [] });
   const [builtinDualTheme, setBuiltinDualTheme] = useState<DualTheme>(() =>
-    generateBuiltinDualTheme(),
+    generateBuiltinDualTheme({
+      coverColors: DEFAULT_COVER_PALETTE,
+      random: createSeededRandom("firefly-init-palette"),
+    }),
   );
   const modsHost = useFoliumModHost(modSyncNonce);
+
+  // Pin Pretext locale & synchronize 1080p-baseline root `html` font-size so all `rem` modes
+  // (Classic, Partita, Tilt, Still, Monet, SubtitleOverlay, HarmonyOverlay, corner card) keep
+  // identical visual text proportions across 720p, 1080p, 2560x1600, and 4K in both Preview & OBS.
+  useEffect(() => {
+    setPretextLocale("zh-CN");
+    const syncRootScale = () => {
+      const w = Math.max(1, window.innerWidth || 1920);
+      const h = Math.max(1, window.innerHeight || 1080);
+      const resScale = getStageResScale(w, h);
+      document.documentElement.style.fontSize = `${(16 * resScale).toFixed(4)}px`;
+      document.documentElement.style.setProperty("--ff-res-scale", resScale.toFixed(4));
+    };
+    syncRootScale();
+    window.addEventListener("resize", syncRootScale);
+    return () => {
+      window.removeEventListener("resize", syncRootScale);
+      document.documentElement.style.fontSize = "";
+      document.documentElement.style.removeProperty("--ff-res-scale");
+    };
+  }, []);
+
+  // Synchronize lightweight preview backing scale (keeps 100% identical true-resolution CSS layout
+  // inside Studio preview iframe while capping backing Canvas/WebGL VRAM usage).
+  useEffect(() => {
+    const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const backing = query.preview ? Math.max(0.25, Math.min(1, previewVisualScale * dpr)) : 1;
+    setPreviewBackingScale(backing);
+    useVisualizerSettingsStore.setState({ previewBackingScale: backing });
+    return () => {
+      if (query.preview) {
+        setPreviewBackingScale(1);
+      }
+    };
+  }, [query.preview, previewVisualScale]);
 
   // Report registered Folium visualizer mods + setting schemas back to OverlayStudio preview host
   useEffect(() => {
@@ -227,6 +277,7 @@ export const EffectStageApp: React.FC = () => {
         config?: EffectWidgetConfig;
         useDemo?: boolean;
         lyricOffsetMs?: number;
+        previewVisualScale?: number;
       } | null;
       if (!data) return;
       if (data.type === "firefly-effect-mods-sync") {
@@ -239,6 +290,13 @@ export const EffectStageApp: React.FC = () => {
       if (typeof data.useDemo === "boolean") setPreviewDemoFlag(data.useDemo);
       if (typeof data.lyricOffsetMs === "number" && Number.isFinite(data.lyricOffsetMs)) {
         setPreviewOffsetMsOverride(data.lyricOffsetMs);
+      }
+      if (
+        typeof data.previewVisualScale === "number" &&
+        Number.isFinite(data.previewVisualScale) &&
+        data.previewVisualScale > 0
+      ) {
+        setPreviewVisualScale(data.previewVisualScale);
       }
     };
     window.addEventListener("message", onMessage);
@@ -452,31 +510,134 @@ export const EffectStageApp: React.FC = () => {
     resetFireflyBeatTrack(trackKey);
   }, [trackKey]);
 
-  // Cover-derived 5-color palette via SSRF-guarded `/proxy/image`
+  // Cover-derived 5-color palette via SSRF-guarded `/proxy/image` with deterministic PRNG
+  // so Studio preview and OBS CEF always render the exact same colors for the same song.
   useEffect(() => {
     if (effectCfg.color_mode === "custom") return;
     let cancelled = false;
-    if (!coverUrl) {
+    const applySeeded = (colors: string[]) => {
+      const seedStr = `${trackKey ?? "idle"}|${colors.join(",")}`;
       setBuiltinDualTheme(
         generateBuiltinDualTheme({
-          coverColors: ["#f5b95f", "#38bdf8", "#a78bfa", "#f472b6", "#0f172a"],
+          coverColors: colors,
+          random: createSeededRandom(seedStr),
         }),
       );
+    };
+    if (!coverUrl) {
+      applySeeded(DEFAULT_COVER_PALETTE);
       return;
     }
     void extractColors(coverUrl, 5)
       .then((colors) => {
         if (!cancelled) {
-          setBuiltinDualTheme(generateBuiltinDualTheme({ coverColors: colors }));
+          applySeeded(colors.length > 0 ? colors : DEFAULT_COVER_PALETTE);
         }
       })
       .catch(() => {
-        if (!cancelled) setBuiltinDualTheme(generateBuiltinDualTheme());
+        if (!cancelled) applySeeded(DEFAULT_COVER_PALETTE);
       });
     return () => {
       cancelled = true;
     };
-  }, [coverUrl, effectCfg.color_mode]);
+  }, [coverUrl, trackKey, effectCfg.color_mode]);
+
+  // Serve custom host system font via `/api/fonts/face` (plus DirectWrite aliases via `/api/fonts/aliases`)
+  // and flush Pretext + Canvas/Pixi/Three text caches once the font face is loaded.
+  useEffect(() => {
+    const family = (effectCfg.font_family || "").trim();
+    const STYLE_ID = "firefly-custom-font-face";
+    let cancelled = false;
+
+    const flushFontCaches = () => {
+      if (cancelled) return;
+      clearPretextCache();
+      useVisualizerSettingsStore.setState((s) => ({ fontRevision: s.fontRevision + 1 }));
+    };
+
+    if (!family) {
+      document.getElementById(STYLE_ID)?.remove();
+      setResolvedFontMeta({ requested: "", primary: null, fallbacks: [] });
+      if (typeof document !== "undefined" && document.fonts?.ready) {
+        void document.fonts.ready.then(flushFontCaches);
+      } else {
+        flushFontCaches();
+      }
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    void (async () => {
+      let aliases: string[] = [];
+      let hasFile = false;
+      try {
+        const res = await fetch(`/api/fonts/aliases?family=${encodeURIComponent(family)}`, {
+          cache: "no-store",
+        });
+        if (res.ok) {
+          const info = (await res.json()) as { aliases?: string[]; has_file?: boolean };
+          if (Array.isArray(info.aliases)) aliases = info.aliases.filter(Boolean);
+          hasFile = Boolean(info.has_file);
+        }
+      } catch {
+        // Fallback gracefully to direct local font name
+      }
+      if (cancelled) return;
+
+      const existing = document.getElementById(STYLE_ID);
+      if (hasFile) {
+        const faceUrl = `/api/fonts/face?family=${encodeURIComponent(family)}`;
+        const css = `@font-face {\n  font-family: "__FireflyCustomFont__";\n  src: url("${faceUrl}");\n  font-weight: 100 900;\n  font-style: normal;\n  font-display: swap;\n}`;
+        let styleEl = existing as HTMLStyleElement | null;
+        if (!styleEl) {
+          styleEl = document.createElement("style");
+          styleEl.id = STYLE_ID;
+          document.head.appendChild(styleEl);
+        }
+        if (styleEl.textContent !== css) {
+          styleEl.textContent = css;
+        }
+        setResolvedFontMeta({
+          requested: family,
+          primary: "__FireflyCustomFont__",
+          fallbacks: [family, ...aliases],
+        });
+        try {
+          await document.fonts.load(
+            `${effectCfg.font_weight || 600} 32px "__FireflyCustomFont__"`,
+            "萤幕歌词Lyrics",
+          );
+        } catch {
+          // ignore transient font load failure
+        }
+      } else {
+        existing?.remove();
+        setResolvedFontMeta({
+          requested: family,
+          primary: family,
+          fallbacks: aliases,
+        });
+        try {
+          await document.fonts.load(
+            `${effectCfg.font_weight || 600} 32px "${family.replace(/["\\]/g, "\\$&")}"`,
+            "萤幕歌词Lyrics",
+          );
+        } catch {
+          // ignore
+        }
+      }
+      if (cancelled) return;
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      flushFontCaches();
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [effectCfg.font_family, effectCfg.font_weight]);
 
   // High-precision, jitter-damped, monotonic 60fps lyric clock matching `LyricStage.tsx`:
   // - Clamps transport age to `0..500ms` (prevents Dual-PC clock skew jumps & stale-anchor snaps)
@@ -798,19 +959,25 @@ export const EffectStageApp: React.FC = () => {
     return effectCfg.is_daylight ? builtinDualTheme.light : builtinDualTheme.dark;
   }, [effectCfg, builtinDualTheme]);
 
-  const { visualizerTheme, visualizerSubtitleTheme } = useMemo(
-    () =>
-      buildVisualizerTheme({
-        appStyle: {},
-        theme: baseTheme,
-        lyricsFontStyle: baseTheme.fontStyle,
-        lyricsFontWeight: effectCfg.font_weight,
-        lyricsCustomFontFamily: effectCfg.font_family || null,
-        subtitleFontInheritsLyrics: true,
-        visualizerMode: effectCfg.mode as VisualizerMode,
-      }),
-    [baseTheme, effectCfg.font_family, effectCfg.font_weight, effectCfg.mode],
-  );
+  const { visualizerTheme, visualizerSubtitleTheme } = useMemo(() => {
+    const requested = (effectCfg.font_family || "").trim();
+    const matchedMeta = resolvedFontMeta.requested === requested;
+    const primaryFont = matchedMeta ? resolvedFontMeta.primary : requested || null;
+    const fallbackFonts =
+      matchedMeta && resolvedFontMeta.fallbacks.length > 0
+        ? resolvedFontMeta.fallbacks
+        : undefined;
+    return buildVisualizerTheme({
+      appStyle: {},
+      theme: baseTheme,
+      lyricsFontStyle: baseTheme.fontStyle,
+      lyricsFontWeight: effectCfg.font_weight,
+      lyricsCustomFontFamily: primaryFont,
+      lyricsFontFallbackFamilies: fallbackFonts,
+      subtitleFontInheritsLyrics: true,
+      visualizerMode: effectCfg.mode as VisualizerMode,
+    });
+  }, [baseTheme, effectCfg.font_family, effectCfg.font_weight, effectCfg.mode, resolvedFontMeta]);
 
   const backgroundConfig: VisualizerBackgroundConfig = useMemo(
     () => ({
@@ -956,8 +1123,9 @@ export const EffectStageApp: React.FC = () => {
       )}
       {!isIdleHidden && effectCfg.show_now_playing_card && songTitle && (
         <div
-          className="pointer-events-none absolute left-5 top-5 z-30 flex max-w-[min(86%,380px)] items-center gap-3 rounded-2xl border px-3.5 py-2.5 backdrop-blur-md"
+          className="pointer-events-none absolute left-5 top-5 z-30 flex max-w-[min(86%,24rem)] items-center gap-3 rounded-2xl border px-3.5 py-2.5 backdrop-blur-md"
           style={{
+            fontFamily: resolveThemeFontStack(visualizerTheme),
             borderColor: `${visualizerTheme.accentColor}40`,
             backgroundColor: effectCfg.is_daylight
               ? "rgba(255,255,255,0.78)"

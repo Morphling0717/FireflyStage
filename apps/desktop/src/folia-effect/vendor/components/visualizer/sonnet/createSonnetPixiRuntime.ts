@@ -1,6 +1,7 @@
 import type { MotionValue } from 'framer-motion';
 import type { AudioBands, LyricAntialias, LyricRenderScale, SonnetTuning, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
+import { clampBackingResolution } from '../../../../utils/stageResScale';
 import type { SonnetProgram } from './types';
 import { findSonnetParagraphIndexAtTime } from './sonnetProgram';
 import { buildSonnetScene, type SceneView } from './sonnetSceneBuilder';
@@ -113,7 +114,11 @@ const resolveSonnetRenderResolution = (
     height: number,
     tuning: SonnetTuning,
     renderScale: LyricRenderScale,
-) => snapResolutionToTexturePool(width, height, resolveLyricPixelRatio(tuning.textureResolution, renderScale));
+) => snapResolutionToTexturePool(
+    width,
+    height,
+    clampBackingResolution(width, height, resolveLyricPixelRatio(tuning.textureResolution, renderScale), 3840),
+);
 
 /** 两份 tuning 除了 render 一项之外全都一样（其余字段都是原始值）。 */
 const onlyRenderChanged = (previous: SonnetTuning, next: SonnetTuning) => (

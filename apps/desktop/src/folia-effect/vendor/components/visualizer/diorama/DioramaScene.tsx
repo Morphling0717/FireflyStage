@@ -41,6 +41,7 @@ import { DioramaActiveUnitPlanes } from './DioramaActiveUnitPlanes';
 import { resolveDioramaLyricHop } from './dioramaBeatRipples';
 import { getBeatFxFiredCounts, isBeatFxReady } from '../../../services/beatFx/beatFxLive';
 import { beatImpact, downbeatImpact } from '../../../stores/motionSignals';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 
 // src/components/visualizer/diorama/DioramaScene.tsx
 // Renders the lyric corridor along the winding path. Each nearby lyric line is staged on its path
@@ -399,13 +400,21 @@ const DioramaScene: React.FC<DioramaSceneProps> = ({
     // faded and the far end of the mote field showed up as a clump. Setting it on the scene directly keeps
     // it correct no matter how this component's JSX is later nested.
     const scene = useThree((state) => state.scene);
+    const effectTransparent = useVisualizerSettingsStore((s) => s.effectTransparent);
+    const fontRevision = useVisualizerSettingsStore((s) => s.fontRevision);
+    useEffect(() => {
+        if (fontRevision > 0) {
+            lineRasters.disposeAll();
+            bumpNeighborTick((v) => v + 1);
+        }
+    }, [fontRevision, lineRasters]);
     useEffect(() => {
         const previous = scene.fog;
-        scene.fog = new THREE.Fog(colorTargets.bg.getHex(), FOG_NEAR, FOG_FAR);
+        scene.fog = effectTransparent ? null : new THREE.Fog(colorTargets.bg.getHex(), FOG_NEAR, FOG_FAR);
         return () => { scene.fog = previous; };
         // colorTargets.bg is only the initial colour here; useFrame keeps it damped from then on.
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [scene]);
+    }, [scene, effectTransparent]);
 
     useFrame((frameState, delta) => {
         // Damped theme colours chase the targets, then everything colour-bearing copies from them -

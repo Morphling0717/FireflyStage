@@ -1,6 +1,7 @@
 import type { MotionValue } from 'framer-motion';
 import type { LyricRenderScale, TemperaTuning, Theme } from '../../../types';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
+import { clampBackingResolution } from '../../../../utils/stageResScale';
 import {
     destroyPixiDisplayTree,
     setPixiDisplayTreeVisibility,
@@ -110,7 +111,11 @@ const resolveTemperaRenderResolution = (
     height: number,
     tuning: TemperaTuning,
     renderScale: LyricRenderScale,
-) => snapResolutionToTexturePool(width, height, resolveLyricPixelRatio(tuning.textureResolution, renderScale));
+) => snapResolutionToTexturePool(
+    width,
+    height,
+    clampBackingResolution(width, height, resolveLyricPixelRatio(tuning.textureResolution, renderScale), 3840),
+);
 
 /** The incoming scene and poster, built a frame before the cut needs them. */
 interface TemperaStagedSong {

@@ -71,22 +71,22 @@ const makeTexture = (canvas: HTMLCanvasElement): THREE.CanvasTexture => {
 // (~0.2 alpha, then multiplied by the runtime opacity). So here the glyph is drawn OFF-canvas with a
 // large shadow offset - only its blurred shadow lands on the texture, at full source alpha - giving a
 // strong, crisp-fill-free halo that spreads purely outward from the strokes.
+// In-bounds multi-pass halo rasterization (avoids off-canvas -10000px draw calls that Chromium/OBS CEF Skia may cull).
 const drawGlowGlyph = (ctx: CanvasRenderingContext2D, text: string, x: number, y: number, blur: number) => {
-    const OFFSCREEN = 10000;
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
-    ctx.fillStyle = '#ffffff';
-    const haloPass = (passBlur: number, alpha: number) => {
-        ctx.shadowColor = `rgba(255,255,255,${alpha})`;
+    const haloPass = (passBlur: number, shadowAlpha: number, coreAlpha: number) => {
+        ctx.fillStyle = `rgba(255,255,255,${coreAlpha})`;
+        ctx.shadowColor = `rgba(255,255,255,${shadowAlpha})`;
         ctx.shadowBlur = passBlur;
-        ctx.shadowOffsetX = OFFSCREEN;
+        ctx.shadowOffsetX = 0;
         ctx.shadowOffsetY = 0;
-        ctx.fillText(text, x - OFFSCREEN, y);
+        ctx.fillText(text, x, y);
     };
-    haloPass(blur, 0.95);
-    haloPass(blur, 0.85);
-    haloPass(blur * 2, 0.55);
-    haloPass(blur * 2.9, 0.3);
+    haloPass(blur, 0.95, 0.28);
+    haloPass(blur, 0.85, 0.22);
+    haloPass(blur * 2, 0.55, 0.14);
+    haloPass(blur * 2.9, 0.3, 0.08);
     ctx.restore();
 };
 

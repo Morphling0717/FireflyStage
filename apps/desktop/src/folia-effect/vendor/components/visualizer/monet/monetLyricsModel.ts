@@ -11,6 +11,7 @@ import { buildLineGraphemeTimeline, buildWordGraphemeTimings, type GraphemeTimin
 import { buildTimedWords } from '../../../utils/lyrics/estimatedLineTiming';
 import { getLineRenderEndTime } from '../../../utils/lyrics/renderHints';
 import { measurePrefixOffsets, rememberBounded } from '../../../utils/textMeasureCache';
+import { getRootFontSizePx } from '../../../../utils/stageResScale';
 
 // src/components/visualizer/monet/monetLyricsModel.ts
 // Builds the measured, discrete lyric rail state for Monet before Framer Motion animates it.
@@ -197,7 +198,8 @@ export const resolveMonetLargeScreenScale = (containerWidthPx?: number): number 
 
 export const resolveClampFontPx = (minRem: number, preferredVw: number, maxRem: number): number => {
     const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : VIEWPORT_WIDTH_FALLBACK_PX;
-    return Math.min(maxRem * ROOT_FONT_PX, Math.max(minRem * ROOT_FONT_PX, viewportWidth * (preferredVw / 100)));
+    const rootPx = getRootFontSizePx();
+    return Math.min(maxRem * rootPx, Math.max(minRem * rootPx, viewportWidth * (preferredVw / 100)));
 };
 
 export const splitMonetGraphemes = (text: string): string[] => {

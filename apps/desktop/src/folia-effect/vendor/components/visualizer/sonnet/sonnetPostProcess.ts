@@ -69,6 +69,7 @@ export const resolveSonnetPostProcessProfile = (
 export const createSonnetHaloLayer = (
     pixi: PixiModule,
     profile: SonnetPostProcessProfile,
+    transparentBackground = false,
 ) => {
     const layer = new pixi.Container();
     const filters: import('pixi.js').Filter[] = [];
@@ -81,7 +82,7 @@ export const createSonnetHaloLayer = (
         });
         layer.filters = [blur];
         layer.alpha = profile.glowAlpha;
-        layer.blendMode = 'screen';
+        layer.blendMode = transparentBackground ? 'normal' : 'screen';
         filters.push(blur);
     }
     return { layer, filters };
@@ -101,6 +102,7 @@ export const createSonnetPostProcessFilters = (
     pixi: PixiModule,
     amounts: SonnetPostProcessAmounts,
     seed: number,
+    transparentBackground = false,
 ) => {
     const filters: import('pixi.js').Filter[] = [];
 
@@ -133,7 +135,11 @@ export const createSonnetPostProcessFilters = (
 
     // Fixed print-style passes (RGB shift, halftone, dither, vignette) go last so the
     // halftone screen and vignette frame the already-graded scene.
-    const printFilters = createSonnetPrintFilters(pixi, amounts.printEffects);
+    // On transparent OBS sources, omit opaque-black vignette so it never paints a dark border box.
+    const printEffects = transparentBackground
+        ? { ...amounts.printEffects, vignette: 0 }
+        : amounts.printEffects;
+    const printFilters = createSonnetPrintFilters(pixi, printEffects);
     if (printFilters.length > 0) {
         filters.push(...printFilters);
     }
@@ -145,8 +151,9 @@ export const applySonnetScenePostProcess = (
     container: import('pixi.js').Container,
     profile: SonnetPostProcessProfile,
     seed: number,
+    transparentBackground = false,
 ) => {
-    const filters = createSonnetPostProcessFilters(pixi, profile, seed);
+    const filters = createSonnetPostProcessFilters(pixi, profile, seed, transparentBackground);
     if (filters.length > 0) {
         container.filters = filters;
     }

@@ -24,6 +24,8 @@ import {
     normalizeReadableAngle,
 } from './claddaghLayout';
 import { buildCladdaghGlowFilter } from './claddaghGlow';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
+import { getStageResScale } from '../../../../utils/stageResScale';
 
 // src/components/visualizer/claddagh/CladdaghRingLine.tsx
 // 投影到 3D 椭圆环上的一行歌词：在 useLayoutEffect 里直接写每个字素 span 的变换与样式。
@@ -136,8 +138,10 @@ export const RingLine: React.FC<RingLineProps> = ({
     translationScale = 1,
     translationLetterSpacingOffset = 0,
 }) => {
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const resScale = getStageResScale(containerWidth, containerHeight);
     const fontStack = resolveThemeFontStack(theme);
-    const baseFontSize = 72 * lyricsFontScale;
+    const baseFontSize = 72 * lyricsFontScale * resScale;
     const fontWeight = resolveThemeFontWeight(theme, 700);
     const fontSpec = `${fontWeight} ${baseFontSize}px ${fontStack}`;
 
@@ -178,7 +182,8 @@ export const RingLine: React.FC<RingLineProps> = ({
         });
 
         return buildMeasuredSpacingInfo(data, fontSpec, baseFontSize, Rx, textSpacingScale, letterSpacingOffset);
-    }, [line, theme.wordColors, fontSpec, baseFontSize, Rx, textSpacingScale, letterSpacingOffset]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [line, theme.wordColors, fontSpec, fontRevision, baseFontSize, Rx, textSpacingScale, letterSpacingOffset]);
 
     // The translation's glyphs: centred on the ring like the lyric's, at their own measured spacing.
     const translationFontPx = baseFontSize * CLADDAGH_TRANSLATION_FONT_RATIO * translationScale;
@@ -189,7 +194,8 @@ export const RingLine: React.FC<RingLineProps> = ({
         const items = splitLyricGraphemes(text).map(char => ({ char }));
         const spec = `${translationFontWeight} ${translationFontPx}px ${resolvedTranslationFontStack}`;
         return buildMeasuredSpacingInfo(items, spec, translationFontPx, Rx, 1, translationLetterSpacingOffset);
-    }, [translation, translationFontWeight, translationFontPx, resolvedTranslationFontStack, Rx, translationLetterSpacingOffset]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [translation, translationFontWeight, translationFontPx, resolvedTranslationFontStack, fontRevision, Rx, translationLetterSpacingOffset]);
 
     const charRefs = useRef<(HTMLSpanElement | null)[]>([]);
     const translationRefs = useRef<(HTMLSpanElement | null)[]>([]);

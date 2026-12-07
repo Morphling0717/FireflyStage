@@ -1,5 +1,6 @@
 // Copyright (c) 2026 chthollyphile
 import type { Container, Sprite, Texture } from 'pixi.js';
+import { useVisualizerSettingsStore } from '../../../../stores/useVisualizerSettingsStore';
 import type { BurstEvent, CreateFireworks, LaunchEvent } from '../types';
 import { burstActive, drawBursts, drawLaunch, launchDemand, launchEnd, planBurst, type BurstPlan, type SparkEmit, type SparkTexture } from './burstPlan';
 
@@ -30,7 +31,7 @@ export const createFireworks: CreateFireworks = (pixi, textures, options) => {
         return { layer, sprites: [], used: 0, shown: 0 };
     };
     const normal = poolOf('normal');
-    const additive = poolOf('add');
+    const additive = poolOf(useVisualizerSettingsStore.getState().effectTransparent ? 'normal' : 'add');
     let used = 0;
     // 事件对象在场景里是建好就不变的（节拍烟花按拍缓存），直接按对象缓存方案，不必每帧拼键。
     const plans = new Map<BurstEvent, BurstPlan>();

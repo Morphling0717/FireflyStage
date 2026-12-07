@@ -26,6 +26,7 @@ import {
 } from './lumiereSceneEntry';
 import { LumiereCreditsLayer } from './lumiereCreditsLayer';
 import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
+import { clampBackingResolution } from '../../../../utils/stageResScale';
 import { LumiereDarkFieldLayer } from './lumiereDarkField';
 import { PixiSongSwap } from '../pixiSongSwap';
 import { buildLumiereOverlay } from './overlay';
@@ -68,6 +69,8 @@ export interface LumiereRuntimeOptions {
     metadata: LumiereSongMetadata;
     /** 分辨率倍数（乘在 resolveLumiereRenderResolution 上，画质档再从乘过的分辨率降图形组）；预览传 1。 */
     renderScale: LyricRenderScale;
+    /** 歌词字号倍率（由主控台「歌词字号倍率」透传）。 */
+    fontScale?: number;
     /** MSAA：建上下文时定，原来写死关着。 */
     antialias: boolean;
     signal?: AbortSignal;
@@ -143,7 +146,12 @@ export class LumierePixiRuntime {
         const app = new pixi.Application();
         const width = Math.max(options.host.clientWidth, MIN_WIDTH);
         const height = Math.max(options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveLumiereScaledRenderResolution(window.devicePixelRatio, options.renderScale);
+        const resolution = clampBackingResolution(
+            width,
+            height,
+            resolveLumiereScaledRenderResolution(window.devicePixelRatio, options.renderScale),
+            3840,
+        );
         await app.init({
             width,
             height,
@@ -213,7 +221,12 @@ export class LumierePixiRuntime {
         if (this.destroyed) return false;
         const width = Math.max(this.options.host.clientWidth, MIN_WIDTH);
         const height = Math.max(this.options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveLumiereScaledRenderResolution(window.devicePixelRatio, this.options.renderScale);
+        const resolution = clampBackingResolution(
+            width,
+            height,
+            resolveLumiereScaledRenderResolution(window.devicePixelRatio, this.options.renderScale),
+            3840,
+        );
         if (width === this.width && height === this.height && resolution === this.renderResolution) return false;
         this.width = width;
         this.height = height;
@@ -274,6 +287,7 @@ export class LumierePixiRuntime {
             sprites: this.sprites,
             audioAt: this.audioAt,
             showText: this.options.showText,
+            fontScale: this.options.fontScale ?? 1,
             quality: this.quality,
         }, index);
     }
@@ -299,12 +313,14 @@ export class LumierePixiRuntime {
             this.credits.invalidate();
         }
         const { program, theme } = this.options.song;
-        // 暗场强度每帧从共享 tuning 现读；透明 OBS 模式下强制隐藏不透明暗场层避免遮盖直播画面
-        if (useVisualizerSettingsStore.getState().effectTransparent) {
-            this.darkField.view.visible = false;
-        } else {
-            this.darkField.update(theme, this.sceneTuning.darkField, this.width, this.height);
-        }
+        // 暗场强度每帧从共享 tuning 现读；透明 OBS 模式下改用柔和径向暗晕托底，既保持边缘 100% 透明又确保亮背景可读性
+        this.darkField.update(
+            theme,
+            this.sceneTuning.darkField,
+            this.width,
+            this.height,
+            useVisualizerSettingsStore.getState().effectTransparent,
+        );
         const frames = resolveLumiereSceneFrames(program, time, !this.options.staticMode);
         let builtThisFrame = false;
         if (frames.activeIndex !== this.activeIndex) {
@@ -441,6 +457,16 @@ export class LumierePixiRuntime {
         // 还没装好（第一帧前）时 install 里的 resizeToHost 会按新倍数来。
         if (this.width === 0) return;
         if (this.resizeToHost(false) && this.options.paused) this.renderOnce();
+    }
+
+    /** 就地更新歌词字号倍率：字号烘焙在字形光栅化里，变更时防抖重建场景。 */
+    setFontScale(fontScale: number) {
+        const next = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+        if (this.destroyed || Math.abs((this.options.fontScale ?? 1) - next) < 1e-4) return;
+        this.options.fontScale = next;
+        if (this.width === 0) return;
+        this.scheduleRebuild();
+        if (this.options.paused) this.renderOnce();
     }
 
     setShowText(showText: boolean) {

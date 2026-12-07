@@ -15,6 +15,8 @@ import { buildCappellaMessages } from './cappellaMessages';
 import { getVisibleLineIndexAtTime, getVisibleMessages } from './cappellaMessageLayout';
 import { getOrBuildBubbleMetrics } from './cappellaBubbleMetrics';
 import { CappellaMessageRow } from './CappellaMessageRow';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
+import { getStageResScale } from '../../../../utils/stageResScale';
 
 // src/components/visualizer/cappella/VisualizerCappella.tsx
 // Renders parsercore-timed lyrics as a chat-style cappella conversation.
@@ -85,10 +87,17 @@ const VisualizerCappella: React.FC<VisualizerCappellaProps> = (props) => {
         () => buildCappellaMessages(lines, titleText, intensityConfig, resolvedCappellaTuning, activeEmoImages, isPreviewMode),
         [activeEmoImages, intensityConfig, isPreviewMode, lines, resolvedCappellaTuning, titleText]
     );
-    const baseFontSize = Math.max(15, Math.min(26, 18 * lyricsFontScale));
-    const maxPanelWidth = Math.min(Math.max(viewportSize.width - 32, 1), 896);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    useEffect(() => {
+        if (fontRevision > 0) {
+            bubbleMetricsCacheRef.current.clear();
+        }
+    }, [fontRevision]);
+    const resScale = getStageResScale(viewportSize.width, viewportSize.height);
+    const baseFontSize = Math.max(15 * resScale, Math.min(26 * resScale, 18 * lyricsFontScale * resScale));
+    const maxPanelWidth = Math.min(Math.max(viewportSize.width - 32, 1), Math.round(896 * resScale));
     const bubbleGroupRatio = viewportSize.width >= 640 ? 0.68 : 0.78;
-    const maxTextWidth = Math.max(96, Math.floor(maxPanelWidth * bubbleGroupRatio - 56));
+    const maxTextWidth = Math.max(96, Math.floor(maxPanelWidth * bubbleGroupRatio - Math.round(56 * resScale)));
     const visibleMessages = useMemo(
         () => getVisibleMessages(
             messages,

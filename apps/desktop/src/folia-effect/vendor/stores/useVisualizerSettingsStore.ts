@@ -23,6 +23,8 @@ export interface FireflyVisualizerSettingsState {
   visualizerOpacity: number;
   visualizerFrameRate: number;
   effectTransparent: boolean;
+  previewBackingScale: number;
+  fontRevision: number;
   disableVisualizerGeometricBackground: boolean;
   lyricRenderQuality: LyricRenderQuality;
   smartBeat: SmartBeatSettings;
@@ -47,6 +49,8 @@ export const useVisualizerSettingsStore = create<FireflyVisualizerSettingsState>
   visualizerOpacity: 1,
   visualizerFrameRate: 60,
   effectTransparent: true,
+  previewBackingScale: 1,
+  fontRevision: 0,
   disableVisualizerGeometricBackground: false,
   lyricRenderQuality: { scale: 1, antialias: "auto" },
   smartBeat: { mode: "on", effects: {} },

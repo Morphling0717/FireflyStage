@@ -804,7 +804,7 @@ pub async fn inject_firefly_sources(
             "height": src.height,
             "fps": src.fps,
             "fps_custom": src.fps > 30,
-            "css": "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
+            "css": "html, body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }",
             "shutdown": false,
             "restart_when_active": false,
             "reroute_audio": src.reroute_audio,
@@ -1079,6 +1079,8 @@ mod tests {
 
         let created_names = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
         let created_clone = created_names.clone();
+        let effect_settings = std::sync::Arc::new(parking_lot::Mutex::new(None::<Value>));
+        let effect_settings_clone = effect_settings.clone();
         let monitor_calls =
             std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
         let monitor_clone = monitor_calls.clone();
@@ -1150,6 +1152,10 @@ mod tests {
                                 .as_str()
                                 .unwrap()
                                 .to_string();
+                            if name == SOURCE_NAME_EFFECT {
+                                *effect_settings_clone.lock() =
+                                    Some(req["d"]["requestData"]["inputSettings"].clone());
+                            }
                             created_clone.lock().push(name);
                             json!({ "sceneItemId": 42 })
                         }
@@ -1215,6 +1221,14 @@ mod tests {
         assert!(res.created.contains(&SOURCE_NAME_LYRICS.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_SPECTRUM.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_EFFECT.to_string()));
+        let eff_cfg = effect_settings
+            .lock()
+            .clone()
+            .expect("effect source CreateInput settings captured");
+        assert_eq!(eff_cfg["width"].as_u64(), Some(cfg.overlay.effect.width as u64));
+        assert_eq!(eff_cfg["height"].as_u64(), Some(cfg.overlay.effect.height as u64));
+        assert_eq!(eff_cfg["fps"].as_u64(), Some(60));
+        assert_eq!(eff_cfg["fps_custom"].as_bool(), Some(true));
         assert_eq!(
             *monitor_calls.lock(),
             vec![(

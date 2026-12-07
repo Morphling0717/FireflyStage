@@ -88,6 +88,7 @@ interface SonnetTextViewOptions {
     theme: Theme;
     glowEnabled: boolean;
     showFixedGeo: boolean;
+    transparentBackground?: boolean;
     guideLayer: import('pixi.js').Container;
     haloLayer: import('pixi.js').Container;
     textLayer: import('pixi.js').Container;
@@ -273,17 +274,22 @@ export const buildSonnetTextView = (
             const offset = fontSize * (isHero ? 0.025 : 0.010);
             caOffsetValue = offset;
 
+            const caBlendMode = options.transparentBackground ? 'normal' : 'screen';
+            const caAlpha = options.transparentBackground
+                ? (isHero ? 0.56 : 0.36)
+                : (isHero ? 0.8 : 0.5);
+
             const caCyan = new Text({ text: glyph.char, style });
             caCyan.tint = 0x00ffff;
-            caCyan.blendMode = 'screen';
+            caCyan.blendMode = caBlendMode;
             caCyan.anchor.set(0.5);
-            caCyan.alpha = isHero ? 0.8 : 0.5;
+            caCyan.alpha = caAlpha;
 
             const caRed = new Text({ text: glyph.char, style });
             caRed.tint = 0xff0044;
-            caRed.blendMode = 'screen';
+            caRed.blendMode = caBlendMode;
             caRed.anchor.set(0.5);
-            caRed.alpha = isHero ? 0.8 : 0.5;
+            caRed.alpha = caAlpha;
 
             const caWrapper = new pixi.Container();
             caWrapper.rotation = wrapper.rotation;

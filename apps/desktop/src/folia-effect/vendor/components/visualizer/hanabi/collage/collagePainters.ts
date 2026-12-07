@@ -1,5 +1,6 @@
 // Copyright (c) 2026 chthollyphile
 import type { Texture } from 'pixi.js';
+import { createPixiSafeCanvasSource } from '../../../../../utils/stageResScale';
 import { resolveLucideIconNode } from '../../../../services/lucideIconResolver';
 import { lucideIconPath2d } from '../../lucidePath2d';
 import type { PixiModule } from '../types';
@@ -154,7 +155,7 @@ export const createCollageTextureCache = (pixi: PixiModule, resolution: number, 
     };
 
     const finish = (key: string, canvas: HTMLCanvasElement) => {
-        const source = new pixi.CanvasSource({ resource: canvas, resolution: scale });
+        const source = createPixiSafeCanvasSource(pixi, canvas, scale);
         const texture = new pixi.Texture({ source });
         cache.set(key, texture);
         return texture;

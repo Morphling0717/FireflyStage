@@ -501,7 +501,7 @@ export const DEFAULT_CLASSIC_TUNING: ClassicTuning = {
   breathingFloatMultiplier: 1,
   useLegacyLayout: false,
   wordSpacing: 0.7,
-  avoidOverlap: false,
+  avoidOverlap: true,
 };
 
 export interface CadenzaTuning {
@@ -537,7 +537,7 @@ export const DEFAULT_PARTITA_TUNING: PartitaTuning = {
   useSemanticLayout: true,
   staggerMin: 20,
   staggerMax: 100,
-  avoidOverlap: false,
+  avoidOverlap: true,
 };
 
 export interface FumeTuning {

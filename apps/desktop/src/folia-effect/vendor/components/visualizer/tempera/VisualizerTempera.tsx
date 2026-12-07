@@ -12,6 +12,7 @@ import { useVisualizerPixiHost } from '../pixi/pixiRuntimeHost';
 import { useLyricRenderQuality } from '../renderQuality/useLyricRenderQuality';
 import { useVisualizerRuntime } from '../runtime';
 import { useVisualizerSongCommit } from '../songHandover';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import VisualizerShell from '../VisualizerShell';
 import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
 import type {
@@ -81,6 +82,8 @@ const VisualizerTempera: React.FC<VisualizerSharedProps> = (props) => {
     const [coverColors, setCoverColors] = useState<string[]>([]);
     const [imageBlobs, setImageBlobs] = useState<Map<string, Blob>>(() => new Map());
     const [runtimeFailed, setRuntimeFailed] = useState(false);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const effectTransparent = useVisualizerSettingsStore(state => state.effectTransparent);
 
     // The song actually on screen. It lags the props across a switch so the scene is never
     // rebuilt against lyrics that have not arrived yet - see songHandover.ts.
@@ -184,10 +187,11 @@ const VisualizerTempera: React.FC<VisualizerSharedProps> = (props) => {
         };
     }, [layerImageIds, injectedAssetIds]);
 
-    // Song-scoped inputs, kept as one object so a track change is a single identity change.
+    // Song-scoped inputs, kept as one object so a track change, custom font load, or transparent toggle swaps cleanly.
     const songContext = useMemo<TemperaSongContext>(
         () => ({ seed: committedSeed, program, theme, coverColors }),
-        [committedSeed, coverColors, program, theme],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [committedSeed, coverColors, effectTransparent, fontRevision, program, theme],
     );
 
     const runtimeRef = useVisualizerPixiHost<TemperaPixiRuntime, TemperaSongContext>({

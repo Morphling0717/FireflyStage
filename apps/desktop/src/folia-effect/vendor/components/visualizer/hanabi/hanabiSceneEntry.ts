@@ -29,6 +29,7 @@ export interface HanabiSceneBuildContext {
     tuning: HanabiTuning;
     textures: HanabiTextures;
     showText: boolean;
+    fontScale?: number;
     /** 拼贴里重复的字样（曲名、HANABI、花火）。 */
     motifs: readonly string[];
     /** 曲名与艺人：歌曲以前奏开头时，第一个间奏镜头放标题卡。 */
@@ -79,6 +80,7 @@ export const buildHanabiSceneEntry = (pixi: PixiModule, context: HanabiSceneBuil
         startTime: paragraph.startTime,
         endTime: paragraph.endTime,
         textures: context.textures,
+        fontScale: context.fontScale,
         exitStart: paragraph.transitionOut?.startTime ?? null,
         motifs: context.motifs,
         icons: context.icons,

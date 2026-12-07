@@ -29,6 +29,8 @@ export interface LumiereUnitOptions {
     audioAt?: (time: number) => LumiereAudioFrame;
     /** 统一覆盖排版（不给则按光位）。 */
     typography?: WindowTypography;
+    /** 歌词字号倍率。 */
+    fontScale?: number;
 }
 
 export interface LumiereUnit {
@@ -81,6 +83,7 @@ export const createLumiereUnit = (pixi: PixiModule, options: LumiereUnitOptions)
             : null,
         audioAt: options.audioAt,
         typography: options.typography,
+        fontScale: options.fontScale,
         sections: paragraph.sections,
     });
     const shotAt = (time: number) => {

@@ -77,6 +77,7 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
     renderScaleRef.current = renderScale;
     // 智能动感模式 is one setting for every visualizer, so it is not part of the Sonnet tuning prop.
     const smartBeatEnabled = useVisualizerSettingsStore(state => smartBeatActive(state.smartBeat));
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
     const smartBeatEnabledRef = useRef(smartBeatEnabled);
     smartBeatEnabledRef.current = smartBeatEnabled;
     const latestSongMetadataRef = useRef<SonnetSongMetadata>({
@@ -133,10 +134,11 @@ const VisualizerSonnet: React.FC<VisualizerSharedProps> = (props) => {
         getLineEndTime: getLineRenderEndTime,
     });
 
-    // Song-scoped inputs, kept as one object so a track change is a single identity change.
+    // Song-scoped inputs, kept as one object so a track change or custom font load rebuilds scenes in place.
     const songContext = useMemo<SonnetSongContext>(
         () => ({ seed: committedSeed, program, theme }),
-        [committedSeed, program, theme],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [committedSeed, program, theme, fontRevision],
     );
 
     const runtimeRef = useVisualizerPixiHost<SonnetPixiRuntime, SonnetSongContext>({

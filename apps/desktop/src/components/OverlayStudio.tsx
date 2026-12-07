@@ -556,6 +556,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     "all" | "dom" | "canvas" | "pixi" | "webgl3d" | "mods"
   >("all");
   const effectIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [effectPreviewBackdrop, setEffectPreviewBackdrop] = useState<"checker" | "dark" | "light">(
+    "checker",
+  );
+  const [viewportH, setViewportH] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerHeight : 900,
+  );
   const [effectMods, setEffectMods] = useState<EffectModInfo[]>([]);
   const [modVisualizers, setModVisualizers] = useState<FoliumModVisualizerDescriptor[]>([]);
   const [modRuntimeErrors, setModRuntimeErrors] = useState<Record<string, string>>({});
@@ -622,6 +628,12 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     if (inner) ro.observe(inner);
     return () => ro.disconnect();
   }, [activeWidget]);
+
+  useEffect(() => {
+    const onResize = () => setViewportH(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   useEffect(() => {
     if (overlayTimerRef.current === null) {
@@ -854,6 +866,11 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
       ? `${window.location.origin}/effect.html`
       : `${serverOrigin}/effect.html`;
   const effectPreviewUrl = `${effectPreviewBase}?preview=1&source=${urlSourceMode}`;
+  const effW = Math.max(360, Math.min(5120, Math.round(effectCfg.width || 1920)));
+  const effH = Math.max(360, Math.min(3840, Math.round(effectCfg.height || 1080)));
+  const effAvailW = Math.max(240, (previewHostW > 0 ? previewHostW : 640) - 40);
+  const effAvailH = Math.max(240, Math.min(540, Math.round(viewportH * 0.6)));
+  const effectFitScale = Math.max(0.08, Math.min(effAvailW / effW, effAvailH / effH, 1));
 
   // Push live draft EffectWidgetConfig into the isolated preview iframe with 0ms latency
   // and receive registered third-party Folium mod visualizers + setting schemas back from the iframe.
@@ -867,6 +884,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             config: effectCfg,
             useDemo: useDemoData,
             lyricOffsetMs: effectiveLyricOffsetMs,
+            previewVisualScale: effectFitScale,
           },
           "*",
         );
@@ -899,7 +917,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     };
     window.addEventListener("message", onIframeMessage);
     return () => window.removeEventListener("message", onIframeMessage);
-  }, [activeWidget, effectCfg, useDemoData, effectiveLyricOffsetMs]);
+  }, [activeWidget, effectCfg, useDemoData, effectiveLyricOffsetMs, effectFitScale]);
 
   const loadEffectMods = async (alsoSyncIframe = false) => {
     try {
@@ -1522,7 +1540,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             {
               key: "effect" as const,
               title: "5. 特效字幕源（文字 PV）",
-              desc: `独立入口 /effect.html · ${effectCfg.width} × ${effectCfg.height} @60fps · 纯 Rust 真频谱节拍直驱`,
+              desc: `独立入口 /effect.html · OBS 浏览器源设为 ${effW} × ${effH} 并勾选「自定义帧率 = 60」`,
               url: effectUrl,
               activeTone: "border-rose-400/60 bg-rose-400/[0.12] ring-1 ring-rose-400/30",
               idleTone: "border-rose-400/25 bg-rose-400/[0.04] hover:border-rose-400/45",
@@ -1660,8 +1678,6 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             className="checkerboard-bg flex min-h-[420px] items-start justify-center overflow-auto rounded-2xl border border-white/10 p-5 xl:max-h-[calc(100vh-150px)]"
           >
             {activeWidget === "effect" ? (() => {
-              const effW = Math.max(360, Math.min(5120, Math.round(effectCfg.width || 1920)));
-              const effH = Math.max(360, Math.min(3840, Math.round(effectCfg.height || 1080)));
               const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
               const d = gcd(effW, effH);
               const rw = effW / d;
@@ -1678,28 +1694,71 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   : Math.abs(effW / effH - 32 / 9) < 0.08
                   ? "32:9"
                   : `${(effW / effH).toFixed(2)}:1`;
+              const boxW = Math.max(120, Math.round(effW * effectFitScale));
+              const boxH = Math.max(120, Math.round(effH * effectFitScale));
+              const scalePct = Math.round(effectFitScale * 100);
+              const frameBackdropClass =
+                effectPreviewBackdrop === "light"
+                  ? "preview-backdrop-light"
+                  : effectPreviewBackdrop === "dark"
+                  ? "preview-backdrop-dark"
+                  : "checkerboard-bg";
               return (
                 <div className="flex w-full flex-col gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                    <div className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-black/35 p-0.5">
+                      <span className="px-1.5 text-[10px] text-slate-400">预览垫底</span>
+                      {(
+                        [
+                          { id: "checker" as const, label: "透明棋盘" },
+                          { id: "dark" as const, label: "深色画面" },
+                          { id: "light" as const, label: "亮色画面" },
+                        ]
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setEffectPreviewBackdrop(opt.id)}
+                          className={`rounded-md px-2 py-0.5 text-[10px] transition-colors ${
+                            effectPreviewBackdrop === opt.id
+                              ? "bg-rose-400/25 font-semibold text-rose-100"
+                              : "text-slate-400 hover:text-slate-200"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="rounded-full border border-white/15 bg-black/35 px-2.5 py-0.5 font-mono text-[10px] text-slate-200">
+                      1:1 真实画布 {effW}×{effH}（等比缩放 {scalePct}%）
+                    </span>
+                  </div>
                   <div className="flex w-full items-center justify-center">
                     <div
-                      className="relative overflow-hidden rounded-2xl border border-white/15 bg-transparent shadow-2xl"
+                      className={`relative overflow-hidden rounded-2xl border border-white/15 shadow-2xl ${frameBackdropClass}`}
                       style={{
-                        aspectRatio: `${effW} / ${effH}`,
-                        width: `min(100%, calc(min(540px, 62vh) * ${(effW / effH).toFixed(6)}))`,
+                        width: `${boxW}px`,
+                        height: `${boxH}px`,
                       }}
                     >
                       <iframe
                         ref={effectIframeRef}
                         src={effectPreviewUrl}
                         title="萤幕特效字幕源实时预览"
-                        className="h-full w-full border-0 bg-transparent"
+                        className="border-0 bg-transparent"
+                        style={{
+                          width: `${effW}px`,
+                          height: `${effH}px`,
+                          transform: `scale(${effectFitScale})`,
+                          transformOrigin: "top left",
+                        }}
                         allow="autoplay"
                       />
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
                     <span>
-                      独立沙盒实时预览（与 OBS 加载的 <code className="font-mono text-rose-200">/effect.html</code> 完全一致，切离页签自动释放显存）
+                      真分辨率沙盒预览（与 OBS 加载的 <code className="font-mono text-rose-200">/effect.html</code> 字号/折行 1:1 一致；手动添加 OBS 源请勾选自定义帧率 60）
                     </span>
                     <span className="font-mono text-[10px] text-slate-300">
                       {aspectTag} · {effW} × {effH} @60fps · {effectCfg.transparent ? "透明底" : "带背景"}

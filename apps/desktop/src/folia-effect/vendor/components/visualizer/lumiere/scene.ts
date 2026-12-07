@@ -79,6 +79,8 @@ export interface LumiereSceneOptions {
     typography?: WindowTypography;
     /** 单元由几个段落无缝拼成时（轨迹过渡）各段落的范围：运镜按段落往返推拉，而不是整个单元推一次。 */
     sections?: LumiereSection[];
+    /** 歌词字号倍率（默认 1）。 */
+    fontScale?: number;
 }
 
 export interface LumiereScene {
@@ -300,9 +302,9 @@ export const createLumiereScene = (pixi: PixiModule, options: LumiereSceneOption
             w: lead.region.w * aspect,
             h: lead.region.h,
         },
-        // Scale hero font against min(width, height) so 9:16 portrait never clips horizontally
-        // and short ultrawides stay proportionate.
-        heroPx: lead.heroSize * Math.min(height, width * 0.92),
+        // Scale hero font against min(width, height) * user lyricsFontScale so 9:16 portrait
+        // never clips horizontally and lyrics_font_scale takes full effect in Lumiere.
+        heroPx: lead.heroSize * Math.min(height, width * 0.92) * (options.fontScale ?? 1),
         neighbors: tuning.windowNeighbors,
         typography: options.typography ?? lead.typography,
         typographyOf: options.typography ? undefined : typographyOfLine,

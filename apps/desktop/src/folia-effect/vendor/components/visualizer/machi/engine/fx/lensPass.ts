@@ -214,8 +214,11 @@ void main() {
     float grain = gHash(vUv * vec2(1733.0, 977.0) + fract(uTime * 7.31)) - 0.5;
     color += grain * uGrain * (0.25 + dot(color, vec3(0.3333)));
 #ifdef MACHI_CUTOUT
-    float alpha = depth01 > 0.9999 ? 0.0 : clamp(texture2D(tCoverage, vUv).a, 0.0, 1.0);
-    gl_FragColor = vec4(max(color, 0.0), alpha) * uFade;
+    vec3 safeColor = max(color, 0.0);
+    float covAlpha = depth01 > 0.9999 ? 0.0 : clamp(texture2D(tCoverage, vUv).a, 0.0, 1.0);
+    float glowAlpha = clamp(max(safeColor.r, max(safeColor.g, safeColor.b)), 0.0, 1.0);
+    float alpha = max(covAlpha, glowAlpha);
+    gl_FragColor = vec4(safeColor, alpha) * uFade;
 #else
     gl_FragColor = vec4(max(color, 0.0) * uFade, 1.0);
 #endif
@@ -225,6 +228,9 @@ void main() {
 #endif
 #ifdef SRGB_TRANSFER
     gl_FragColor = sRGBTransferOETF(gl_FragColor);
+#endif
+#ifdef MACHI_CUTOUT
+    gl_FragColor.a = clamp(max(gl_FragColor.a, max(gl_FragColor.r, max(gl_FragColor.g, gl_FragColor.b))), 0.0, 1.0);
 #endif
 }
 `;

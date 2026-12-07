@@ -1,5 +1,6 @@
 // Copyright (c) 2026 chthollyphile
 import type { Container, Texture, TilingSprite } from 'pixi.js';
+import { createPixiSafeCanvasSource } from '../../../../../utils/stageResScale';
 import { createRng } from '../hanabiRandom';
 import type { PixiModule } from '../types';
 import type { CollageTextureCache } from './collagePainters';
@@ -52,7 +53,7 @@ export const createUnitCollage = (pixi: PixiModule, options: {
     const front = new pixi.Container();
     const scale = Math.max(1, Math.min(2, options.resolution || 1));
 
-    const dotTexture: Texture = new pixi.Texture({ source: new pixi.CanvasSource({ resource: paintDotTile(scale), resolution: scale }) });
+    const dotTexture: Texture = new pixi.Texture({ source: createPixiSafeCanvasSource(pixi, paintDotTile(scale), scale) });
     const dots: TilingSprite = new pixi.TilingSprite({ texture: dotTexture, width: width * 1.2, height: height * 1.2 });
     dots.position.set(-width * 0.1, -height * 0.1);
     dots.tint = options.paper;

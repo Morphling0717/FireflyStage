@@ -151,8 +151,9 @@ const buildSequentialColumns = (line: Line, theme: Theme, windowHeight: number, 
     const columns: PartitaColumn[] = [];
     let currentWords: PartitaColumn['words'] = [];
 
-    const baseRowHeight = 100;
     const viewportW = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const resScale = Math.max(0.5, Math.min(2.5, Math.min(viewportW, windowHeight) / 1080));
+    const baseRowHeight = 100 * resScale;
     const isPortrait = windowHeight > viewportW;
     const availableHeight = windowHeight * (isPortrait ? 0.45 : 0.65);
     const targetRowCount = clamp(Math.floor(availableHeight / baseRowHeight), 1, isPortrait ? 5 : 8);

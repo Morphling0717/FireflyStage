@@ -1,5 +1,6 @@
 // Copyright (c) 2026 chthollyphile
 import type { Texture } from 'pixi.js';
+import { createPixiSafeCanvasSource } from '../../../../../utils/stageResScale';
 import { resolveHanabiBaseResolution } from '../hanabiTuning';
 import type { PixiModule } from '../types';
 
@@ -189,7 +190,7 @@ export const buildGlyphAtlas: BuildGlyphAtlas = (pixi, options) => {
     const canvas = document.createElement('canvas');
     canvas.width = Math.max(1, Math.ceil(width * resolution));
     canvas.height = Math.max(1, Math.ceil(height * resolution));
-    const source = new pixi.CanvasSource({ resource: canvas, resolution });
+    const source = createPixiSafeCanvasSource(pixi, canvas, resolution);
     let painted = false;
     const paint = () => {
         if (painted) return false;

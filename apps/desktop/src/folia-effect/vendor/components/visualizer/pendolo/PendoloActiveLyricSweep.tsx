@@ -7,6 +7,7 @@ import { measureMonetGraphemeOffsets } from '../monet/monetLyricsModel';
 import { buildPendoloTextLayout, type PendoloWrappedTextLine } from './pendoloTextLayout';
 import { prepareWordColorMatchers, buildWordColorRangesFromMatchers, resolveTokenColorMap, type WordColorToken } from '../wordColoring';
 import { buildPendoloColorRuns, type PendoloColorRun } from './pendoloColorRuns';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 
 // src/components/visualizer/pendolo/PendoloActiveLyricSweep.tsx
 
@@ -56,9 +57,11 @@ const PendoloSweepLine: React.FC<PendoloSweepLineProps> = ({
     glowFilter,
     glowPaddingPx,
 }) => {
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
     const graphemeOffsets = useMemo(
         () => measureMonetGraphemeOffsets(layoutLine.text, fontPx, fontSpec),
-        [fontPx, fontSpec, layoutLine.text],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [fontPx, fontRevision, fontSpec, layoutLine.text],
     );
     const fillWidth = useTransform(currentTime, latest => {
         const fullWidth = graphemeOffsets[graphemeOffsets.length - 1] ?? layoutLine.width;
@@ -87,7 +90,7 @@ const PendoloSweepLine: React.FC<PendoloSweepLineProps> = ({
     ));
 
     return (
-        <span className="relative block whitespace-pre overflow-visible" style={{ width: `${layoutLine.width}px`, height: `${lineHeight}px` }}>
+        <span className="relative block whitespace-pre overflow-visible" style={{ minWidth: `${Math.ceil(layoutLine.width + 6)}px`, width: 'fit-content', height: `${lineHeight}px` }}>
             <span style={{ color: colorWithAlpha(primaryTextColor, 0.52) }}>
                 {colorRuns.map(run => <span key={run.key}>{run.text}</span>)}
             </span>
@@ -167,10 +170,12 @@ const PendoloActiveLyricSweep: React.FC<PendoloActiveLyricSweepProps> = ({
         [charTokens, wordColorRanges],
     );
 
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
     const lineHeight = Math.round(fontPx * 1.2);
     const textLayout = useMemo(
         () => buildPendoloTextLayout(text, fontSpec, maxWidth, lineHeight),
-        [fontSpec, lineHeight, maxWidth, text],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [fontRevision, fontSpec, lineHeight, maxWidth, text],
     );
     const fillColor = mixColors(primaryTextColor, accentTextColor, accentMix);
     const colorRunsByLine = useMemo(

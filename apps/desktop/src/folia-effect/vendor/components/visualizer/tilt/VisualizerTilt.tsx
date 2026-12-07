@@ -1,4 +1,4 @@
-import React, { useMemo, useState, useRef, useInsertionEffect, useLayoutEffect } from 'react';
+import React, { useEffect, useMemo, useState, useRef, useInsertionEffect, useLayoutEffect } from 'react';
 import { motion, AnimatePresence, MotionValue, motionValue } from 'framer-motion';
 import { useTranslation } from 'react-i18next';
 import { prepareWithSegments, layoutWithLines } from '@chenglou/pretext';
@@ -12,6 +12,7 @@ import { useVisualizerRuntime } from '../runtime';
 import VisualizerShell from '../VisualizerShell';
 import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
 import { resolveSubtitleFontSizes } from '../subtitleFontSizes';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 
 const CHAR_REF_LENGTH = 20;
 const LOG_OFFSET = 4;
@@ -215,11 +216,14 @@ const buildTiltLayout = (fullText: string, lineSeed: number, tuning: TiltTuning,
     // Clamp by min(width, height) so ultrawide (21:9/32:9) never triggers false overflow shrinkage
     // and portrait (9:16) never overflows horizontally!
     const refSpan = Math.min(viewportWidth, viewportHeight * 1.5);
-    const measureMaxPx = Math.min(Math.max(36, refSpan * 0.06875), 5.625 * REM_PX) * fontScale;
+    const liveRemPx = typeof window !== 'undefined'
+        ? (parseFloat(window.getComputedStyle(document.documentElement).fontSize) || REM_PX)
+        : REM_PX;
+    const measureMaxPx = Math.min(Math.max(36 * (liveRemPx / 16), refSpan * 0.06875), 5.625 * liveRemPx) * fontScale;
     const normalBasePx = measureMaxPx;
     const tiltBasePx = measureMaxPx;
     const normalFontSpec = `${resolveThemeFontWeight(theme, 400)} ${normalBasePx}px ${fontStack}`;
-    const tiltFontSpec = `${resolveThemeFontWeight(theme, 300)} ${tiltBasePx}px ${fontStack} italic`;
+    const tiltFontSpec = `italic ${resolveThemeFontWeight(theme, 300)} ${tiltBasePx}px ${fontStack}`;
     const availableWidth = getAvailableWidth();
 
     const charCount = fullText.trim().length;
@@ -564,6 +568,14 @@ const VisualizerTilt: React.FC<VisualizerTiltProps & { staticMode?: boolean; }> 
     } = props;
     const { t } = useTranslation();
     const [visibleSegmentIndex, setVisibleSegmentIndex] = useState(-1);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const [viewportRev, setViewportRev] = useState(0);
+
+    useEffect(() => {
+        const onResize = () => setViewportRev(v => v + 1);
+        window.addEventListener('resize', onResize);
+        return () => window.removeEventListener('resize', onResize);
+    }, []);
 
     const {
         activeLine,
@@ -579,7 +591,8 @@ const VisualizerTilt: React.FC<VisualizerTiltProps & { staticMode?: boolean; }> 
     const layout = useMemo<TiltLayout | null>(() => {
         if (!activeLine?.fullText) return null;
         return buildTiltLayout(activeLine.fullText, activeLine.startTime, tiltTuning, theme, lyricsFontScale);
-    }, [activeLine?.fullText, activeLine?.startTime, tiltTuning, theme, lyricsFontScale]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [activeLine?.fullText, activeLine?.startTime, tiltTuning, theme, lyricsFontScale, fontRevision, viewportRev]);
 
     const segmentTimings = useMemo(() => {
         if (!activeLine || !layout) return null;

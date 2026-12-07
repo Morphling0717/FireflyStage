@@ -42,6 +42,7 @@ export interface LumiereSceneBuildContext {
     sprites: LightSprites;
     audioAt: (time: number) => LumiereAudioFrame;
     showText: boolean;
+    fontScale?: number;
     quality: LumiereSceneQuality;
 }
 
@@ -85,6 +86,7 @@ export const buildLumiereSceneEntry = (
         tuning: context.tuning,
         sprites: context.sprites,
         audioAt: context.audioAt,
+        fontScale: context.fontScale,
     });
     unit.scene.text.visible = context.showText;
     applyLumiereSceneQuality(unit.scene, context.quality);

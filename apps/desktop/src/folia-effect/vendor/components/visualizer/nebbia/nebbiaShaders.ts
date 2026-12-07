@@ -227,7 +227,9 @@ void main() {
     if (pk > 0.75) col *= (0.75 + 0.25 * (1.0 - exp((0.75 - pk) / 0.25))) / pk;
   }
 #endif
-  outColor = uSeeThrough ? vec4(max(col, 0.0), alpha) : vec4(col, 1.0);
+  vec3 outRgb = max(col, 0.0);
+  float outA = uSeeThrough ? clamp(max(alpha, max(outRgb.r, max(outRgb.g, outRgb.b))), 0.0, 1.0) : 1.0;
+  outColor = uSeeThrough ? vec4(outRgb, outA) : vec4(col, 1.0);
 }`;
 
 /** 主画面：用预渲染的雾。 */

@@ -39,11 +39,11 @@ export const measureBubbleText = ({
 
     return {
         width: Math.ceil(
-            Math.min(textWidth, maxTextWidth)
+            Math.min(textWidth + 10, maxTextWidth + 10)
             + paddingX * 2
             + bubbleBorderWidth * 2
         ),
-        height: Math.ceil(textHeight + paddingY * 2 + bubbleBorderWidth * 2),
+        height: Math.ceil(textHeight + paddingY * 2 + bubbleBorderWidth * 2 + 4),
     };
 };
 

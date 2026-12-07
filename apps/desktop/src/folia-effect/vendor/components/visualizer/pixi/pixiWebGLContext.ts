@@ -49,7 +49,7 @@ export const makePixiContext = async (
     options: ContextOptions,
     signal?: AbortSignal,
 ): Promise<{ canvas?: HTMLCanvasElement; context?: WebGL2RenderingContext }> => {
-    if ((pixi.VERSION as string) !== '8.21.0') return {};
+    if (!String(pixi.VERSION || '').startsWith('8.')) return {};
     await nextTask();
     if (signal?.aborted) throw cancelled();
     const canvas = document.createElement('canvas');

@@ -12,6 +12,7 @@ import { useVisualizerPixiHost } from '../pixi/pixiRuntimeHost';
 import { useLyricRenderQuality } from '../renderQuality/useLyricRenderQuality';
 import { useVisualizerRuntime } from '../runtime';
 import { useVisualizerSongCommit } from '../songHandover';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import { resolveSubtitleFontSizes } from '../subtitleFontSizes';
 import VisualizerShell from '../VisualizerShell';
 import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
@@ -60,10 +61,12 @@ const VisualizerLumiere: React.FC<VisualizerSharedProps> = (props) => {
     const renderQuality = useLyricRenderQuality(lumiereTuning.render);
     const renderScale = isPreviewMode ? 1 : renderQuality.scale;
     const antialias = isPreviewMode ? false : resolveLyricAntialias(renderQuality.antialias, false);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const effectTransparent = useVisualizerSettingsStore(state => state.effectTransparent);
 
     // 运行时创建期间这些输入可能已经变了；create 完成后按最新值补一次。
-    const latestRef = useRef({ tuning: lumiereTuning, paused, showText, staticMode, audioPower, audioBands, renderScale });
-    latestRef.current = { tuning: lumiereTuning, paused, showText, staticMode, audioPower, audioBands, renderScale };
+    const latestRef = useRef({ tuning: lumiereTuning, paused, showText, staticMode, audioPower, audioBands, renderScale, lyricsFontScale });
+    latestRef.current = { tuning: lumiereTuning, paused, showText, staticMode, audioPower, audioBands, renderScale, lyricsFontScale };
     const metadataRef = useRef<LumiereSongMetadata>({ title: songTitle, artist: songArtist, album: songAlbum });
     metadataRef.current = { title: songTitle, artist: songArtist, album: songAlbum };
 
@@ -94,7 +97,8 @@ const VisualizerLumiere: React.FC<VisualizerSharedProps> = (props) => {
 
     const songContext = useMemo<LumiereSongContext>(
         () => ({ seed: committedSeed, program, theme }),
-        [committedSeed, program, theme],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [committedSeed, effectTransparent, fontRevision, program, theme],
     );
 
     const runtimeRef = useVisualizerPixiHost<LumierePixiRuntime, LumiereSongContext>({
@@ -122,6 +126,7 @@ const VisualizerLumiere: React.FC<VisualizerSharedProps> = (props) => {
                 paused: latest.paused,
                 metadata: metadataRef.current,
                 renderScale: latest.renderScale,
+                fontScale: latest.lyricsFontScale,
                 antialias,
                 signal,
             });
@@ -129,6 +134,7 @@ const VisualizerLumiere: React.FC<VisualizerSharedProps> = (props) => {
             runtime.setSongMetadata(metadataRef.current);
             runtime.setTuning(current.tuning);
             runtime.setRenderScale(current.renderScale);
+            runtime.setFontScale(current.lyricsFontScale);
             runtime.setShowText(current.showText);
             runtime.setStaticMode(current.staticMode);
             runtime.setAudioSources(current.audioPower, current.audioBands);
@@ -150,6 +156,10 @@ const VisualizerLumiere: React.FC<VisualizerSharedProps> = (props) => {
     useEffect(() => {
         runtimeRef.current?.setRenderScale(renderScale);
     }, [renderScale, runtimeRef]);
+
+    useEffect(() => {
+        runtimeRef.current?.setFontScale(lyricsFontScale);
+    }, [lyricsFontScale, runtimeRef]);
 
     useEffect(() => {
         runtimeRef.current?.setShowText(showText);

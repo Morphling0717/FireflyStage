@@ -45,14 +45,33 @@ export const resolveLyricRenderQuality = (global: LyricRenderQuality, override?:
     antialias: override && override.antialias !== 'global' ? override.antialias : global.antialias,
 });
 
+let previewBackingScaleFactor = 1;
+
+export const setPreviewBackingScale = (scale: number) => {
+    previewBackingScaleFactor = Number.isFinite(scale) && scale > 0 ? Math.min(1, scale) : 1;
+};
+
+export const getPreviewBackingScale = () => previewBackingScaleFactor;
+
 /**
  * 渲染倍率：样式自己的默认像素密度（base，各样式原来怎么算还怎么算）乘上分辨率倍数，最多 MAX_LYRIC_PIXEL_RATIO；
- * 默认密度本来就超过上限时不再往上加，但缩小照样生效。
+ * 同时按当前视口尺寸做显存安全封顶（OBS 端最大单边 <= 3840px，避免 2560x1600@2x 跨过 4096 跌入 Pixi 8192x8192 纹理池；
+ * 工坊预览端按真实缩放比自动降采位图密度，保持 100% 相同 CSS 坐标排版且零显存飙升）。
  */
 export const resolveLyricPixelRatio = (base: number, scale: LyricRenderScale, max = MAX_LYRIC_PIXEL_RATIO) => {
     const safeBase = Number.isFinite(base) && base > 0 ? base : 1;
-    const ratio = safeBase * scale;
-    return scale > 1 ? Math.max(safeBase, Math.min(ratio, max)) : ratio;
+    const rawRatio = safeBase * scale;
+    const clamped = scale > 1 ? Math.max(safeBase, Math.min(rawRatio, max)) : rawRatio;
+    if (typeof window === 'undefined') return clamped;
+    const maxViewportEdge = Math.max(1, window.innerWidth || 1, window.innerHeight || 1);
+    const previewScale = previewBackingScaleFactor;
+    if (previewScale < 0.999) {
+        const previewTargetEdge = Math.max(1280, Math.min(2048, Math.ceil(maxViewportEdge * previewScale * 1.5)));
+        const previewEdgeCap = previewTargetEdge / maxViewportEdge;
+        return Math.max(0.5, Math.min(clamped, max, previewEdgeCap));
+    }
+    const obsEdgeCap = 3840 / maxViewportEdge;
+    return Math.max(0.5, Math.min(clamped, max, obsEdgeCap));
 };
 
 /** 抗锯齿开不开：auto 用样式自己的默认。 */

@@ -59,7 +59,7 @@ const trace = (img: Uint8Array): Pt[][] => {
             seen[y * SK + x] = 1;
             p.push([x, y]);
         }
-        if (p.length >= 4) polys.push(p);
+        if (p.length >= 2) polys.push(p);
         // 短的多是细化在交叉处留下的毛刺，扔掉；但不连着别的笔画的是一个点（粗字重下「我」右上的点细化后只剩几个像素），留下
         else if (isolated(p)) polys.push(p.length > 1 ? p : [p[0], [p[0][0] + 1, p[0][1] + 1]]);
     };
@@ -112,11 +112,12 @@ export const skeletonPolys = (ch: string, fontFamily: string, fontWeight: number
     ctx.fillStyle = '#fff';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'alphabetic';
-    ctx.font = `${fontWeight} ${SK * 0.78}px ${fontFamily}`;
+    const effectiveWeight = Math.max(600, fontWeight || 600);
+    ctx.font = `${effectiveWeight} ${SK * 0.78}px ${fontFamily}`;
     ctx.fillText(ch, SK / 2, SK * 0.8);
     const data = ctx.getImageData(0, 0, SK, SK).data;
     const img = new Uint8Array(SK * SK);
-    for (let i = 0; i < SK * SK; i += 1) img[i] = data[i * 4] > 110 ? 1 : 0;
+    for (let i = 0; i < SK * SK; i += 1) img[i] = data[i * 4] > 72 ? 1 : 0;
     thin(img);
     const polys = trace(img).map(p => chaikin(rdp(p, 1.2), 2).map(([x, y]): Pt => [x / SK, y / SK]));
     // 每条线从更靠左上的一端开始；整体从上到下、从左到右

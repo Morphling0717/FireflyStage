@@ -74,6 +74,197 @@ function selectTrackByKind(tracks: FireflyLyrics[], kind: "trans" | "roma"): Fir
   return hit?.lines ?? [];
 }
 
+const MIN_READABLE_LINE_SECS = 0.45;
+const PLAIN_TOKEN_RE =
+  /[A-Za-z0-9'’-]+(?:\s+|$)|\s+|[\u3000-\u303F\uFF00-\uFFEF.,!?;:()[\]{}"'“”‘’—…·~]+|[^\sA-Za-z0-9'’\-\u3000-\u303F\uFF00-\uFFEF.,!?;:()[\]{}"'“”‘’—…·~]+/g;
+const ATTACHABLE_PUNCT_RE = /^[\u3000-\u303F\uFF00-\uFFEF.,!?;:)\]}"'”’—…·~]+$/;
+
+function splitCjkRunBalanced(run: string): string[] {
+  const chars = Array.from(run);
+  const len = chars.length;
+  if (len <= 3) return [run];
+  const out: string[] = [];
+  let idx = 0;
+  while (idx < len) {
+    const rem = len - idx;
+    const step = rem <= 3 ? rem : rem === 4 ? 2 : rem === 5 ? 3 : 3;
+    out.push(chars.slice(idx, idx + step).join(""));
+    idx += step;
+  }
+  return out;
+}
+
+/**
+ * Segment plain (line-only) LRC text into lossless, naturally wrappable word/phrase chunks
+ * with proportional timing so Classic/Partita/Claddagh/Cadenza never shove an entire sentence
+ * into one unbreakable `whitespace-nowrap` Word that clips off-screen.
+ */
+function synthesizeWordsFromPlainLine(
+  text: string,
+  startTime: number,
+  endTime: number,
+): Word[] {
+  if (!text) return [];
+  const rawMatches = text.match(PLAIN_TOKEN_RE) ?? [text];
+  const chunks: string[] = [];
+  for (const tok of rawMatches) {
+    if (!tok) continue;
+    if (/^\s+$/.test(tok)) {
+      if (chunks.length > 0) {
+        chunks[chunks.length - 1] += tok;
+      } else {
+        chunks.push(tok);
+      }
+      continue;
+    }
+    if (ATTACHABLE_PUNCT_RE.test(tok) && chunks.length > 0) {
+      chunks[chunks.length - 1] += tok;
+      continue;
+    }
+    if (/^[A-Za-z0-9'’\-]+(?:\s+)?$/.test(tok)) {
+      chunks.push(tok);
+      continue;
+    }
+    chunks.push(...splitCjkRunBalanced(tok));
+  }
+
+  const finalChunks = chunks.length > 0 && chunks.join("") === text ? chunks : [text];
+  const lineDur = Math.max(0.08, endTime - startTime);
+  const tailRunway = Math.min(0.08, lineDur * 0.08);
+  const finishEnd = Math.max(startTime + 0.04, endTime - tailRunway);
+  const activeSpan = Math.max(0.04, finishEnd - startTime);
+  const weights = finalChunks.map((c) => Math.max(1, Array.from(c.trim()).length));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+
+  const words: Word[] = [];
+  let cursorTime = startTime;
+  for (let idx = 0; idx < finalChunks.length; idx += 1) {
+    const chunk = finalChunks[idx];
+    const sliceDur = (weights[idx] / totalWeight) * activeSpan;
+    const ws = cursorTime;
+    const we =
+      idx === finalChunks.length - 1
+        ? finishEnd
+        : Math.min(finishEnd, Math.max(ws + 0.02, ws + sliceDur));
+    cursorTime = we;
+    const syllable: LyricSyllable = {
+      text: chunk,
+      startTime: ws,
+      endTime: we,
+      endsWithSpace: /\s$/.test(chunk),
+    };
+    words.push({
+      text: chunk,
+      startTime: ws,
+      endTime: we,
+      syllables: [syllable],
+    });
+  }
+  return words;
+}
+
+/**
+ * Clamp upstream word timings strictly inside `[startTime, endTime]` (with a gentle tail runway so
+ * the final syllable never stays dark across line handoff) and splice back any punctuation/gap text
+ * present in `fullText` that upstream QRC/YRC/KRC parsers omitted.
+ */
+function reconcileTimedWords(
+  fullText: string,
+  srcWords: NonNullable<FireflyLyricLine["words"]>,
+  startTime: number,
+  endTime: number,
+): Word[] {
+  const lineDur = Math.max(0.08, endTime - startTime);
+  const finishCap = Math.max(startTime + 0.04, endTime - Math.min(0.06, lineDur * 0.05));
+
+  const clamped: Word[] = srcWords
+    .filter((w) => w.text.length > 0)
+    .map((w) => {
+      const ws = Math.min(finishCap, Math.max(startTime, w.start));
+      const rawWe = w.start + Math.max(0.04, w.duration);
+      const we = Math.min(
+        endTime,
+        Math.max(ws + 0.03, Math.min(rawWe, finishCap + 0.04)),
+      );
+      const syllable: LyricSyllable = {
+        text: w.text,
+        startTime: ws,
+        endTime: we,
+        endsWithSpace: /\s$/.test(w.text),
+      };
+      return {
+        text: w.text,
+        startTime: ws,
+        endTime: we,
+        syllables: [syllable],
+      };
+    });
+
+  if (clamped.length === 0) {
+    return synthesizeWordsFromPlainLine(fullText, startTime, endTime);
+  }
+
+  const joined = clamped.map((w) => w.text).join("");
+  if (joined === fullText) {
+    return clamped;
+  }
+
+  // Attempt forward lossless alignment against `fullText` to restore omitted punctuation/spaces
+  const reconciled: Word[] = [];
+  let cursor = 0;
+  let matchedCount = 0;
+  for (let i = 0; i < clamped.length; i += 1) {
+    const w = clamped[i];
+    const hit = fullText.indexOf(w.text, cursor);
+    if (hit < 0) {
+      return clamped;
+    }
+    matchedCount += 1;
+    if (hit > cursor) {
+      const gapText = fullText.slice(cursor, hit);
+      const prevEnd =
+        reconciled.length > 0 ? reconciled[reconciled.length - 1].endTime : startTime;
+      const gapStart = Math.max(startTime, Math.min(prevEnd, w.startTime));
+      const gapEnd = Math.min(endTime, Math.max(gapStart + 0.02, w.startTime));
+      reconciled.push({
+        text: gapText,
+        startTime: gapStart,
+        endTime: gapEnd,
+        syllables: [
+          {
+            text: gapText,
+            startTime: gapStart,
+            endTime: gapEnd,
+            endsWithSpace: /\s$/.test(gapText),
+          },
+        ],
+      });
+    }
+    reconciled.push(w);
+    cursor = hit + w.text.length;
+  }
+  if (matchedCount === clamped.length && cursor < fullText.length) {
+    const tailText = fullText.slice(cursor);
+    const prevEnd = reconciled[reconciled.length - 1]?.endTime ?? finishCap;
+    const tailStart = Math.min(endTime, Math.max(startTime, prevEnd));
+    const tailEnd = Math.min(endTime, Math.max(tailStart + 0.02, finishCap));
+    reconciled.push({
+      text: tailText,
+      startTime: tailStart,
+      endTime: tailEnd,
+      syllables: [
+        {
+          text: tailText,
+          startTime: tailStart,
+          endTime: tailEnd,
+          endsWithSpace: /\s$/.test(tailText),
+        },
+      ],
+    });
+  }
+  return reconciled.length > 0 ? reconciled : clamped;
+}
+
 /**
  * Convert FireflyStage's 5-dimensional `Lyrics[]` (original + word timings + translation +
  * romanization + Japanese furigana) into Folia's `LyricData` with monotonic convergence
@@ -132,7 +323,7 @@ export function mapFireflyLyricsToFolia(
     if (hasWords && src.words) {
       rawEnd = src.words.reduce(
         (acc, w) => Math.max(acc, w.start + Math.max(0.04, w.duration)),
-        startTime + 0.3,
+        startTime + MIN_READABLE_LINE_SECS,
       );
     } else if (src.end_time && src.end_time > startTime) {
       rawEnd = src.end_time;
@@ -149,32 +340,17 @@ export function mapFireflyLyricsToFolia(
 
     let endTime: number;
     if (nextStart === undefined) {
-      endTime = Math.max(startTime + 0.2, rawEnd);
+      endTime = Math.max(startTime + MIN_READABLE_LINE_SECS, rawEnd);
     } else if (rawEnd >= nextStart || nextStart - rawEnd <= INTERLUDE_GAP_SECS) {
-      endTime = Math.max(startTime + 0.15, nextStart);
+      endTime = Math.max(startTime + MIN_READABLE_LINE_SECS, nextStart);
     } else {
-      endTime = Math.max(startTime + 0.2, rawEnd);
+      endTime = Math.max(startTime + MIN_READABLE_LINE_SECS, rawEnd);
     }
 
     const words: Word[] =
       hasWords && src.words
-        ? src.words.map((w) => {
-            const ws = Math.max(startTime, w.start);
-            const we = Math.max(ws + 0.04, w.start + Math.max(0.04, w.duration));
-            const syllable: LyricSyllable = {
-              text: w.text,
-              startTime: ws,
-              endTime: we,
-              endsWithSpace: /\s$/.test(w.text),
-            };
-            return {
-              text: w.text,
-              startTime: ws,
-              endTime: we,
-              syllables: [syllable],
-            };
-          })
-        : [{ text: src.text, startTime, endTime }];
+        ? reconcileTimedWords(src.text, src.words, startTime, endTime)
+        : synthesizeWordsFromPlainLine(src.text, startTime, endTime);
 
     const translation = matchedTrans?.text.trim() || undefined;
     const romanization =

@@ -230,6 +230,7 @@ const VisualizerSubtitleOverlay: React.FC<VisualizerSubtitleOverlayProps> = ({
                                         style={{
                                             color: theme.secondaryColor,
                                             fontSize: scaleFontSize(upcomingFontSize),
+                                            fontFamily: resolveThemeTranslationFontStack(subtitleTheme ?? theme),
                                             fontWeight: resolveThemeFontWeight(subtitleTheme ?? theme, 400),
                                             textShadow,
                                         }}

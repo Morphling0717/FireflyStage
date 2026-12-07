@@ -11,6 +11,7 @@ import { useVisualizerPixiHost } from '../pixi/pixiRuntimeHost';
 import { useLyricRenderQuality } from '../renderQuality/useLyricRenderQuality';
 import { useVisualizerRuntime } from '../runtime';
 import { useVisualizerSongCommit } from '../songHandover';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import { resolveSubtitleFontSizes } from '../subtitleFontSizes';
 import VisualizerShell from '../VisualizerShell';
 import VisualizerSubtitleOverlay from '../VisualizerSubtitleOverlay';
@@ -64,10 +65,12 @@ const VisualizerHanabi: React.FC<VisualizerSharedProps & { hanabiTuning: HanabiT
     const renderQuality = useLyricRenderQuality(hanabiTuning.render);
     const renderScale = isPreviewMode ? 1 : renderQuality.scale;
     const antialias = isPreviewMode ? false : resolveLyricAntialias(renderQuality.antialias, false);
+    const fontRevision = useVisualizerSettingsStore(state => state.fontRevision);
+    const effectTransparent = useVisualizerSettingsStore(state => state.effectTransparent);
 
     // 运行时创建期间这些输入可能已经变了；create 完成后按最新值补一次。
-    const latestRef = useRef({ tuning: hanabiTuning, paused, showText, staticMode, renderScale });
-    latestRef.current = { tuning: hanabiTuning, paused, showText, staticMode, renderScale };
+    const latestRef = useRef({ tuning: hanabiTuning, paused, showText, staticMode, renderScale, lyricsFontScale });
+    latestRef.current = { tuning: hanabiTuning, paused, showText, staticMode, renderScale, lyricsFontScale };
     const metadataRef = useRef<HanabiCreditsMetadata>({ title: songTitle, artist: songArtist, album: songAlbum });
     metadataRef.current = { title: songTitle, artist: songArtist, album: songAlbum };
 
@@ -96,7 +99,8 @@ const VisualizerHanabi: React.FC<VisualizerSharedProps & { hanabiTuning: HanabiT
 
     const songContext = useMemo<HanabiSongContext>(
         () => ({ seed: committedSeed, program, theme }),
-        [committedSeed, program, theme],
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [committedSeed, effectTransparent, fontRevision, program, theme],
     );
 
     const runtimeRef = useVisualizerPixiHost<HanabiPixiRuntime, HanabiSongContext>({
@@ -121,6 +125,7 @@ const VisualizerHanabi: React.FC<VisualizerSharedProps & { hanabiTuning: HanabiT
                 paused: latest.paused,
                 metadata: metadataRef.current,
                 renderScale: latest.renderScale,
+                fontScale: latest.lyricsFontScale,
                 antialias,
                 signal,
             });
@@ -128,6 +133,7 @@ const VisualizerHanabi: React.FC<VisualizerSharedProps & { hanabiTuning: HanabiT
             runtime.setSongMetadata(metadataRef.current);
             runtime.setTuning(current.tuning);
             runtime.setRenderScale(current.renderScale);
+            runtime.setFontScale(current.lyricsFontScale);
             runtime.setShowText(current.showText);
             runtime.setStaticMode(current.staticMode);
             runtime.setPaused(current.paused);
@@ -148,6 +154,10 @@ const VisualizerHanabi: React.FC<VisualizerSharedProps & { hanabiTuning: HanabiT
     useEffect(() => {
         runtimeRef.current?.setRenderScale(renderScale);
     }, [renderScale, runtimeRef]);
+
+    useEffect(() => {
+        runtimeRef.current?.setFontScale(lyricsFontScale);
+    }, [lyricsFontScale, runtimeRef]);
 
     useEffect(() => {
         runtimeRef.current?.setShowText(showText);

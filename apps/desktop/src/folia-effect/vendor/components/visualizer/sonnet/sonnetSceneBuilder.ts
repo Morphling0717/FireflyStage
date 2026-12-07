@@ -26,6 +26,7 @@ import { resolveSonnetGeoVariant } from './sonnetSpatialMgGeometry';
 import { resolveSonnetBackgroundMgVariant } from './sonnetBackgroundMgVariants';
 import { resolveSonnetBackgroundDecorVariant } from './sonnetBackgroundDecor';
 import { resolveSonnetFixedGeoVariant } from './sonnetFixedGeoVariants';
+import { getStageResScale } from '../../../../utils/stageResScale';
 
 // src/components/visualizer/sonnet/sonnetSceneBuilder.ts
 // Builds one bounded paragraph scene; playback-time mutation remains in the runtime controller.
@@ -222,7 +223,8 @@ export const buildSonnetScene = (
         const segments = linesSegments.flat();
         const wordCount = Math.max(1, segments.filter(segment => segment.isWordLike).length);
         const heroScale = shot.kind === 'type-impact' ? 1.55 : shot.kind === 'quiet-tableau' ? 0.82 : 1;
-        const fontSize = Math.max(24, Math.min(112, (
+        const resScale = getStageResScale(width, height);
+        const fontSize = Math.max(24 * resScale, Math.min(112 * resScale, (
             width / Math.max(7, wordCount * 2.15)
         ) * heroScale * options.lyricsFontScale));
         const views: SegmentView[] = [];
@@ -260,6 +262,7 @@ export const buildSonnetScene = (
         const { layer: haloLayer, filters: haloFilters } = createSonnetHaloLayer(
             pixi,
             postProcessProfile,
+            options.transparentBackground,
         );
         const guideLayer = new Container();
         const textLayer = new Container();
@@ -298,6 +301,7 @@ export const buildSonnetScene = (
                     theme: options.theme,
                     glowEnabled: postProcessProfile.glowStrength > 0,
                     showFixedGeo,
+                    transparentBackground: options.transparentBackground,
                     guideLayer,
                     haloLayer,
                     textLayer,
@@ -371,6 +375,7 @@ export const buildSonnetScene = (
             container,
             postProcessProfile,
             sceneSeed,
+            options.transparentBackground,
         );
         if (sceneFilters.length > 0) {
             // Keep full-scene shaders in viewport space even when visible lyric/decor bounds are smaller.

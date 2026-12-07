@@ -1,5 +1,6 @@
 // Copyright (c) 2026 chthollyphile
 import type { Sprite, Texture } from 'pixi.js';
+import { useVisualizerSettingsStore } from '../../../../stores/useVisualizerSettingsStore';
 import { createRng } from '../hanabiRandom';
 import type { AmbientLayer, BurstEvent, BurstKind, CreateAmbient, HanabiPalette } from '../types';
 import { drawBursts, planBurst, type BurstPlan, type SparkEmit, type SparkTexture } from './burstPlan';
@@ -108,7 +109,7 @@ export const createAmbient: CreateAmbient = (options): AmbientLayer => {
     const starLayer = new pixi.Container();
     const distantLayer = new pixi.Container();
     const distantFlashLayer = new pixi.Container();
-    distantFlashLayer.blendMode = 'add';
+    distantFlashLayer.blendMode = useVisualizerSettingsStore.getState().effectTransparent ? 'normal' : 'add';
     back.addChild(smokeLayer, starLayer, distantLayer, distantFlashLayer);
     const emberLayer = new pixi.Container();
     const bokehLayer = new pixi.Container();

@@ -36,6 +36,7 @@ export const drawRenderTextRun = (
     runEnd: number,
     baseX: number,
     baseY: number,
+    fontPx = 96,
 ) => {
     if (!segment.text || runEnd <= runStart) {
         return;
@@ -50,13 +51,14 @@ export const drawRenderTextRun = (
         return;
     }
 
+    const padY = Math.max(fontPx * 1.6, clipWidth, 128);
     context.save();
     context.beginPath();
     context.rect(
-        baseX + segment.x + clipLeft,
-        baseY - Math.max(clipWidth, 1) - 64,
-        clipWidth,
-        Math.max(128 + clipWidth * 2, 256),
+        baseX + segment.x + clipLeft - 2,
+        baseY - padY,
+        clipWidth + 4,
+        padY * 2,
     );
     context.clip();
     context.fillText(segment.text, baseX + segment.x, baseY);
@@ -222,6 +224,7 @@ export const drawFumeLiveBlock = (
                     localEnd,
                     baseX,
                     baseY,
+                    block.fontPx,
                 );
                 clearCanvasTextGlow(context);
                 runStart = -1;

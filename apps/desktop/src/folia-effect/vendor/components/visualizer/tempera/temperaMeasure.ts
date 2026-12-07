@@ -1,4 +1,5 @@
 import { layoutWithLines, prepareWithSegments } from '@chenglou/pretext';
+import { useVisualizerSettingsStore } from '../../../stores/useVisualizerSettingsStore';
 import type { TemperaSegment } from './types';
 
 // src/components/visualizer/tempera/temperaMeasure.ts
@@ -21,10 +22,23 @@ export interface TemperaMeasureContext {
  */
 const MEASURE_CACHE_LIMIT = 20000;
 const measureCache = new Map<string, number>();
+let measureCacheFontRevision = -1;
 
-const readMeasureCache = (key: string) => measureCache.get(key);
+const ensureMeasureCacheFresh = () => {
+    const rev = useVisualizerSettingsStore.getState().fontRevision;
+    if (rev !== measureCacheFontRevision) {
+        measureCache.clear();
+        measureCacheFontRevision = rev;
+    }
+};
+
+const readMeasureCache = (key: string) => {
+    ensureMeasureCacheFresh();
+    return measureCache.get(key);
+};
 
 const writeMeasureCache = (key: string, width: number) => {
+    ensureMeasureCacheFresh();
     // Plain FIFO eviction: entries are equally cheap to recompute, so the eviction policy only
     // has to bound memory, not predict reuse.
     if (measureCache.size >= MEASURE_CACHE_LIMIT) {

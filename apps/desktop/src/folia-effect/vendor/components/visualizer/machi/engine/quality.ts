@@ -95,8 +95,8 @@ const DEGRADE_STEPS: ((settled: Settled) => Settled | null)[] = [
     s => (s.shadows !== 'off' ? { ...s, shadows: LEVEL_DOWN[s.shadows] } : null),
 ];
 
-/** 原来的门槛（60Hz 上约 48fps 以下）：按刷新间隔算出来的门槛不比它高。 */
-const DEGRADE_MAX_FRAME_MS = 21;
+/** 允许 30fps OBS 浏览器源（33.3ms * 1.33 ≈ 44.3ms）稳定保留特效，不因未开 60fps 误判卡顿。 */
+const DEGRADE_MAX_FRAME_MS = 46;
 /**
  * 门槛最低到这里（90fps）：144、165、240Hz 的屏按刷新间隔乘 DEGRADE_SLACK 算只有 9.2、8.1、5.5 毫秒，100 多 fps 也要降，
  * 一路压到底；刷新率再高也只要求 90fps。
@@ -132,9 +132,9 @@ export interface MachiDegradeState {
 /** 换到别的屏上（刷新率可能不一样）、改了帧率上限时也从这里重新来。 */
 export const createMachiDegradeState = (): MachiDegradeState => ({ refresh: 0, slowChecks: 0, degradedAverage: 0, displayFloor: 0 });
 
-/** 帧时门槛（毫秒）：一帧应有的间隔乘 DEGRADE_SLACK，不低于 90fps 的帧时，不超过原来的 21 毫秒。 */
+/** 帧时门槛（毫秒）：一帧应有的间隔乘 DEGRADE_SLACK，不低于 90fps 的帧时，兼容 30fps OBS 浏览器源。 */
 export const resolveMachiDegradeThreshold = (refresh: number) => (
-    refresh > 0 ? Math.min(DEGRADE_MAX_FRAME_MS, Math.max(DEGRADE_MIN_FRAME_MS, refresh * DEGRADE_SLACK)) : DEGRADE_MAX_FRAME_MS
+    refresh > 0 ? Math.min(DEGRADE_MAX_FRAME_MS, Math.max(DEGRADE_MIN_FRAME_MS, refresh * DEGRADE_SLACK)) : 28
 );
 
 /**

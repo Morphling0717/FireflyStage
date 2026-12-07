@@ -53,26 +53,27 @@ jobs:
           tagName: v__VERSION__
           releaseName: "萤幕 FireflyStage v__VERSION__"
           releaseBody: |
-            ## 萤幕 FireflyStage v__VERSION__（18 套全画幅特效字幕 × PlayerCap v4 纯 Rust 兼容 × 第三方模组沙盒正式版）
+            ## 萤幕 FireflyStage v__VERSION__（特效字幕 OBS 浏览器源「真·所见即所得」正式版）
 
             Windows x64 原生 Rust + Tauri v2 安装包（NSIS `.exe` / 简体中文 MSI `.msi`），**100% 纯 Rust 零 Node / 零 Electron / 零 Sidecar 内核**，双击即用。
-            > **从旧版升级提示**：从 `v0.4.x` / `v0.5.0-beta.*` 覆盖升级时，您所有的本地歌单、黑名单、弹幕规则、OBS 视觉布局与各平台登录态均**无损保留**；若仍在使用 `v0.3.x`，建议先卸载旧版再安装。自 `v0.5.0` 起本项目基于 **GNU AGPL-3.0** 开源。
+            > **从旧版升级提示**：从 `v0.4.x` / `v0.5.0` 覆盖升级时，您所有的本地歌单、黑名单、弹幕规则、OBS 视觉布局与各平台登录态均**无损保留**；若仍在使用 `v0.3.x`，建议先卸载旧版再安装。本项目基于 **GNU AGPL-3.0** 开源。
 
-            ### 核心新特性
-            - **OBS 第 5 独立源 · 18 套文字 PV 特效字幕与全画幅多比例适配（`/effect.html`）**：
-              - 完整内置 18 套文字 PV 动效引擎（DOM / Canvas 2D / PixiJS 8 / Raw WebGL / Three.js 3D）与 6 套可休眠动态背景，并与点歌板、轻量歌词源及主控台实现**物理分包隔离**（零体积与零显存污染）；
-              - **全画幅多比例原生适配**：内置 10 组主流画幅预设（`16:9`、`16:10`、`21:9`、`32:9`、`4:3`、`1:1`、`9:16` 竖屏等）、自定义宽高像素、一键「匹配本机屏幕（高 DPI 自动偶数像素对齐）」与一键「匹配 OBS 画布（OBS WS v5 自动同步）」。
-            - **纯 Rust PlayerCap v4 兼容服务（默认 `127.0.0.1:8765`）**：
-              - 独立端口热启停与 LAN 热重绑，兼容 HTTP（`/health-check` / `/service-status` / `/status` / `/song_info` / `/all_lyrics` / `/lyric`）、`/ws`、`/sse`、分播放器路由及字节级精确 `WATV` v1 二进制 `/audio-ws`（512 点线性频段 + 5 感知频段与 Spectral Flux 节拍检测）。
-            - **浏览器沙盒第三方特效模组系统（兼容 Folium / PixiJS 8 ZIP）**：
-              - 纯 Rust 安全解压校验（防 Zip Slip、禁符号链接、流式字节限额、硬拦截含 Node `main` 脚本），支持在隔离的 `/effect.html` 中热加载社区特效模组并在工坊自动生成参数微调面板。
-            - **独立解耦桌面悬浮穿透提词窗**：
-              - 彻底解耦 OBS 歌词源的上下句开关，即使 OBS 关闭上下句显示，主播端悬浮穿透提词窗仍可独立预览下 1~2 句歌词，并支持字号、译文/音译、时间微调（`±100ms`）与鼠标穿透。
+            ### v0.5.1 核心修复：特效字幕「预览 vs OBS」100% 真·所见即所得
+            - **根治预览与 OBS 文字大小 2×~4.4× 落差（两层统一缩放架构）**：
+              - 工坊预览重构为 **真实 `effW × effH` 逻辑画布渲染 + CSS 等比缩放入框**（如 `2560×1600`、`1920×1080`、`1080×1920`），使预览视口、`vw/vh`、断点、行数与折行位置与 OBS 浏览器源 100% 同一坐标系，并按缩放比自动降采预览后台显存；
+              - 新增 **1080p 基准动态根字号**（`resScale = clamp(min(W, H) / 1080, 0.5, 2.5)`），全面适配 `Classic`/`Partita`/`Tilt`/`Still`/`Monet`/`Pendolo`/`Sonnet`/`Tempera`/`Claddagh`/`Cappella`/`Cadenza`/副字幕层与角落歌卡在 2K/1600p/4K OBS 下的视觉比例；
+              - **接通 `Hanabi` 与 `Lumiere` 未透传的 `lyrics_font_scale`**：调节主控台「歌词字号倍率」现在实时生效于花火与绘光主歌词；
+              - 工坊新增 **三态预览垫底切换**（`透明棋盘` / `深色画面` / `亮色画面`）及 OBS `60fps` 自定义帧率提醒。
+            - **跨 WebView2 / OBS CEF / 双机局域网 100% 一致字体链路**：
+              - Rust 后端新增纯 Rust OpenType `name` 表族名解析（解决 GDI 31 字符截断）、中英别名映射（`/api/fonts/aliases`）及严格白名单的系统字体只读直供端点（`/api/fonts/face`），自定义本机字体经 `@font-face` 在本机 OBS 与双机局域网 OBS 像素级一致渲染，加载完成自动清理 Pretext 与各模式测量缓存；
+              - 重构默认字体栈，移除未打包私有字体名与 `system-ui` 歧义，并采用确定性封面配色种子确保预览与 OBS 配色完全一致。
+            - **OBS 透明离屏合成（OSR）零少特效 & 零少字全量除虫**：
+              - **PixiJS 8 全家桶保护**：新增最大单边 `≤ 3840px` 显存安全封顶（避免 `2560×1600 @ 2x` 跌入 `8192×8192` 纹理池爆表）；修复 `pixiWebGLContext` 死代码检查、`Hanabi` `CanvasSource` 小数分辨率清空画布 Bug、`Sonnet` 透明模式纯黑暗角框、`Tempera` 透明反转误判、以及 `Lumiere` 透明模式柔和径向对比底晕；
+              - **透明合成与 3D 保真**：修复 `Pendolo` 透明节拍光环与 WebGL 预乘 Alpha、`Machi` 天空霓虹/雨丝 Alpha 丢失及 30fps OBS 误降级、`Diorama` `-10000px` 辉光被 CEF 剔除与透明黑雾、`Nebbia` 预乘 Alpha 截断与复杂汉字骨架抗缺笔画；
+              - **零少字与排版加固**：整行 LRC 智能无损分词、尾字时间戳钳制与 `words`/`fullText` 对齐、合唱短行保护；修复 `Tilt` 非法 `ctx.font` 语法裁字、`Cappella` 气泡底行裁切、`Fume` 大字号竖向裁切，并默认开启 `Classic`/`Partita` `avoidOverlap` 防长句重叠裁边。
 
-            ### v0.5.0 地毯式除虫与音画同步全面加固
-            - **内外全链路音画同步根治**：修复 WinRT GSMTC 外部播放器暂停数秒后恢复时的时钟前跳（实测 Spotify 暂停 6 秒零漂移零跳变）、修复网易云内存时钟与全民K歌暂停冻结/宽限切换、`mpv` 真实进度上报、前端 `performance.now()` 单调外推锚点、切歌防旧词闪现与 `webglcontextlost` 自愈；
-            - **B 站 BV 视频免歌词与倍速隔离**：`bilibili-video`（`VideoStage` / `AudioOnly` 双模式）彻底跳过歌词搜索与补词，过滤 B 站桌面客户端 GSMTC 干扰（保留 B 站音频区 `au` 正常歌词），且切离视频自动复位 `1.0x` 倍速不串台；
-            - **实机与细节修复**：修复 HTTP JSON 缺少 `charset=utf-8` 导致的配置文字乱码与启动自愈、`Partita` / `Diorama` 暂停态首帧空白、工坊左侧预览卡片粘性吸顶、规则页失焦即点防回滚、`音量 1%` 弹幕指令限幅、备份密钥脱敏与恢复保留原密码，以及 Tauri 异步命令防阻塞。
+            ### 同时完整包含 v0.5.0 全部核心特性
+            - 18 套文字 PV 特效字幕多比例独立源（`/effect.html`）、纯 Rust PlayerCap v4 兼容服务（`8765`）、浏览器沙盒第三方 Folium / PixiJS 8 模组导入、独立解耦悬浮穿透提词窗、B 站 BV 免歌词与倍速隔离、以及内外全链路音画同步加固。
           releaseDraft: false
           prerelease: false
 

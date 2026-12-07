@@ -13,6 +13,7 @@ import {
 } from '../../../services/beatFx/beatFxLive';
 import { resolveLucideIconNames } from '../../../services/lucideIconResolver';
 import { resolveLyricPixelRatio } from '../../../utils/lyricRenderQuality';
+import { clampBackingResolution } from '../../../../utils/stageResScale';
 import { beatImpact, downbeatImpact } from '../../../stores/motionSignals';
 import { loadPixi } from '../pixi/loadPixi';
 import { linkPixiPrograms } from '../pixi/pixiProgramLinks';
@@ -65,6 +66,8 @@ export interface HanabiRuntimeOptions {
     metadata: HanabiCreditsMetadata;
     /** 分辨率倍数（乘在 resolveBaseResolution 上）；预览传 1。 */
     renderScale: LyricRenderScale;
+    /** 歌词字号倍率（由主控台「歌词字号倍率」透传）。 */
+    fontScale?: number;
     /** MSAA：建上下文时定，原来写死关着。 */
     antialias: boolean;
     signal?: AbortSignal;
@@ -79,8 +82,16 @@ const DARK_SKY = 0.5;
 const NIGHT_BACKGROUND = '#0b0d24';
 
 /** 实际的渲染倍率：花火自己的像素密度（resolveHanabiBaseResolution）乘上用户选的分辨率倍数（>1 时封顶 3，见 utils/lyricRenderQuality.ts）。 */
-const resolveRenderResolution = (devicePixelRatio: number, scale: LyricRenderScale) => (
-    resolveLyricPixelRatio(resolveHanabiBaseResolution(devicePixelRatio), scale)
+const resolveRenderResolution = (
+    width: number,
+    height: number,
+    devicePixelRatio: number,
+    scale: LyricRenderScale,
+) => clampBackingResolution(
+    width,
+    height,
+    resolveLyricPixelRatio(resolveHanabiBaseResolution(devicePixelRatio), scale),
+    3840,
 );
 
 export class HanabiPixiRuntime {
@@ -147,7 +158,7 @@ export class HanabiPixiRuntime {
         const app = new pixi.Application();
         const width = Math.max(options.host.clientWidth, MIN_WIDTH);
         const height = Math.max(options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveRenderResolution(window.devicePixelRatio, options.renderScale);
+        const resolution = resolveRenderResolution(width, height, window.devicePixelRatio, options.renderScale);
         await app.init({
             width,
             height,
@@ -213,7 +224,7 @@ export class HanabiPixiRuntime {
         if (this.destroyed) return false;
         const width = Math.max(this.options.host.clientWidth, MIN_WIDTH);
         const height = Math.max(this.options.host.clientHeight, MIN_HEIGHT);
-        const resolution = resolveRenderResolution(window.devicePixelRatio, this.options.renderScale);
+        const resolution = resolveRenderResolution(width, height, window.devicePixelRatio, this.options.renderScale);
         if (width === this.width && height === this.height && resolution === this.renderResolution) return false;
         this.width = width;
         this.height = height;
@@ -276,6 +287,7 @@ export class HanabiPixiRuntime {
             tuning: this.options.tuning,
             textures: this.texturesNow(),
             showText: this.options.showText,
+            fontScale: this.options.fontScale ?? 1,
             motifs: this.motifs(),
             songTitle: this.options.metadata.title?.trim() || null,
             songArtist: this.options.metadata.artist?.trim() || null,
@@ -542,6 +554,16 @@ export class HanabiPixiRuntime {
         // 还没装好（第一帧前）时 install 里的 resizeToHost 会按新倍数来。
         if (this.width === 0) return;
         if (this.resizeToHost(false) && this.options.paused) this.renderOnce();
+    }
+
+    /** 就地更新歌词字号倍率：字号烘焙在字形图集与排版里，变更时防抖重建场景。 */
+    setFontScale(fontScale: number) {
+        const next = Number.isFinite(fontScale) && fontScale > 0 ? fontScale : 1;
+        if (this.destroyed || Math.abs((this.options.fontScale ?? 1) - next) < 1e-4) return;
+        this.options.fontScale = next;
+        if (this.width === 0) return;
+        this.scheduleRebuild();
+        if (this.options.paused) this.renderOnce();
     }
 
     setShowText(showText: boolean) {

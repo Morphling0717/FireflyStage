@@ -322,7 +322,7 @@ const VisualizerCadenza: React.FC<VisualizerProps> = (props) => {
                     placementIndex += 1;
                     const progress = getWordProgress(time, wordRevealMode, placement.word);
                     const passedAlpha = isInstantWordReveal
-                        ? 0
+                        ? 0.35
                         : theme.animationIntensity === 'chaotic'
                             ? 0.9
                             : 0.82;

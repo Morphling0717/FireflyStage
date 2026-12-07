@@ -182,10 +182,13 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
         [subtitleTheme, theme],
     );
     const fontScale = monetTuning.fontScale;
-    // Scales the whole composition up on very wide displays; 1 below 2xl, so nothing else changes.
-    // Driven by the observed shell width so a resize re-lays the scene out instead of keeping the
-    // width read at mount, and so an embedded preview scales by its own box, not by the display.
-    const largeScreenScale = resolveMonetLargeScreenScale(shellWidth);
+    const resScale = typeof window !== 'undefined'
+        ? Math.max(0.5, Math.min(2.5, Math.min(window.innerWidth || 1920, window.innerHeight || 1080) / 1080))
+        : 1;
+    // Scales the whole composition up on very wide displays at 1080p; when root `rem` already scales
+    // with `resScale` (>1.05 on 1600p/4K), avoid double-scaling fonts while still scaling raw-px rail caps.
+    const largeScreenScale = resScale > 1.05 ? 1 : resolveMonetLargeScreenScale(shellWidth);
+    const layoutPxScale = resScale * largeScreenScale;
     const lyricFontPx = resolveClampFontPx(
         1.34,
         2.75,
@@ -193,9 +196,9 @@ const VisualizerMonet: React.FC<VisualizerMonetProps> = (props) => {
     ) * fontScale * largeScreenScale;
     const inactiveFontPx = resolveClampFontPx(1.08, 2, 1.48) * fontScale * largeScreenScale;
     const translationFontPx = resolveClampFontPx(0.94, 1.28, 1.14) * fontScale * subtitleFontScale * largeScreenScale;
-    const rowMaxWidthPx = Math.round(MONET_ROW_BASE_MAX_WIDTH_PX * largeScreenScale);
-    const portraitMaxPx = Math.round(MONET_PORTRAIT_BASE_MAX_PX * largeScreenScale);
-    const portraitInnerMaxPx = Math.round(MONET_PORTRAIT_INNER_BASE_MAX_PX * largeScreenScale);
+    const rowMaxWidthPx = Math.round(MONET_ROW_BASE_MAX_WIDTH_PX * layoutPxScale);
+    const portraitMaxPx = Math.round(MONET_PORTRAIT_BASE_MAX_PX * layoutPxScale);
+    const portraitInnerMaxPx = Math.round(MONET_PORTRAIT_INNER_BASE_MAX_PX * layoutPxScale);
     const titleMaxRem = (2.8 * largeScreenScale).toFixed(3);
     const artistMaxRem = (1.8 * largeScreenScale).toFixed(3);
 

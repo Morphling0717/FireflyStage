@@ -185,7 +185,9 @@ void main() {
     a = clamp(1.0 - length(v_uv), 0.0, 1.0);
     a *= a;
   }
-  outColor = v_color * a;
+  vec4 c = v_color * a;
+  float maxRgb = max(c.r, max(c.g, c.b));
+  outColor = vec4(c.rgb, clamp(max(c.a, maxRgb), 0.0, 1.0));
 }
 `;
 
@@ -769,7 +771,7 @@ export class PendoloClockworkRenderer {
         gl.uniform1f(this.fxUniformDpr, dpr);
         setProjectionUniforms(gl, this.fxProjection, input);
         gl.uniform1f(this.fxUniformHeight, input.parallaxScalePx ?? 0);
-        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.drawArrays(gl.TRIANGLES, 0, count);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.bindVertexArray(null);

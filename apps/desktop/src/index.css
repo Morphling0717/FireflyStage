@@ -15,7 +15,7 @@
   }
 
   body {
-    font-family: "PingFang SC", "Microsoft YaHei UI", "Hiragino Sans GB", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Hiragino Sans GB", "Segoe UI", Arial, sans-serif;
   }
 }
 
@@ -51,6 +51,20 @@
     linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.055) 75%);
   background-size: 20px 20px;
   background-position: 0 0, 0 10px, 10px -10px, -10px 0px;
+}
+
+.preview-backdrop-dark {
+  background:
+    radial-gradient(60% 70% at 22% 28%, rgba(56, 189, 248, 0.24), transparent 65%),
+    radial-gradient(55% 65% at 78% 72%, rgba(244, 114, 182, 0.2), transparent 68%),
+    linear-gradient(135deg, #0b1020 0%, #15192e 52%, #0a0f1c 100%);
+}
+
+.preview-backdrop-light {
+  background:
+    radial-gradient(58% 68% at 24% 25%, rgba(251, 191, 36, 0.22), transparent 64%),
+    radial-gradient(62% 72% at 80% 78%, rgba(96, 165, 250, 0.22), transparent 66%),
+    linear-gradient(135deg, #f8fafc 0%, #e2e8f0 52%, #f1f5f9 100%);
 }
 
 @keyframes spin-slow {
