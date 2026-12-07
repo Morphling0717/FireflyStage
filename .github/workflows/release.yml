@@ -42,7 +42,8 @@ jobs:
         run: |
           pnpm install
           pnpm build
-          node ../../scripts/verify-effect-bundle-isolation.mjs
+      - name: Verify effect bundle isolation
+        run: node scripts/verify-effect-bundle-isolation.mjs
       - name: Build Tauri v2 Windows installer (.exe / .msi)
         uses: tauri-apps/tauri-action@v0
         env:

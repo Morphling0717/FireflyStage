@@ -9,8 +9,10 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const distDir = path.resolve(process.cwd(), "apps/desktop/dist");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const distDir = path.resolve(repoRoot, "apps/desktop/dist");
 if (!fs.existsSync(distDir)) {
   console.error(`[isolation] dist dir not found: ${distDir}`);
   process.exit(1);
