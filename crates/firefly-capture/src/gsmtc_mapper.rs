@@ -56,6 +56,17 @@ pub fn is_wesing_aumid(aumid: &str) -> bool {
     lower.contains("wesing") || lower.contains("ksongs")
 }
 
+/// Returns true if the AUMID belongs to Bilibili PC desktop video client (`bilibili.exe`),
+/// which plays non-music videos and should not trigger external music lyric enrichment.
+pub fn is_bilibili_video_client_aumid(aumid: &str) -> bool {
+    let lower = aumid.trim().to_ascii_lowercase();
+    lower == "bilibili"
+        || lower.contains("bilibili.exe")
+        || lower.contains("com.bilibili")
+        || lower.contains("bilibili-desktop")
+        || lower.contains("bilibiliclient")
+}
+
 /// Returns true if the AUMID corresponds to a common web browser (including Mozilla/Gecko
 /// 16-hex installation-hash AUMIDs used by Firefox / Zen / Floorp / LibreWolf and TheBrowserCompany Dia / Arc).
 pub fn is_browser_aumid(aumid: &str) -> bool {
@@ -127,7 +138,10 @@ pub fn should_ignore_aumid(
     ignore_browsers: bool,
     ignored_apps: &[String],
 ) -> bool {
-    if is_self_aumid(aumid) || is_wesing_aumid(aumid) {
+    if is_self_aumid(aumid)
+        || is_wesing_aumid(aumid)
+        || is_bilibili_video_client_aumid(aumid)
+    {
         return true;
     }
     if ignore_browsers && is_browser_aumid(aumid) {
@@ -456,6 +470,8 @@ mod tests {
         assert!(is_self_aumid("firefly-stage-desktop.exe"));
         assert!(is_self_aumid("io.github.morphling0717.fireflystage"));
         assert!(is_wesing_aumid("WeSing.exe"));
+        assert!(should_ignore_aumid("bilibili.exe", false, &[]));
+        assert!(should_ignore_aumid("com.bilibili.desktop", false, &[]));
 
         assert!(should_ignore_aumid("MSEdge", true, &[]));
         assert!(!should_ignore_aumid("MSEdge", false, &[]));

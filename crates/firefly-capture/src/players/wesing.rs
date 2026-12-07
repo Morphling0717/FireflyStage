@@ -482,7 +482,6 @@ mod imp {
                 continue;
             }
 
-            let now_ms = chrono::Utc::now().timestamp_millis();
             // Poll or rediscover `LyricHost` & `CAudioDecodeForPCM`
             let mut need_rescan = false;
             if let Some(host_addr) = st.lyric_host_addr {
@@ -638,7 +637,9 @@ mod imp {
                 }
             }
 
-            // Read PCM primary clock (`CAudioDecodeForPCM`)
+            // Read PCM primary clock (`CAudioDecodeForPCM`) using a fresh wall timestamp
+            // captured AFTER any incremental heap scan / QRC disk load to prevent phantom drift.
+            let pcm_now_ms = chrono::Utc::now().timestamp_millis();
             let mut song_mid = extract_song_mid_from_qrc_path(&st.last_main_qrc_path);
             let (position_secs, duration_secs, is_paused, sampled_at_ms) =
                 if let Some(pcm_addr) = st.pcm_decoder_addr {
@@ -648,7 +649,7 @@ mod imp {
                         .unwrap_or_default();
                     if !pcm_path.is_empty() && pcm_path != st.last_pcm_path {
                         st.last_pcm_path = pcm_path.clone();
-                        st.clock.reset_for_new_track(now_ms);
+                        st.clock.reset_for_new_track(pcm_now_ms);
                     }
                     if let Some(mid) = extract_song_mid_from_pcm_path(&pcm_path) {
                         song_mid = Some(mid);
@@ -659,7 +660,7 @@ mod imp {
                         if total_bytes > 0 {
                             let sample =
                                 st.clock
-                                    .update(total_bytes, decoded_bytes, now_ms, in_move_size);
+                                    .update(total_bytes, decoded_bytes, pcm_now_ms, in_move_size);
                             // Anchor `sampled_at_ms` to `last_advance_wall_ms` during active playback so
                             // sub-chunk rAF interpolation flows smoothly without 4Hz backward snaps!
                             let anchor_ms = if !sample.is_paused
@@ -668,7 +669,7 @@ mod imp {
                             {
                                 st.clock.last_advance_wall_ms()
                             } else {
-                                now_ms
+                                pcm_now_ms
                             };
                             st.last_position_secs = sample.position_secs;
                             st.last_duration_secs = sample.duration_secs;
@@ -680,14 +681,14 @@ mod imp {
                             )
                         } else {
                             // Transient 0-byte read during decoder teardown -> hold last known values
-                            (st.last_position_secs, st.last_duration_secs, true, now_ms)
+                            (st.last_position_secs, st.last_duration_secs, true, pcm_now_ms)
                         }
                     } else {
                         // Transient ReadProcessMemory failure -> never feed (0, 0) into PcmClockMonitor!
-                        (st.last_position_secs, st.last_duration_secs, true, now_ms)
+                        (st.last_position_secs, st.last_duration_secs, true, pcm_now_ms)
                     }
                 } else {
-                    (0.0, 0.0, true, now_ms)
+                    (0.0, 0.0, true, pcm_now_ms)
                 };
 
             let title = window_title_song

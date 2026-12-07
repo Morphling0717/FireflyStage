@@ -747,11 +747,17 @@ pub fn fill_cantonese_roma_words(primary_lines: &mut [LyricLine], roma_track: &L
         };
         let min_t = now_t - prev_tol;
         let max_t = now_t + next_tol;
-        let start = roma_track.lines.partition_point(|l| l.time < min_t);
+        let start = roma_track
+            .lines
+            .partition_point(|l| l.display_start() < min_t)
+            .saturating_sub(1);
         let mut best: Option<(f64, &LyricLine)> = None;
         for cand in &roma_track.lines[start..] {
-            if cand.time > max_t {
+            if cand.display_start() > max_t && cand.time > max_t {
                 break;
+            }
+            if cand.time < min_t || cand.time > max_t {
+                continue;
             }
             let cleaned = sanitize_translation_text(&cand.text);
             if cleaned.is_empty() {
@@ -797,11 +803,17 @@ fn find_aligned_aux_line<'a>(
     let min_t = now_time - prev_tol;
     let max_t = now_time + next_tol;
 
-    let start_idx = aux.lines.partition_point(|l| l.time < min_t);
+    let start_idx = aux
+        .lines
+        .partition_point(|l| l.display_start() < min_t)
+        .saturating_sub(1);
     let mut best: Option<(f64, &LyricLine)> = None;
     for candidate in &aux.lines[start_idx..] {
-        if candidate.time > max_t {
+        if candidate.display_start() > max_t && candidate.time > max_t {
             break;
+        }
+        if candidate.time < min_t || candidate.time > max_t {
+            continue;
         }
         let cleaned = sanitize_translation_text(&candidate.text);
         if cleaned.is_empty() {

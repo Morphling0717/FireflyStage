@@ -14,7 +14,14 @@
     "strict": true,
     "noUnusedLocals": false,
     "noUnusedParameters": false,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "baseUrl": ".",
+    "paths": {
+      "react-i18next": ["./src/folia-effect/shims/i18nShim.ts"],
+      "@/mods/folium/registries/tunings": [
+        "./src/folia-effect/vendor/mods/folium/registries/tunings.tsx"
+      ]
+    }
   },
   "include": ["src"]
 }

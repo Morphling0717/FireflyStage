@@ -35,7 +35,10 @@ export const App: React.FC = () => {
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [fallbackUpdate, setFallbackUpdate] = useState<UpdateCheckResult | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const updateModalOpenRef = useRef(false);
+  updateModalOpenRef.current = updateModalOpen;
   const [videoSeekSignal, setVideoSeekSignal] = useState<{
     seq: number;
     trackId: string;
@@ -81,6 +84,12 @@ export const App: React.FC = () => {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.repeat) return;
+      if (
+        updateModalOpenRef.current ||
+        document.querySelector('[role="dialog"], [aria-modal="true"], .fixed.inset-0')
+      ) {
+        return;
+      }
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName?.toLowerCase();
       if (tag === "textarea" || tag === "select" || target?.isContentEditable) {
@@ -106,22 +115,22 @@ export const App: React.FC = () => {
       if (e.code === "Space" && !e.altKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
         if (snap.now_playing && snap.status !== "error") {
-          fireflyApi.togglePause();
+          fireflyApi.togglePause().catch(() => {});
         } else if (getAutoPlayMode(snap.config.diange) !== "manual_all") {
-          fireflyApi.playNext();
+          fireflyApi.playNext().catch(() => {});
         }
       } else if (e.altKey && e.code === "ArrowRight") {
         e.preventDefault();
-        fireflyApi.playNext();
+        fireflyApi.playNext().catch(() => {});
       } else if (e.altKey && e.code === "ArrowUp") {
         e.preventDefault();
-        fireflyApi.setVolume(Math.min(1, snap.config.volume + 0.05));
+        fireflyApi.setVolume(Math.min(1, snap.config.volume + 0.05)).catch(() => {});
       } else if (e.altKey && e.code === "ArrowDown") {
         e.preventDefault();
-        fireflyApi.setVolume(Math.max(0, snap.config.volume - 0.05));
+        fireflyApi.setVolume(Math.max(0, snap.config.volume - 0.05)).catch(() => {});
       } else if (e.code === "KeyM" && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
-        fireflyApi.setMuted(!snap.config.muted);
+        fireflyApi.setMuted(!snap.config.muted).catch(() => {});
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -166,11 +175,15 @@ export const App: React.FC = () => {
   };
 
   const handleDownloadUpdate = async () => {
+    if (downloadingUpdate) return;
+    setDownloadingUpdate(true);
     try {
       const res = await fireflyApi.downloadUpdate();
       setFallbackUpdate(res);
     } catch (e) {
       pushLocalToast("error", "下载更新失败", String(e));
+    } finally {
+      setDownloadingUpdate(false);
     }
   };
 
@@ -458,10 +471,17 @@ export const App: React.FC = () => {
                   (activeUpdate.stage === "available" || activeUpdate.stage === "error") && (
                     <button
                       onClick={handleDownloadUpdate}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300"
+                      disabled={downloadingUpdate}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-60"
                     >
-                      <Download className="h-3.5 w-3.5" />
-                      {activeUpdate.stage === "error"
+                      {downloadingUpdate ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Download className="h-3.5 w-3.5" />
+                      )}
+                      {downloadingUpdate
+                        ? "正在启动下载..."
+                        : activeUpdate.stage === "error"
                         ? "重试高速下载"
                         : `应用内高速下载${
                             activeUpdate.installer_size

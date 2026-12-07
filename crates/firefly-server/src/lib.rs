@@ -1,11 +1,14 @@
+pub mod playercap;
 pub mod proxy;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, Extensions, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Json};
 use axum::routing::{get, post};
 use axum::Router;
+use base64::Engine as _;
 use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
 use firefly_core::event::EngineEvent;
 use firefly_core::model::{
@@ -83,8 +86,11 @@ fn is_allowed_cors_origin(origin: &HeaderValue, req: &axum::http::request::Parts
     let path = req.uri.path();
     if path.starts_with("/proxy/")
         || path.starts_with("/api/capture/cover/")
+        || path.starts_with("/effects/")
         || path == "/overlay.html"
         || path == "/overlay"
+        || path == "/effect.html"
+        || path == "/effect"
     {
         return true;
     }
@@ -236,7 +242,37 @@ struct ReorderBody {
     to: usize,
 }
 
+/// Ensure all `application/json` responses explicitly advertise `charset=utf-8` so legacy HTTP
+/// clients (such as Windows PowerShell 5.1 `Invoke-RestMethod`) never fall back to ISO-8859-1
+/// and corrupt non-ASCII UTF-8 strings into mojibake.
+pub(crate) async fn ensure_json_utf8_charset(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut resp = next.run(req).await;
+    if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
+        if let Ok(ct_str) = ct.to_str() {
+            if ct_str.trim().eq_ignore_ascii_case("application/json") {
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json; charset=utf-8"),
+                );
+            }
+        }
+    }
+    resp
+}
+
 pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>) -> Router {
+    let playercap_rt = playercap::PlayerCapRuntime::new(Arc::clone(&engine));
+    build_router_with_playercap(engine, static_dist_dir, playercap_rt)
+}
+
+pub fn build_router_with_playercap(
+    engine: Arc<FireflyEngine>,
+    static_dist_dir: Option<PathBuf>,
+    playercap_rt: Arc<playercap::PlayerCapRuntime>,
+) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(is_allowed_cors_origin))
         .allow_methods(Any)
@@ -317,11 +353,31 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
         .route("/api/auth/qr_poll", post(api_qr_poll))
         .route("/api/auth/cookie", post(api_set_cookie))
         .route("/api/auth/logout", post(api_logout))
-        .route("/overlay", get(serve_overlay_fallback));
+        .route(
+            "/api/playercap/status",
+            get({
+                let pc_rt = Arc::clone(&playercap_rt);
+                move || {
+                    let rt = Arc::clone(&pc_rt);
+                    async move { Json(rt.status()) }
+                }
+            }),
+        )
+        .route("/api/effects/mods", get(api_list_effect_mods))
+        .route(
+            "/api/effects/mods/import",
+            post(api_import_effect_mod).layer(DefaultBodyLimit::max(48 * 1024 * 1024)),
+        )
+        .route("/api/effects/mods/toggle", post(api_toggle_effect_mod))
+        .route("/api/effects/mods/delete", post(api_delete_effect_mod))
+        .route("/effects/{mod_id}/{*path}", get(api_serve_effect_mod_asset))
+        .route("/overlay", get(serve_overlay_fallback))
+        .route("/effect", get(serve_effect_fallback));
 
     if let Some(dir) = static_dist_dir {
         if dir.is_dir() {
             let overlay_html = dir.join("overlay.html");
+            let effect_html = dir.join("effect.html");
             let serve_dir = ServeDir::new(dir).append_index_html_on_directories(true);
             router = router
                 .route(
@@ -340,11 +396,30 @@ pub fn build_router(engine: Arc<FireflyEngine>, static_dist_dir: Option<PathBuf>
                         }
                     }),
                 )
+                .route(
+                    "/effect.html",
+                    get(move || async move {
+                        match tokio::fs::read_to_string(&effect_html).await {
+                            Ok(html) => (
+                                [(
+                                    axum::http::header::CACHE_CONTROL,
+                                    "no-store, no-cache, must-revalidate",
+                                )],
+                                Html(html),
+                            )
+                                .into_response(),
+                            Err(_) => (StatusCode::NOT_FOUND, "effect.html not built").into_response(),
+                        }
+                    }),
+                )
                 .fallback_service(serve_dir);
         }
     }
 
-    router.layer(cors).with_state(engine)
+    router
+        .layer(axum::middleware::from_fn(ensure_json_utf8_charset))
+        .layer(cors)
+        .with_state(engine)
 }
 
 /// Spawn the Axum HTTP + WebSocket + Media Proxy server in the background.
@@ -354,10 +429,25 @@ pub fn spawn_server(
     allow_lan: bool,
     static_dist_dir: Option<PathBuf>,
 ) -> tokio::task::JoinHandle<()> {
+    let playercap_rt = playercap::PlayerCapRuntime::new(Arc::clone(&engine));
+    spawn_server_with_playercap(engine, port, allow_lan, static_dist_dir, playercap_rt)
+}
+
+/// Spawn the Axum HTTP + WebSocket + Media Proxy server alongside a caller-shared `PlayerCapRuntime`
+/// so desktop shells (Tauri) can query live PlayerCap v4 server metrics directly via IPC.
+pub fn spawn_server_with_playercap(
+    engine: Arc<FireflyEngine>,
+    port: u16,
+    allow_lan: bool,
+    static_dist_dir: Option<PathBuf>,
+    playercap_rt: Arc<playercap::PlayerCapRuntime>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let _pc_supervisor = playercap::spawn_playercap_supervisor(Arc::clone(&playercap_rt));
+
         let host = if allow_lan { [0, 0, 0, 0] } else { [127, 0, 0, 1] };
         let addr = SocketAddr::from((host, port));
-        let app = build_router(Arc::clone(&engine), static_dist_dir);
+        let app = build_router_with_playercap(Arc::clone(&engine), static_dist_dir, playercap_rt);
 
         match tokio::net::TcpListener::bind(addr).await {
             Ok(listener) => {
@@ -397,6 +487,22 @@ async fn serve_overlay_fallback() -> Html<&'static str> {
 </head>
 <body style="background:transparent;color:#f5b95f;font-family:sans-serif;padding:16px;">
   正在跳转到 FireflyStage OBS 叠加层...
+</body>
+</html>"#,
+    )
+}
+
+async fn serve_effect_fallback() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="refresh" content="0; url=/effect.html" />
+  <title>FireflyStage Effect Lyrics</title>
+</head>
+<body style="background:transparent;color:#f5b95f;font-family:sans-serif;padding:16px;">
+  正在跳转到萤幕特效字幕源...
 </body>
 </html>"#,
     )
@@ -1117,20 +1223,37 @@ fn filter_redacted_obs_password(password: Option<String>) -> Option<String> {
 }
 
 async fn api_obs_probe(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<ObsConnBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机连接或修改 OBS WebSocket 配置" })),
+        )
+            .into_response();
+    }
     Json(
         engine
             .probe_obs(body.host, body.port, filter_redacted_obs_password(body.password))
             .await,
     )
+    .into_response()
 }
 
 async fn api_obs_inject(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<ObsInjectBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机注入或修改 OBS 场景源" })),
+        )
+            .into_response();
+    }
     match engine
         .inject_obs_sources(
             body.scene_name,
@@ -1152,9 +1275,17 @@ async fn api_obs_inject(
 }
 
 async fn api_obs_refresh(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<ObsConnBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机刷新 OBS 源" })),
+        )
+            .into_response();
+    }
     match engine
         .refresh_obs_sources(
             body.host,
@@ -1370,11 +1501,13 @@ async fn api_update_config(
             )
                 .into_response();
         }
-        // Protect host filesystem, OBS credentials, and server port from unauthenticated LAN peers
+        // Protect host filesystem, OBS credentials, saved room secrets, PlayerCap server, and server port from unauthenticated LAN peers
         cfg.textinfo.output_dir = current.textinfo.output_dir;
         cfg.local_music_dirs = current.local_music_dirs;
         cfg.obs_ws = current.obs_ws;
+        cfg.saved_rooms = current.saved_rooms;
         cfg.server_port = current.server_port;
+        cfg.playercap_compat = current.playercap_compat;
     }
     match engine.update_config(cfg) {
         Ok(_) => StatusCode::NO_CONTENT.into_response(),
@@ -1409,40 +1542,70 @@ async fn api_remove_blacklist(
 }
 
 async fn api_connect_room(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<RoomConnectBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机连接或修改直播间配置" })),
+        )
+            .into_response();
+    }
     engine.connect_room(body.room_id, body.cookie);
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
-async fn api_disconnect_room(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+async fn api_disconnect_room(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     engine.disconnect_room();
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_connect_room_profile(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(profile): Json<SavedRoomProfile>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机连接或修改直播间档案" })),
+        )
+            .into_response();
+    }
     engine.connect_room_profile(profile);
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_disconnect_room_slot(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<IdBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     engine.disconnect_room_slot(&body.id);
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_remove_room_profile(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<IdBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     engine.remove_room_profile(&body.id);
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_mock_danmaku(
@@ -1500,9 +1663,17 @@ async fn api_qr_poll(
 }
 
 async fn api_set_cookie(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<CookieBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机修改音源登录凭据" })),
+        )
+            .into_response();
+    }
     match engine.set_provider_cookie(&body.provider, &body.cookie).await {
         Ok(st) => (StatusCode::OK, Json(st)).into_response(),
         Err(e) => (
@@ -1514,11 +1685,15 @@ async fn api_set_cookie(
 }
 
 async fn api_logout(
+    ext: Extensions,
     State(engine): State<Arc<FireflyEngine>>,
     Json(body): Json<ProviderBody>,
 ) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let _ = engine.logout_provider(&body.provider).await;
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn api_export_backup(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
@@ -1540,7 +1715,9 @@ async fn api_import_backup(
         bundle.config.textinfo.output_dir = current.textinfo.output_dir;
         bundle.config.local_music_dirs = current.local_music_dirs;
         bundle.config.obs_ws = current.obs_ws;
+        bundle.config.saved_rooms = current.saved_rooms;
         bundle.config.server_port = current.server_port;
+        bundle.config.playercap_compat = current.playercap_compat;
     }
     match engine.import_backup(bundle) {
         Ok(msg) => (StatusCode::OK, Json(serde_json::json!({ "message": msg }))).into_response(),
@@ -1602,6 +1779,137 @@ async fn api_open_data_dir(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportEffectModJsonBody {
+    zip_base64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToggleEffectModBody {
+    id: String,
+    enabled: bool,
+}
+
+async fn api_list_effect_mods(State(engine): State<Arc<FireflyEngine>>) -> impl IntoResponse {
+    Json(engine.list_effect_mods())
+}
+
+async fn api_import_effect_mod(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+    body: Bytes,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机导入特效模组" })),
+        )
+            .into_response();
+    }
+    let zip_bytes = if body.starts_with(b"PK") {
+        body.to_vec()
+    } else {
+        match serde_json::from_slice::<ImportEffectModJsonBody>(&body) {
+            Ok(parsed) => match base64::engine::general_purpose::STANDARD
+                .decode(parsed.zip_base64.trim())
+            {
+                Ok(decoded) => decoded,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "无效的 ZIP Base64 数据" })),
+                    )
+                        .into_response();
+                }
+            },
+            Err(_) => body.to_vec(),
+        }
+    };
+
+    match engine.import_effect_mod_zip(&zip_bytes) {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_toggle_effect_mod(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<ToggleEffectModBody>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机启用或停用特效模组" })),
+        )
+            .into_response();
+    }
+    match engine.toggle_effect_mod(&body.id, body.enabled) {
+        Ok(info) => (StatusCode::OK, Json(info)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_delete_effect_mod(
+    ext: Extensions,
+    State(engine): State<Arc<FireflyEngine>>,
+    Json(body): Json<IdBody>,
+) -> impl IntoResponse {
+    if !is_loopback_peer(&ext) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "安全限制：仅允许本机删除特效模组" })),
+        )
+            .into_response();
+    }
+    match engine.delete_effect_mod(&body.id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_serve_effect_mod_asset(
+    State(engine): State<Arc<FireflyEngine>>,
+    Path((mod_id, rel_path)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let Ok((file_path, mime)) = engine.resolve_effect_mod_file(&mod_id, &rel_path) else {
+        return (StatusCode::NOT_FOUND, "Effect mod asset not found").into_response();
+    };
+    match tokio::fs::read(&file_path).await {
+        Ok(bytes) => {
+            let mut resp = (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, "no-store, no-cache, must-revalidate"),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                ],
+                bytes,
+            )
+                .into_response();
+            if mime.starts_with("image/svg+xml") {
+                resp.headers_mut()
+                    .insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox"));
+            }
+            resp
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "Effect mod asset unreadable").into_response(),
     }
 }
 
@@ -2009,6 +2317,210 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(miss.status(), reqwest::StatusCode::NOT_FOUND);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn effect_html_route_serves_no_store_independently_of_overlay_html() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "firefly-effect-route-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dist_dir = tmp_dir.join("dist");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::write(
+            dist_dir.join("overlay.html"),
+            "<!doctype html><html><body>OVERLAY</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            dist_dir.join("effect.html"),
+            "<!doctype html><html><body>EFFECT_STAGE</body></html>",
+        )
+        .unwrap();
+
+        let engine = FireflyEngine::new(Some(tmp_dir.clone())).expect("init engine");
+        let app = build_router(engine, Some(dist_dir));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        let resp = http
+            .get(format!("http://{addr}/effect.html"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-cache, must-revalidate")
+        );
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("EFFECT_STAGE"));
+
+        let redir = http
+            .get(format!("http://{addr}/effect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(redir.status(), reqwest::StatusCode::OK);
+        assert!(redir.text().await.unwrap().contains("/effect.html"));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn effect_mods_import_serve_and_reject_node_main_over_http() {
+        use std::io::{Cursor, Write};
+        use zip::write::SimpleFileOptions;
+
+        fn build_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut buf);
+                let opts = SimpleFileOptions::default();
+                for (name, data) in entries {
+                    zw.start_file(*name, opts).unwrap();
+                    zw.write_all(data).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            buf.into_inner()
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "firefly-effect-mods-http-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let engine = FireflyEngine::new_without_capture(Some(tmp_dir.clone())).unwrap();
+        let app = build_router(engine, None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        let http = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // 1. Reject ZIP declaring Node `main` script
+        let bad_zip = build_zip(&[
+            (
+                "mod.json",
+                br#"{"folium":1,"id":"badnode","name":"Bad","client":"client.mjs","main":"index.mjs"}"#,
+            ),
+            ("client.mjs", b"export default function() {}"),
+            ("index.mjs", b"export const x = 1;"),
+        ]);
+        let bad_resp = http
+            .post(format!("{base}/api/effects/mods/import"))
+            .body(bad_zip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(bad_resp.text().await.unwrap().contains("不执行 Node 系统脚本"));
+
+        // 2. Import valid browser-only Folium ZIP
+        let ok_zip = build_zip(&[
+            (
+                "demo-rings/mod.json",
+                br#"{"folium":1,"id":"demo-rings","name":"Demo Rings","version":"1.0.0","client":"client.mjs"}"#,
+            ),
+            ("demo-rings/client.mjs", b"export default function activate(f) { return f; }"),
+        ]);
+        let ok_resp = http
+            .post(format!("{base}/api/effects/mods/import"))
+            .body(ok_zip)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), reqwest::StatusCode::OK);
+        let info: serde_json::Value = ok_resp.json().await.unwrap();
+        assert_eq!(info["id"], "demo-rings");
+
+        // 3. Static ESM host serves with JS MIME, no-store, nosniff, ACAO: *
+        let esm = http
+            .get(format!("{base}/effects/demo-rings/client.mjs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(esm.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            esm.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            esm.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            esm.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert!(esm.text().await.unwrap().contains("activate"));
+
+        // 4. Toggle & delete
+        let tog = http
+            .post(format!("{base}/api/effects/mods/toggle"))
+            .json(&serde_json::json!({ "id": "demo-rings", "enabled": false }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tog.status(), reqwest::StatusCode::OK);
+
+        let del = http
+            .post(format!("{base}/api/effects/mods/delete"))
+            .json(&serde_json::json!({ "id": "demo-rings" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), reqwest::StatusCode::NO_CONTENT);
+
+        let list: Vec<serde_json::Value> = http
+            .get(format!("{base}/api/effects/mods"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(list.is_empty());
+
+        // 5. Verify JSON endpoints advertise explicit UTF-8 charset (prevents PowerShell 5.1 mojibake)
+        let snap_resp = http
+            .get(format!("{base}/api/snapshot"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(snap_resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(
+            snap_resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json; charset=utf-8")
+        );
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);

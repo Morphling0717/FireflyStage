@@ -393,3 +393,57 @@
 3. **`v0.2.0` 正式封版与开播级实机烟雾自检 (`live_verify_v020_broadcast_smoke`)**：
    - 统一将 `Cargo.toml`、`apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json` 升级至 `0.2.0`，更新 `.github/workflows/release.yml` 完整 `v0.2.0` 发行说明。
    - 离线全量单元测试 **55 / 55 通过（0 警告）**；隔离端口实机烟雾自检全部通过：OBS 三源 `no-store` 透明页、1,868 款本机字体枚举、Win32 OBS 进程探测、滚动日志落盘、HTTP 9 身份优先权精准排位 + SC 弹幕写入 + 撤回点歌、HTTP 备份导出/恢复往返、B 站 BV 真实音画代理流（HTTP 206 `ftyp/avc/audio` 全绿）及网易云/QQ 实网搜歌。
+
+---
+
+## 2026-12-07 — v0.5.0 独立特效字幕舞台（Folia 18 套文字 PV 引擎）× PlayerCap v4 纯 Rust 兼容层 × 浏览器端第三方模组沙盒
+
+> 完整实施 3 个 Wave / 7 个 Sprint，**100% 保持纯 Rust 零 Node / 零 Electron / 零 Sidecar 内核**，并实现「一般歌词源（轻量）」与「特效字幕源（全量文字 PV）」双 OBS 源物理隔离。
+
+### 一、AGPL-3.0 合规升级与双轨 DSP 音频升级（Wave 1 · Sprint 1–2）
+1. **许可证与上游致谢合规**：
+   - 仓库根目录 `LICENSE`、Workspace `Cargo.toml`（`AGPL-3.0-only`）、`README.md`、`INSTALL_NOTICE.txt` 完整升级至 **GNU AGPL-3.0**，新增 `apps/desktop/src/folia-effect/NOTICE.md` 与 `nebbiaRaindrop.LICENSE.txt`（MIT），完整保留 Folia 上游版权声明。
+2. **纯 Rust 5 感知频段 + 频谱通量节拍检测 + 512 线性频段**（`crates/firefly-audiocap/src/{dsp,tap,lib}.rs`）：
+   - 保留既有 32 段对数频谱，同时新增 `bass` / `low_mid` / `mid` / `vocal` / `treble` 5 路感知频段、半波整流频谱通量（Spectral Flux）节拍脉冲（`beat_pulse` / `downbeat_pulse` / `beat_seq` / `downbeat_seq` / `vocal_onset_seq`），以及供 PlayerCap `/audio-ws` 直出的 512 点线性 FFT 频谱帧 `LinearAudioFrame`。
+3. **OBS 第 5 独立源 & Vite 物理隔离**（`crates/firefly-core/src/{config,obs}.rs`, `crates/firefly-server/src/lib.rs`, `apps/desktop/effect.html`）：
+   - 新增独立配置 `EffectWidgetConfig` 与 `PlayerCapCompatConfig`，OBS WebSocket v5 一键加源新增第 5 源 `萤幕 · 特效字幕源`（`/effect.html`，`Cache-Control: no-store`）。
+   - 新增自动化隔离守卫 `scripts/verify-effect-bundle-isolation.mjs`，硬校验 `index.html` / `overlay.html` / `desktop-lyrics.html` 绝不静态引入 PixiJS、Three.js、Framer Motion 或 Paper Shaders。
+   - 完成 Wave 1 首批 10 套 DOM & Canvas 2D 模式（`classic` / `partita` / `tilt` / `claddagh` / `cappella` / `still` / `cadenza` / `fume` / `monet` / `pendolo`）。
+   - **排坑**：将 `framer-motion` 从 `15.0.1` 回退对齐至 Folia 上游 `13.5.1`，根治 `motion-dom@15` 覆盖 `GlowWord` `custom` 导致 `classic`（流光）与 `partita`（云阶）挂载崩溃问题；修复 `i18nShim` 空字符串字典值 `ui.waitingForMusic: ""` 泄露原键问题。
+
+### 二、全量 18 套特效引擎 + 6 套动态背景 + 工作室微调（Wave 2 · Sprint 3–4）
+1. **补齐全部剩余 8 套高端图形渲染模式**（全量懒加载分块）：
+   - **PixiJS 8（4 套）**：`sonnet`（商籁，支持胶片画框与后处理色散开关）、`tempera`（凝彩）、`lumiere`（绘光）、`hanabi`（花火）。
+   - **Raw WebGL（1 套）**：`nebbia`（雾笺，支持雨夜/水母/通用背景与雨滴/凝露/飘雪玻璃切换）。
+   - **Three.js / R3F 3D（3 套）**：`metaphor`（隐喻）、`machi`（町景，支持便利店/电车站台/九龙霓虹 3D 街区与光照/天气切换）、`diorama`（镜台）。
+2. **6 套可切换动态背景**（开启「OBS 纯透明背景」时自动休眠零 GPU 占用）：`latent`（潜影流光）、`common`（几何流光）、`monet`（莫奈油画）、`nomand`（水墨流体）、`sora`（晴空云卷）、`url`（自定义背景）。
+3. **关键标定修复**：将 `EffectStageApp` 写入 `motionSignals` 的音频幅度从 `0..1` 标定为 Folia Web Audio 字节量纲 `0..255`，恢复完整音频律动灵敏度；并为 `classic` / `partita` 在工坊暴露 `avoidOverlap`（防长句叠字）快捷开关。
+
+### 三、纯 Rust PlayerCap v4 兼容服务 × 浏览器沙盒第三方模组宿主（Wave 3 · Sprint 5–7）
+1. **独立纯 Rust PlayerCap v4 兼容服务**（`crates/firefly-server/src/playercap.rs`，默认 `127.0.0.1:8765`）：
+   - 完整支持配置热启停与端口热重绑，默认关闭按需开启，开放只读 CORS（`ACAO: *`）供第三方网页挂件直连。
+   - 完整实现 `/health-check`、`/service-status`、`/status`、`/song_info`、`/all_lyrics`、`/lyric`、`/ws`、`/sse` 以及 `/{player}/*` 路径（`firefly` / `wesing` / `cloudmusicv3` / `qqmusic` / `kugou` / `kuwo` / `applemusic` / `spotify`）。
+   - 字节级精确实现 `WATV` v1 二进制 `/audio-ws`（48B Little-Endian 头 + 512 × `f32` 线性频段 + UTF-8 播放器名）。
+2. **安全 Rust ZIP 特效模组管理器与静态 ESM 托管**（`crates/firefly-core/src/effect_mods.rs`, `crates/firefly-server/src/lib.rs`, `apps/desktop/src-tauri/src/commands.rs`）：
+   - 纯 Rust 解压校验：防 Zip Slip 目录穿越、禁符号链接、流式字节限额防炸弹（单文件 ≤ 8 MiB、总计 ≤ 32 MiB、最多 200 文件）、白名单后缀（含无后缀纯 UTF-8 许可说明如 `vendor/PIXI-LICENSE`）。
+   - **安全红线**：遇到 `mod.json` 含非空 `main`（Node 系统脚本）硬拦截并给出清晰中文提示；静态托管 `/effects/{mod_id}/{*path}` 附带规范化路径越界校验、`no-store` 与 `X-Content-Type-Options: nosniff`。
+3. **浏览器端 Folium 视觉模组宿主与 UI**（`apps/desktop/src/folia-effect/mods/foliumModHost.tsx`, `EffectModsManagerCard.tsx`, `PlayerCapCompatCard.tsx`）：
+   - 模组脚本仅在隔离的 `/effect.html` 浏览器沙盒中动态 `import()`，主控台通过 `postMessage` 接收已注册模组与 `settings` Schema 并自动渲染滑块/开关/下拉微调控件，主入口 `index.html` 保持 100% 零污染。
+   - **真机实测**：直接导入上游真实 `visualizer52hz.zip`（16 个文件 / 976.8 KB，内置 `vendor/pixi.min.mjs`），实机透明舞台成功渲染 52Hz 逐字光晕与节拍年轮扩散，同步在工坊动态呈现全部 5 项中文参数滑块；`127.0.0.1:8765` 实机验证 HTTP / WS 与 2103B `WATV` v1 二进制帧全绿。
+
+
+### 四、v0.5.0 正式版地毯式除虫、多比例特效适配、BV 免歌词与音画同步加固
+1. **特效字幕全画幅多比例原生适配**：
+   - 在 `OverlayStudio` 特效工坊新增 10 组比例预设（`16:9`、`16:10`、`21:9`、`32:9`、`4:3`、`1:1`、`9:16` 竖屏等）、自定义宽高像素、一键「匹配本机屏幕（高 DPI 自动偶数像素对齐）」及「匹配 OBS 画布（经 OBS WS v5 `GetVideoSettings` 自动同步）」。
+   - 重构 `/effect.html` 全量 18 套特效模式、6 套背景与 Folium 模组宿主：彻底消除硬编码 `1920/1080` 与 `aspect-video` 限制，统一使用 `ResizeObserver` + `min(w/1920, h/1080)` 自适应排版比例，并支持工坊预览卡片粘性吸顶（`xl:sticky`）与 `8:5 → 16:10` 规范比例标注。
+   - 修复实机测试中发现的两项暂停态渲染缺陷：`Partita` / `GlowWord` 首帧同步按当前时间初始化显示状态；`Diorama` 3D 舞台在首个 WebGL 帧完成编译稳定后再切换按需渲染，彻底杜绝暂停切换比例或切模式时黑屏/空白。
+2. **B 站视频免歌词与倍速隔离**：
+   - `firefly-core` 与 `firefly-miaosic` 对 `bilibili-video`（含 `VideoStage` 与 `AudioOnly` 双模式）彻底跳过歌词获取与跨源补词；WinRT GSMTC 自动屏蔽 B 站桌面客户端（`bilibili.exe`），保留 B 站音频区 `au` 正常歌词。
+   - 切离视频轨道时自动将 `stage_output.playback_rate` 复位为 `1.0`，杜绝视频 1.5x 倍速串台至下一首普通歌曲。
+3. **内外全链路音画同步与 WebGL 稳定性根治**：
+   - **后端时钟与状态机**：修复 GSMTC 暂停恢复因陈旧 `last_updated_time` 造成的时钟前跳（`tl_frozen_by_pause` 精确冻结锚点，实机 Spotify 暂停 6 秒后恢复零跳变，漂移 0.000s）；修复 NetEase 内存时钟跨平台漂移、WeSing 暂停冻结与窗口宽限、`mpv` 真实时间戳上报、`rodio` 跨歌曲/Seek 代次隔离、以及音量指令 `音量 1%` 误当 100% 等全栈缺陷。
+   - **特效前端时钟与显存防护**：重写 `EffectStageApp` 单调平滑时钟（基于 `performance.now()` 锚点外推 + 播放态/暂停态/切歌硬复位 + `songHandover` 防旧词闪现 + 透明模式跳过 WebGL 背景初始化 + `webglcontextlost` 自愈）。
+   - **界面与协议加固**：修复 HTTP JSON 缺少 `charset=utf-8` 导致的配置文字乱码与启动自愈、桌面悬浮提词窗彻底解耦 OBS 歌词上下句设置、规则页失焦即点防回滚（`draftRef` 原子合并）、PlayerCap `allow_lan` 无冲突热重绑、`api/system/backup` 敏感凭证脱敏与恢复回填、以及 Tauri 异步命令主线程防阻塞。
+4. **全量校验与实机 Computer-Use 闭环验收**：
+   - `cargo test --workspace --exclude firefly-stage-desktop` **123/123 通过**、`cargo clippy` **0 错误 0 警告**、`tsc --noEmit` & `vite build` & `verify-effect-bundle-isolation.mjs` 全绿。
+   - 完成 6 种主流比例全特效视觉矩阵验收与实机 Computer-Use 全功能闭环（主控台传输与 R128、B 站 BV 1080P 免歌词与倍速隔离、弹幕防搞事与 SC 插队、规则页失焦持久化、中国高速镜像 Ed25519 验签更新弹窗、独立悬浮提词窗、PixiJS 8 蓝闪蝶/52Hz 模组、PlayerCap v4 `8765`、以及 Spotify / QQ 音乐 / 酷狗 / 全民K歌与自动避让续播），正式封版 **`v0.5.0`**。

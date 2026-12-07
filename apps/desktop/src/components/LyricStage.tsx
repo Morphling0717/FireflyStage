@@ -10,6 +10,13 @@ import type {
   PlayerStatus,
 } from "../types";
 
+export interface TeleprompterOptions {
+  /** Number of previous lines to show in desktop teleprompter (0..2, default 0) */
+  prevCount?: number;
+  /** Number of upcoming lines to show in desktop teleprompter (0..2, default 2) */
+  nextCount?: number;
+}
+
 export interface LyricStageProps {
   status: PlayerStatus;
   nowPlaying?: NowPlaying | null;
@@ -19,6 +26,8 @@ export interface LyricStageProps {
   isLiveObs?: boolean;
   /** True when rendering inside the standalone Tauri floating teleprompter window */
   isDesktopTeleprompter?: boolean;
+  /** Independent line-preview overrides when `isDesktopTeleprompter` is true */
+  teleprompter?: TeleprompterOptions;
   /** In OverlayStudio demo preview, loop a synthetic 60fps karaoke clock so effects animate live */
   demoClockLoop?: boolean;
   /** Optional custom font stack computed by caller */
@@ -453,6 +462,7 @@ export const LyricStage: React.FC<LyricStageProps> = ({
   videoPlaybackRate = 1.0,
   isLiveObs = false,
   isDesktopTeleprompter = false,
+  teleprompter,
   demoClockLoop = false,
   fontFamily,
   surfaceClassName = "",
@@ -592,18 +602,27 @@ export const LyricStage: React.FC<LyricStageProps> = ({
 
   const activeLine = resolved.active;
   const curText = activeLine?.text ?? "";
-  const prevLines = showPrevNext
+  const prevCount = isDesktopTeleprompter
+    ? clamp(Math.round(teleprompter?.prevCount ?? 0), 0, 2)
+    : showPrevNext
     ? effectStyle === "apple_depth"
-      ? resolved.prev.slice(-2)
-      : resolved.prev.slice(-1)
-    : [];
-  const nextLines = showPrevNext
+      ? 2
+      : 1
+    : 0;
+  const nextCount = isDesktopTeleprompter
+    ? clamp(Math.round(teleprompter?.nextCount ?? 2), 0, 2)
+    : showPrevNext
     ? effectStyle === "apple_depth"
-      ? resolved.next.slice(0, 2)
-      : resolved.next.slice(0, 1)
-    : !curText && resolved.next.length > 0
-    ? resolved.next.slice(0, 1)
-    : [];
+      ? 2
+      : 1
+    : 0;
+  const prevLines = prevCount > 0 ? resolved.prev.slice(-prevCount) : [];
+  const nextLines =
+    nextCount > 0
+      ? resolved.next.slice(0, nextCount)
+      : !curText && resolved.next.length > 0
+      ? resolved.next.slice(0, 1)
+      : [];
   const romaLine = showRoma && curText.trim() ? resolved.roma : null;
   const transText = showTranslation && curText.trim() ? resolved.trans?.text || "" : "";
 
@@ -825,23 +844,30 @@ export const LyricStage: React.FC<LyricStageProps> = ({
 
       {/* Previous context line(s) */}
       {prevLines.map((pl, idx) => {
-        const isFar = effectStyle === "apple_depth" && prevLines.length === 2 && idx === 0;
+        const useDepth = !isDesktopTeleprompter && effectStyle === "apple_depth";
+        const isFar = useDepth && prevLines.length === 2 && idx === 0;
         return (
           <div
             key={`prev-${pl.time}-${idx}`}
             className="relative mb-1 truncate font-medium transition-all duration-300"
             style={{
               color: lText,
-              fontSize: fs(isFar ? 14 : 16),
+              fontSize: fs(isDesktopTeleprompter ? 15 : isFar ? 14 : 16),
               lineHeight: 1.45,
-              opacity: effectStyle === "apple_depth" ? (isFar ? 0.28 : 0.56) : 0.58,
+              opacity: isDesktopTeleprompter
+                ? 0.56
+                : useDepth
+                ? isFar
+                  ? 0.28
+                  : 0.56
+                : 0.58,
               filter: [
                 subFilter,
-                effectStyle === "apple_depth" ? `blur(${isFar ? 1.8 : 0.6}px)` : "",
+                useDepth ? `blur(${isFar ? 1.8 : 0.6}px)` : "",
               ]
                 .filter(Boolean)
                 .join(" "),
-              transform: effectStyle === "apple_depth" ? `scale(${isFar ? 0.9 : 0.95})` : undefined,
+              transform: useDepth ? `scale(${isFar ? 0.9 : 0.95})` : undefined,
             }}
           >
             {pl.text}
@@ -863,7 +889,20 @@ export const LyricStage: React.FC<LyricStageProps> = ({
       >
         {!curText ? (
           <span style={{ color: lAccent }}>
-            {prevLines.length === 0 && nextLines.length > 0 ? "♪ 前奏 · 即将开唱 ♪" : "♪ 间奏中 ♪"}
+            {(() => {
+              const firstNext = nextLines[0];
+              const remain =
+                isDesktopTeleprompter && firstNext
+                  ? Math.ceil(firstNext.time - lyricTime)
+                  : 0;
+              const isIntro = resolved.prev.length === 0 && nextLines.length > 0;
+              if (isDesktopTeleprompter && remain >= 1 && remain <= 60) {
+                return isIntro
+                  ? `♪ 前奏 · ${remain}s 后开唱 ♪`
+                  : `♪ 间奏 · ${remain}s 后进唱 ♪`;
+              }
+              return isIntro ? "♪ 前奏 · 即将开唱 ♪" : "♪ 间奏中 ♪";
+            })()}
           </span>
         ) : hasWordTimings && pieces.length > 0 ? (
           <div className={`flex flex-wrap items-baseline ${justifyCls}`}>
@@ -907,6 +946,41 @@ export const LyricStage: React.FC<LyricStageProps> = ({
 
       {/* Next context line(s) */}
       {nextLines.map((nl, idx) => {
+        if (isDesktopTeleprompter) {
+          const isImmediateNext = idx === 0;
+          return (
+            <div
+              key={`next-${nl.time}-${idx}`}
+              className={`relative transition-all duration-200 ${
+                isImmediateNext
+                  ? "mt-2 flex flex-wrap items-center justify-center gap-1.5 break-words font-semibold"
+                  : "mt-1 truncate font-medium"
+              }`}
+              style={{
+                color: lText,
+                fontSize: fs(isImmediateNext ? 20 : 15),
+                lineHeight: 1.4,
+                opacity: isImmediateNext ? 0.92 : 0.62,
+                filter: subFilter,
+              }}
+            >
+              {isImmediateNext && (
+                <span
+                  className="inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-bold tracking-wider uppercase"
+                  style={{
+                    color: lAccent,
+                    borderColor: hexToRgba(lAccent, 0.45),
+                    backgroundColor: "rgba(15, 23, 42, 0.68)",
+                  }}
+                >
+                  下一句
+                </span>
+              )}
+              <span>{nl.text}</span>
+            </div>
+          );
+        }
+
         const isFar = effectStyle === "apple_depth" && idx === 1;
         return (
           <div

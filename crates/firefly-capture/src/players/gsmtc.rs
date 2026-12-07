@@ -426,6 +426,11 @@ mod imp {
                     }
                 }
 
+                // Re-sample wall clock AFTER blocking WinRT/thumbnail/PID I/O so blocking I/O
+                // duration is never converted into phantom forward lyric drift!
+                let mut sample_ms = chrono::Utc::now().timestamp_millis();
+                let mut effective_phase = phase;
+
                 // Read TimelineProperties with StartTime offset + local monotonic anchor fallback!
                 let (duration_secs, position_secs) = match session.GetTimelineProperties() {
                     Ok(tl) => {
@@ -435,21 +440,10 @@ mod imp {
                         let dur = (end_ticks.saturating_sub(start_ticks).max(0) as f64) / 10_000_000.0;
                         let raw_pos = (pos_ticks.saturating_sub(start_ticks).max(0) as f64) / 10_000_000.0;
 
-                        let has_real_timeline = dur > 0.0 || raw_pos > 0.0;
-                        let updated_unix_ms = has_real_timeline
-                            .then(|| {
-                                tl.LastUpdatedTime().ok().and_then(|dt| {
-                                    let diff = dt.UniversalTime.checked_sub(FILETIME_UNIX_DIFF_100NS)?;
-                                    let ms = diff / 10_000;
-                                    let delta = now_ms.saturating_sub(ms);
-                                    (-5_000..=6 * 3600 * 1000).contains(&delta).then_some(ms)
-                                })
-                            })
-                            .flatten();
-
                         let track_sig = format!("{title}|{artist}");
-                        let is_playing = phase == CapturePhase::Playing;
+                        let mut is_playing = phase == CapturePhase::Playing;
 
+                        let has_real_timeline = dur > 0.0 || raw_pos > 0.0;
                         let netease_sample = if !has_real_timeline && sid == "gsmtc:netease" {
                             netease_clock.sample(audio_pid)
                         } else {
@@ -460,8 +454,27 @@ mod imp {
                                 audio_pid = Some(verified_pid);
                             }
                         }
+                        // Re-sample again after potential `netease_clock` PE64 / ReadProcessMemory work
+                        sample_ms = chrono::Utc::now().timestamp_millis();
+
+                        let updated_unix_ms = has_real_timeline
+                            .then(|| {
+                                tl.LastUpdatedTime().ok().and_then(|dt| {
+                                    let diff = dt.UniversalTime.checked_sub(FILETIME_UNIX_DIFF_100NS)?;
+                                    let ms = diff / 10_000;
+                                    let delta = sample_ms.saturating_sub(ms);
+                                    (-5_000..=6 * 3600 * 1000).contains(&delta).then_some(ms)
+                                })
+                            })
+                            .flatten();
 
                         if let Some(nc) = netease_sample {
+                            is_playing = nc.is_playing;
+                            effective_phase = if nc.is_playing {
+                                CapturePhase::Playing
+                            } else {
+                                CapturePhase::Paused
+                            };
                             // Keep `last_raw_pos = raw_pos` (0.0) so any transient 1-tick stream
                             // rebuild doesn't trip `raw_moved` and snap `local_anchor_pos` back to 0!
                             entry.anchor_track_key = track_sig;
@@ -469,7 +482,7 @@ mod imp {
                             entry.last_tl_updated_ms = None;
                             entry.tl_frozen_by_pause = false;
                             entry.local_anchor_pos = nc.position_secs;
-                            entry.local_anchor_ms = now_ms;
+                            entry.local_anchor_ms = sample_ms;
                             entry.was_playing = is_playing;
                             (nc.duration_secs, nc.position_secs)
                         } else {
@@ -483,25 +496,29 @@ mod imp {
                                 entry.tl_frozen_by_pause = false;
                             }
                             if let Some(upd_ms) = updated_unix_ms {
-                                // Many players (QQMusic / Kugou / Kuwo / Soda / older Spotify) set
-                                // `Position=0, LastUpdatedTime=T0` at track start but DO NOT refresh
-                                // `TimelineProperties` on Pause/Resume. If we paused without a fresh
-                                // timeline update, freeze on local anchor instead of snapping to 0:00
-                                // on pause and leaping ahead by pause duration on resume!
-                                if tl_refreshed {
-                                    entry.tl_frozen_by_pause = false;
-                                } else if !is_playing && entry.was_playing {
+                                // Many players (QQMusic / Kugou / Kuwo / Soda / Spotify) either do NOT
+                                // refresh `TimelineProperties` on Pause/Resume, OR update `LastUpdatedTime`
+                                // on Pause but NOT on Resume. Always freeze `tl_frozen_by_pause = true`
+                                // whenever paused so resuming without a fresh timeline update can NEVER
+                                // add the entire pause duration onto `raw_pos`!
+                                if !is_playing {
+                                    if tl_refreshed {
+                                        entry.local_anchor_pos = raw_pos.clamp(0.0, max_d);
+                                        entry.local_anchor_ms = sample_ms;
+                                    } else if entry.was_playing {
+                                        let elapsed = (sample_ms
+                                            .saturating_sub(entry.local_anchor_ms)
+                                            .max(0) as f64)
+                                            / 1000.0;
+                                        entry.local_anchor_pos =
+                                            (entry.local_anchor_pos + elapsed).clamp(0.0, max_d);
+                                        entry.local_anchor_ms = sample_ms;
+                                    }
                                     entry.tl_frozen_by_pause = true;
-                                    let elapsed = (now_ms
-                                        .saturating_sub(entry.local_anchor_ms)
-                                        .max(0) as f64)
-                                        / 1000.0;
-                                    entry.local_anchor_pos =
-                                        (entry.local_anchor_pos + elapsed).clamp(0.0, max_d);
-                                    entry.local_anchor_ms = now_ms;
-                                } else if is_playing && !entry.was_playing && entry.tl_frozen_by_pause
-                                {
-                                    entry.local_anchor_ms = now_ms;
+                                } else if tl_refreshed {
+                                    entry.tl_frozen_by_pause = false;
+                                } else if !entry.was_playing && entry.tl_frozen_by_pause {
+                                    entry.local_anchor_ms = sample_ms;
                                 }
 
                                 entry.anchor_track_key = track_sig;
@@ -514,14 +531,14 @@ mod imp {
                                         raw_pos,
                                         dur,
                                         Some(upd_ms),
-                                        now_ms,
+                                        sample_ms,
                                         is_playing,
                                     );
                                     entry.local_anchor_pos = ext;
-                                    entry.local_anchor_ms = now_ms;
+                                    entry.local_anchor_ms = sample_ms;
                                     (dur, ext)
                                 } else if is_playing {
-                                    let elapsed = (now_ms
+                                    let elapsed = (sample_ms
                                         .saturating_sub(entry.local_anchor_ms)
                                         .max(0) as f64)
                                         / 1000.0;
@@ -537,23 +554,23 @@ mod imp {
                                     entry.anchor_track_key = track_sig;
                                     entry.last_raw_pos = raw_pos;
                                     entry.local_anchor_pos = raw_pos.clamp(0.0, max_d);
-                                    entry.local_anchor_ms = now_ms;
+                                    entry.local_anchor_ms = sample_ms;
                                 } else if !is_playing && entry.was_playing {
                                     // Freeze local anchor at the exact moment playback paused
-                                    let elapsed = (now_ms
+                                    let elapsed = (sample_ms
                                         .saturating_sub(entry.local_anchor_ms)
                                         .max(0) as f64)
                                         / 1000.0;
                                     entry.local_anchor_pos =
                                         (entry.local_anchor_pos + elapsed).clamp(0.0, max_d);
-                                    entry.local_anchor_ms = now_ms;
+                                    entry.local_anchor_ms = sample_ms;
                                 } else if is_playing && !entry.was_playing {
                                     // Resumed from pause -> keep frozen position and restart wall clock
-                                    entry.local_anchor_ms = now_ms;
+                                    entry.local_anchor_ms = sample_ms;
                                 }
                                 entry.was_playing = is_playing;
                                 let live_pos = if is_playing {
-                                    let elapsed = (now_ms
+                                    let elapsed = (sample_ms
                                         .saturating_sub(entry.local_anchor_ms)
                                         .max(0) as f64)
                                         / 1000.0;
@@ -568,7 +585,10 @@ mod imp {
                     Err(_) => (0.0, 0.0),
                 };
 
-                entry.last_phase = phase;
+                entry.last_phase = effective_phase;
+                if effective_phase == CapturePhase::Playing {
+                    entry.last_active_at = Some(now_inst);
+                }
                 entry.last_title = title.clone();
                 entry.last_artist = artist.clone();
 
@@ -576,7 +596,7 @@ mod imp {
                     source_kind: CaptureSourceKind::Gsmtc,
                     source_id: sid.clone(),
                     source_label: mapped.label.clone(),
-                    phase,
+                    phase: effective_phase,
                     title: title.clone(),
                     artist: artist.clone(),
                     album: if album.is_empty() {
@@ -589,7 +609,7 @@ mod imp {
                     thumbnail_bytes: outgoing_thumb,
                     duration_secs,
                     position_secs,
-                    sampled_at_ms: now_ms,
+                    sampled_at_ms: sample_ms,
                     audio_pid,
                     lyrics: Vec::new(),
                     has_native_lyrics: false,
@@ -597,7 +617,7 @@ mod imp {
 
                 // Select primary status summary deterministically:
                 // Playing > OS current session > most recently played > lexical source_id
-                let is_playing = phase == CapturePhase::Playing;
+                let is_playing = effective_phase == CapturePhase::Playing;
                 let last_active_at = entry.last_active_at;
                 let replace_status = match status_pick.as_ref() {
                     None => true,
@@ -618,7 +638,7 @@ mod imp {
                         last_active_at,
                         sid,
                         label: mapped.label,
-                        phase,
+                        phase: effective_phase,
                         title,
                         artist,
                         audio_pid,
@@ -637,6 +657,7 @@ mod imp {
                 )
             {
                 if let Some(kuwo) = kuwo_fallback.sample() {
+                    let kuwo_sample_ms = chrono::Utc::now().timestamp_millis();
                     let sid = "gsmtc:kuwo".to_string();
                     let label = "酷我音乐".to_string();
                     seen_ids.insert(sid.clone());
@@ -682,7 +703,7 @@ mod imp {
                         thumbnail_bytes: None,
                         duration_secs: 0.0,
                         position_secs: kuwo.position_secs,
-                        sampled_at_ms: now_ms,
+                        sampled_at_ms: kuwo_sample_ms,
                         audio_pid: Some(kuwo.audio_pid),
                         lyrics: Vec::new(),
                         has_native_lyrics: false,

@@ -655,6 +655,269 @@ impl Default for SpectrumWidgetConfig {
     }
 }
 
+/// Independent style & layout config for the standalone Effect Lyrics OBS source (`/effect.html`),
+/// physically decoupled from the lightweight regular lyrics source (`/overlay.html?widget=lyrics`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectWidgetConfig {
+    /// Active kinetic-typography visualizer mode (`"fume"` | `"lumiere"` | `"sonnet"` | ... or `"mod:..."`)
+    #[serde(default = "default_effect_mode")]
+    pub mode: String,
+    /// Transparent OBS canvas (default `true` so live gameplay / VTuber avatar shows through)
+    #[serde(default = "default_true")]
+    pub transparent: bool,
+    /// Background renderer used when `transparent == false` (`"latent"` | `"common"` | `"monet"` | `"nomand"` | `"sora"`)
+    #[serde(default = "default_effect_bg_mode")]
+    pub background_mode: String,
+    /// Light / dark theme polarity (default `false` = dark)
+    #[serde(default)]
+    pub is_daylight: bool,
+    /// Palette mode: `"cover_auto"` (extract 5 colors via `/proxy/image`) | `"custom"`
+    #[serde(default = "default_effect_color_mode")]
+    pub color_mode: String,
+    #[serde(default = "default_effect_primary_color")]
+    pub primary_color: String,
+    #[serde(default = "default_lyrics_accent")]
+    pub accent_color: String,
+    #[serde(default = "default_video_accent")]
+    pub secondary_color: String,
+    #[serde(default = "default_effect_bg_color")]
+    pub background_color: String,
+    /// Installed local system font family (empty = default font stack)
+    #[serde(default)]
+    pub font_family: String,
+    /// Font weight (`300..=900`, default `600`)
+    #[serde(default = "default_effect_font_weight")]
+    pub font_weight: u16,
+    /// Main lyric scale (`0.5..=2.0`, default `1.0`)
+    #[serde(default = "default_scale")]
+    pub lyrics_font_scale: f32,
+    /// Subtitle (translation/romanization) scale (`0.5..=2.0`, default `1.0`)
+    #[serde(default = "default_scale")]
+    pub subtitle_font_scale: f32,
+    /// Overall visualizer opacity (`0.1..=1.0`, default `1.0`)
+    #[serde(default = "default_scale")]
+    pub opacity: f32,
+    /// Subtitle content mode: `"translation"` | `"romanization"` | `"both"` | `"none"`
+    #[serde(default = "default_effect_subtitle_mode")]
+    pub subtitle_content_mode: String,
+    /// Show soft backdrop pill behind bottom subtitles
+    #[serde(default)]
+    pub subtitle_overlay_background: bool,
+    /// Drive `audioPower`, 5 `audioBands`, and `beatImpact` live from pure-Rust `firefly-audiocap`
+    #[serde(default = "default_true")]
+    pub audio_reactive: bool,
+    /// Real-time beat & downbeat impact multiplier (`0.0..=2.0`, default `1.0`)
+    #[serde(default = "default_scale")]
+    pub beat_strength: f32,
+    /// Canvas render resolution scale (`0.5` | `0.75` | `1.0` | `1.5` | `2.0`, default `1.0`)
+    #[serde(default = "default_scale")]
+    pub render_scale: f32,
+    /// Canvas antialias override (`"auto"` | `"on"` | `"off"`)
+    #[serde(default = "default_effect_aa")]
+    pub antialias: String,
+    /// Freeze dynamic animations for ultra-low GPU load
+    #[serde(default)]
+    pub static_mode: bool,
+    /// Show optional corner now-playing card inside the effect canvas
+    #[serde(default)]
+    pub show_now_playing_card: bool,
+    /// Recommended OBS Browser Source width (`640..=3840`, default `1920`)
+    #[serde(default = "default_effect_width")]
+    pub width: u16,
+    /// Recommended OBS Browser Source height (`360..=2160`, default `1080`)
+    #[serde(default = "default_effect_height")]
+    pub height: u16,
+    /// Per-mode fine tuning map (transparent JSON passthrough for builtin & imported mod styles)
+    #[serde(default = "default_effect_mode_tunings")]
+    pub mode_tunings: serde_json::Value,
+}
+
+fn default_effect_mode() -> String {
+    "fume".into()
+}
+fn default_effect_bg_mode() -> String {
+    "latent".into()
+}
+fn default_effect_color_mode() -> String {
+    "cover_auto".into()
+}
+fn default_effect_primary_color() -> String {
+    "#f8fafc".into()
+}
+fn default_effect_bg_color() -> String {
+    "#090d1a".into()
+}
+fn default_effect_font_weight() -> u16 {
+    600
+}
+fn default_effect_subtitle_mode() -> String {
+    "translation".into()
+}
+fn default_effect_aa() -> String {
+    "auto".into()
+}
+fn default_effect_width() -> u16 {
+    1920
+}
+fn default_effect_height() -> u16 {
+    1080
+}
+fn default_effect_mode_tunings() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+impl Default for EffectWidgetConfig {
+    fn default() -> Self {
+        Self {
+            mode: default_effect_mode(),
+            transparent: true,
+            background_mode: default_effect_bg_mode(),
+            is_daylight: false,
+            color_mode: default_effect_color_mode(),
+            primary_color: default_effect_primary_color(),
+            accent_color: default_lyrics_accent(),
+            secondary_color: default_video_accent(),
+            background_color: default_effect_bg_color(),
+            font_family: String::new(),
+            font_weight: default_effect_font_weight(),
+            lyrics_font_scale: default_scale(),
+            subtitle_font_scale: default_scale(),
+            opacity: default_scale(),
+            subtitle_content_mode: default_effect_subtitle_mode(),
+            subtitle_overlay_background: false,
+            audio_reactive: true,
+            beat_strength: default_scale(),
+            render_scale: default_scale(),
+            antialias: default_effect_aa(),
+            static_mode: false,
+            show_now_playing_card: false,
+            width: default_effect_width(),
+            height: default_effect_height(),
+            mode_tunings: default_effect_mode_tunings(),
+        }
+    }
+}
+
+impl EffectWidgetConfig {
+    pub fn sanitize(&mut self) {
+        let mode_trimmed = self.mode.trim();
+        let is_valid_builtin = matches!(
+            mode_trimmed,
+            "cadenza"
+                | "cappella"
+                | "claddagh"
+                | "classic"
+                | "diorama"
+                | "fume"
+                | "hanabi"
+                | "lumiere"
+                | "machi"
+                | "metaphor"
+                | "monet"
+                | "nebbia"
+                | "partita"
+                | "pendolo"
+                | "sonnet"
+                | "still"
+                | "tempera"
+                | "tilt"
+        );
+        let is_mod = mode_trimmed.starts_with("mod:") && mode_trimmed.len() <= 96;
+        if !is_valid_builtin && !is_mod {
+            self.mode = default_effect_mode();
+        } else {
+            self.mode = mode_trimmed.to_string();
+        }
+        if !matches!(
+            self.background_mode.as_str(),
+            "latent" | "common" | "monet" | "nomand" | "sora" | "url"
+        ) {
+            self.background_mode = default_effect_bg_mode();
+        }
+        if !matches!(self.color_mode.as_str(), "cover_auto" | "custom") {
+            self.color_mode = default_effect_color_mode();
+        }
+        if !matches!(
+            self.subtitle_content_mode.as_str(),
+            "translation" | "romanization" | "both" | "none"
+        ) {
+            self.subtitle_content_mode = default_effect_subtitle_mode();
+        }
+        if !matches!(self.antialias.as_str(), "auto" | "on" | "off") {
+            self.antialias = default_effect_aa();
+        }
+        self.font_weight = self.font_weight.clamp(300, 900);
+        self.lyrics_font_scale = if self.lyrics_font_scale.is_finite() {
+            self.lyrics_font_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        self.subtitle_font_scale = if self.subtitle_font_scale.is_finite() {
+            self.subtitle_font_scale.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        self.opacity = if self.opacity.is_finite() {
+            self.opacity.clamp(0.1, 1.0)
+        } else {
+            1.0
+        };
+        self.beat_strength = if self.beat_strength.is_finite() {
+            self.beat_strength.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self.render_scale = if self.render_scale.is_finite() {
+            // Snap to closest supported Folia LyricRenderScale tier
+            const TIERS: [f32; 5] = [0.5, 0.75, 1.0, 1.5, 2.0];
+            let clamped = self.render_scale.clamp(0.5, 2.0);
+            *TIERS
+                .iter()
+                .min_by(|a, b| (*a - clamped).abs().total_cmp(&(*b - clamped).abs()))
+                .unwrap_or(&1.0)
+        } else {
+            1.0
+        };
+        self.width = self.width.clamp(360, 5120);
+        self.height = self.height.clamp(360, 3840);
+        if !self.mode_tunings.is_object() {
+            self.mode_tunings = default_effect_mode_tunings();
+        }
+    }
+}
+
+/// Optional standalone PlayerCap v4 compatible server settings (Sprint 5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlayerCapCompatConfig {
+    /// Enable standalone PlayerCap v4 compatible HTTP/WS/SSE/audio-ws server (default `false`)
+    #[serde(default)]
+    pub enabled: bool,
+    /// Listen TCP port (default `8765`, matching upstream PlayerCap & `playercap.cfg.vtb.tools`)
+    #[serde(default = "default_playercap_port")]
+    pub port: u16,
+    /// Bind `0.0.0.0` when enabled so LAN devices/editors can connect (default `false` = `127.0.0.1` only)
+    #[serde(default)]
+    pub allow_lan: bool,
+    /// Expose binary `WATV` v1 `/audio-ws` real-time spectrum stream (default `true`)
+    #[serde(default = "default_true")]
+    pub expose_audio_ws: bool,
+}
+
+fn default_playercap_port() -> u16 {
+    8765
+}
+
+impl Default for PlayerCapCompatConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_playercap_port(),
+            allow_lan: false,
+            expose_audio_ws: true,
+        }
+    }
+}
+
 fn default_marquee_font_size() -> u16 {
     15
 }
@@ -731,6 +994,9 @@ pub struct OverlayConfig {
     /// Fully independent visual/sizing configuration for `?widget=spectrum` (default style: `mirror`)
     #[serde(default)]
     pub spectrum: SpectrumWidgetConfig,
+    /// Fully independent visual/sizing configuration for standalone Effect Lyrics OBS source (`/effect.html`)
+    #[serde(default)]
+    pub effect: EffectWidgetConfig,
     /// Enable dynamic cover-extracted ambient color glow on the OBS song board
     #[serde(default = "default_true")]
     pub cover_ambient_glow: bool,
@@ -767,6 +1033,7 @@ impl Default for OverlayConfig {
             video: VideoWidgetConfig::default(),
             lyrics: LyricsWidgetConfig::default(),
             spectrum: SpectrumWidgetConfig::default(),
+            effect: EffectWidgetConfig::default(),
             cover_ambient_glow: true,
         }
     }
@@ -985,6 +1252,8 @@ pub struct AppConfig {
     pub obs_ws: ObsWebSocketConfig,
     #[serde(default)]
     pub capture: CaptureRouterConfig,
+    #[serde(default)]
+    pub playercap_compat: PlayerCapCompatConfig,
     pub textinfo: TextInfoConfig,
 }
 
@@ -1003,6 +1272,7 @@ impl AppConfig {
     /// Sanitize all numeric bounds, loudness range, danmaku volume bounds, and privileged UIDs
     /// so invalid or non-finite values can never poison SQLite persistence or panic audio threads.
     pub fn sanitize(&mut self) {
+        self.repair_mojibake();
         self.volume = if self.volume.is_finite() {
             self.volume.clamp(0.0, 1.0)
         } else {
@@ -1055,8 +1325,65 @@ impl AppConfig {
         self.yinliang.min_volume = min_v;
         self.yinliang.max_volume = max_v;
         self.yinliang.step = step;
+        self.overlay.effect.sanitize();
+        if self.playercap_compat.port < 1024 || self.playercap_compat.port == self.server_port {
+            self.playercap_compat.port = if self.server_port == default_playercap_port() {
+                8766
+            } else {
+                default_playercap_port()
+            };
+        }
 
         self.sanitize_privileged_uids();
+    }
+
+    /// Detect and repair UTF-8 CJK text fields that were previously misdecoded as ISO-8859-1 /
+    /// Windows-1252 and saved back over HTTP (returns `true` if any field was repaired).
+    pub fn repair_mojibake(&mut self) -> bool {
+        let mut repaired = false;
+        let mut fix = |slot: &mut String| {
+            if let Some(fixed) = repair_utf8_as_latin1_mojibake(slot) {
+                *slot = fixed;
+                repaired = true;
+            }
+        };
+
+        if let Some(ref mut dev) = self.audio_output_device {
+            fix(dev);
+        }
+        for dir in &mut self.local_music_dirs {
+            fix(dir);
+        }
+        for room in &mut self.saved_rooms {
+            fix(&mut room.label);
+        }
+
+        fix(&mut self.diange.song_commands);
+        fix(&mut self.diange.video_commands);
+        fix(&mut self.diange.cancel_commands);
+        fix(&mut self.diange.medal_name);
+        for rule in self.diange.sources.values_mut() {
+            fix(&mut rule.command);
+        }
+
+        fix(&mut self.qiege.commands);
+
+        fix(&mut self.yinliang.volume_up_cmd);
+        fix(&mut self.yinliang.volume_down_cmd);
+        fix(&mut self.yinliang.volume_set_cmd);
+
+        fix(&mut self.overlay.board_title);
+        fix(&mut self.overlay.marquee_custom_text);
+        fix(&mut self.overlay.font_family);
+        fix(&mut self.overlay.video.font_family);
+        fix(&mut self.overlay.lyrics.font_family);
+        fix(&mut self.overlay.effect.font_family);
+
+        fix(&mut self.textinfo.output_dir);
+        fix(&mut self.textinfo.current_template);
+        fix(&mut self.textinfo.playlist_template);
+
+        repaired
     }
 
     /// Effective fade-out duration in ms when pausing (0 disables fade).
@@ -1209,9 +1536,168 @@ impl AppConfig {
                         *access_key_secret = prev_sec.clone();
                     }
                 }
-                _ => {}
+                _ => {
+                    // Room slot changed kind (e.g. Direct <-> OpenBLive): never persist sentinel string
+                    match &mut prof.target {
+                        firefly_liveroom::RoomConnectionKind::BilibiliDirect {
+                            cookie_override,
+                            ..
+                        } => {
+                            if cookie_override.as_deref() == Some(REDACTED_OBS_PASSWORD) {
+                                *cookie_override = None;
+                            }
+                        }
+                        firefly_liveroom::RoomConnectionKind::BilibiliOpenLive {
+                            auth_code,
+                            access_key_id,
+                            access_key_secret,
+                            ..
+                        } => {
+                            if auth_code == REDACTED_OBS_PASSWORD {
+                                auth_code.clear();
+                            }
+                            if access_key_id == REDACTED_OBS_PASSWORD {
+                                access_key_id.clear();
+                            }
+                            if access_key_secret == REDACTED_OBS_PASSWORD {
+                                access_key_secret.clear();
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+fn char_to_latin1_or_cp1252_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp <= 0xFF {
+        return Some(cp as u8);
+    }
+    match c {
+        '\u{20AC}' => Some(0x80),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => None,
+    }
+}
+
+fn is_cjk_or_fullwidth(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3000..=0x30FF // CJK Symbols & Punctuation, Hiragana, Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF00..=0xFFEF // Halfwidth and Fullwidth Forms
+    )
+}
+
+fn repair_utf8_as_latin1_mojibake_once(input: &str) -> Option<String> {
+    if input.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut seg_bytes: Vec<u8> = Vec::new();
+    let mut seg_chars = String::new();
+    let mut seg_has_high = false;
+    let mut changed = false;
+
+    let flush_segment = |out: &mut String,
+                         seg_bytes: &mut Vec<u8>,
+                         seg_chars: &mut String,
+                         seg_has_high: &mut bool,
+                         changed: &mut bool| {
+        if seg_chars.is_empty() {
+            return;
+        }
+        if *seg_has_high {
+            if let Ok(decoded) = std::str::from_utf8(seg_bytes) {
+                if decoded.chars().count() < seg_chars.chars().count()
+                    && decoded.chars().any(is_cjk_or_fullwidth)
+                {
+                    out.push_str(decoded);
+                    *changed = true;
+                    seg_bytes.clear();
+                    seg_chars.clear();
+                    *seg_has_high = false;
+                    return;
+                }
+            }
+        }
+        out.push_str(seg_chars);
+        seg_bytes.clear();
+        seg_chars.clear();
+        *seg_has_high = false;
+    };
+
+    for ch in input.chars() {
+        if let Some(b) = char_to_latin1_or_cp1252_byte(ch) {
+            if b >= 0x80 {
+                seg_has_high = true;
+            }
+            seg_bytes.push(b);
+            seg_chars.push(ch);
+        } else {
+            flush_segment(
+                &mut out,
+                &mut seg_bytes,
+                &mut seg_chars,
+                &mut seg_has_high,
+                &mut changed,
+            );
+            out.push(ch);
+        }
+    }
+    flush_segment(
+        &mut out,
+        &mut seg_bytes,
+        &mut seg_chars,
+        &mut seg_has_high,
+        &mut changed,
+    );
+
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Detect and safely repair UTF-8 CJK strings that were misdecoded as ISO-8859-1 / Windows-1252
+/// (e.g., when a legacy HTTP client without UTF-8 default parses JSON lacking `; charset=utf-8`).
+/// Genuine ASCII, valid CJK, and Western European strings (`Café`, `Über`) remain untouched.
+pub fn repair_utf8_as_latin1_mojibake(input: &str) -> Option<String> {
+    let first = repair_utf8_as_latin1_mojibake_once(input)?;
+    match repair_utf8_as_latin1_mojibake_once(&first) {
+        Some(second) => Some(second),
+        None => Some(first),
     }
 }
 
@@ -1256,7 +1742,161 @@ impl Default for AppConfig {
             overlay: OverlayConfig::default(),
             obs_ws: ObsWebSocketConfig::default(),
             capture: CaptureRouterConfig::default(),
+            playercap_compat: PlayerCapCompatConfig::default(),
             textinfo: TextInfoConfig::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod effect_config_tests {
+    use super::*;
+
+    #[test]
+    fn effect_and_playercap_configs_deserialize_with_safe_defaults_and_sanitize() {
+        // Legacy v0.4.0 JSON without `overlay.effect` or `playercap_compat`
+        let mut legacy_val = serde_json::to_value(AppConfig::default()).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("playercap_compat");
+        legacy_val["overlay"].as_object_mut().unwrap().remove("effect");
+
+        let mut cfg: AppConfig = serde_json::from_value(legacy_val).unwrap();
+        assert_eq!(cfg.overlay.effect.mode, "fume");
+        assert!(cfg.overlay.effect.transparent);
+        assert!(cfg.overlay.effect.audio_reactive);
+        assert!(!cfg.playercap_compat.enabled);
+        assert_eq!(cfg.playercap_compat.port, 8765);
+
+        // Adversarial / out-of-range inputs sanitized safely
+        cfg.overlay.effect.mode = "invalid_hack".into();
+        cfg.overlay.effect.lyrics_font_scale = f32::NAN;
+        cfg.overlay.effect.render_scale = 1.6; // snaps to 1.5
+        cfg.overlay.effect.beat_strength = 99.0;
+        cfg.overlay.effect.width = 100;
+        cfg.playercap_compat.port = cfg.server_port;
+        cfg.sanitize();
+
+        assert_eq!(cfg.overlay.effect.mode, "fume");
+        assert_eq!(cfg.overlay.effect.lyrics_font_scale, 1.0);
+        assert_eq!(cfg.overlay.effect.render_scale, 1.5);
+        assert_eq!(cfg.overlay.effect.beat_strength, 2.0);
+        assert_eq!(cfg.overlay.effect.width, 360);
+        assert_ne!(cfg.playercap_compat.port, cfg.server_port);
+
+        // Multi-aspect resolutions (16:10, 21:9, 32:9, 2K/4K 9:16 portrait) must pass untouched
+        for (w, h) in [
+            (2560, 1600),
+            (3440, 1440),
+            (5120, 1440),
+            (1080, 1920),
+            (1440, 2560),
+            (2160, 3840),
+            (540, 960),
+        ] {
+            cfg.overlay.effect.width = w;
+            cfg.overlay.effect.height = h;
+            cfg.sanitize();
+            assert_eq!((cfg.overlay.effect.width, cfg.overlay.effect.height), (w, h));
+        }
+
+        // Mod visualizer ids (`mod:...`) must pass sanitize untouched
+        cfg.overlay.effect.mode = "mod:visualizer52hz:52hz".into();
+        cfg.sanitize();
+        assert_eq!(cfg.overlay.effect.mode, "mod:visualizer52hz:52hz");
+    }
+
+    fn simulate_latin1_mojibake(utf8: &str) -> String {
+        utf8.as_bytes().iter().map(|&b| b as char).collect()
+    }
+
+    #[test]
+    fn mojibake_repair_heals_latin1_and_cp1252_without_false_positives() {
+        // Exact ISO-8859-1 corruption (including C1 control bytes 0x80..0x9F from PowerShell 5.1)
+        let samples = [
+            "音量调大|大声点",
+            "音量调小|小声点",
+            "音量",
+            "正在播放：{title} - {artist}（点播：{user}）",
+            "点b歌",
+            "点伴奏",
+            "直播间点歌台",
+            "取消点歌|撤回点歌",
+            "切歌|下一首",
+            "微软雅黑",
+        ];
+        for orig in samples {
+            let garbled = simulate_latin1_mojibake(orig);
+            assert_ne!(garbled, orig);
+            assert_eq!(
+                repair_utf8_as_latin1_mojibake(&garbled).as_deref(),
+                Some(orig),
+                "failed to repair ISO-8859-1 mojibake for {orig}"
+            );
+        }
+
+        // Windows-1252 punctuation mapping (`0x82 -> U+201A`, `0x9F -> U+0178`, `0x87 -> U+2021`)
+        assert_eq!(
+            repair_utf8_as_latin1_mojibake("ç\u{201A}¹bæ\u{00AD}\u{008C}").as_deref(),
+            Some("点b歌")
+        );
+        assert_eq!(
+            repair_utf8_as_latin1_mojibake("é\u{0178}³é\u{2021}\u{008F}").as_deref(),
+            Some("音量")
+        );
+
+        // Mixed string where user manually re-typed part of the value
+        let mixed = format!("点歌|{}", simulate_latin1_mojibake("点播"));
+        assert_eq!(
+            repair_utf8_as_latin1_mojibake(&mixed).as_deref(),
+            Some("点歌|点播")
+        );
+
+        // Untouched valid strings: ASCII, valid Chinese, Western European accents, currency symbols
+        for clean in [
+            "欧拉",
+            "点歌|点播",
+            "1080p",
+            "Café",
+            "Beyoncé",
+            "Über",
+            "naïve",
+            "¥30",
+            "",
+        ] {
+            assert_eq!(
+                repair_utf8_as_latin1_mojibake(clean),
+                None,
+                "false positive repair on clean string {clean:?}"
+            );
+        }
+
+        // Full AppConfig + SQLite Storage auto-repair & re-persist
+        let storage = crate::storage::Storage::open_in_memory().unwrap();
+        let mut broken = AppConfig::default();
+        broken.overlay.board_title = simulate_latin1_mojibake("直播间点歌台");
+        broken.yinliang.volume_up_cmd = simulate_latin1_mojibake("音量调大|大声点");
+        broken.yinliang.volume_set_cmd = simulate_latin1_mojibake("音量");
+        broken.textinfo.current_template =
+            simulate_latin1_mojibake("正在播放：{title} - {artist}（点播：{user}）");
+        broken
+            .diange
+            .sources
+            .get_mut("kugou-instr")
+            .unwrap()
+            .command = simulate_latin1_mojibake("点伴奏");
+        storage.save_config(&broken).unwrap();
+
+        let healed = storage.load_config();
+        assert_eq!(healed.overlay.board_title, "直播间点歌台");
+        assert_eq!(healed.yinliang.volume_up_cmd, "音量调大|大声点");
+        assert_eq!(healed.yinliang.volume_set_cmd, "音量");
+        assert_eq!(
+            healed.textinfo.current_template,
+            "正在播放：{title} - {artist}（点播：{user}）"
+        );
+        assert_eq!(healed.diange.sources["kugou-instr"].command, "点伴奏");
+
+        // Second load must see already-persisted clean text (no further repair needed)
+        let mut reloaded = storage.load_config();
+        assert!(!reloaded.repair_mojibake());
     }
 }

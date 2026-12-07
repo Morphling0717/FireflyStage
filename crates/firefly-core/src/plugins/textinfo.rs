@@ -33,7 +33,8 @@ fn render_template(template: &str, vars: &[(&str, &str)]) -> String {
 /// Write UTF-8 text atomically via sibling `.tmp` + rename so OBS Text Source never reads
 /// a half-truncated empty file mid-write.
 fn write_text_atomic(path: &Path, content: &str) {
-    let tmp = path.with_extension("txt.tmp");
+    let unique = uuid::Uuid::new_v4().simple();
+    let tmp = path.with_extension(format!("txt.{unique}.tmp"));
     if std::fs::write(&tmp, content).is_ok() {
         if std::fs::rename(&tmp, path).is_ok() {
             return;

@@ -2,7 +2,24 @@
 萤幕 · FireflyStage — 安装前重要告知与开源许可协议
 ========================================================================
 
-【零、v0.4.0 升级安装提醒（从 v0.3.x 升级必看）】
+【v0.5.0 正式版发布说明】
+
+- 本安装包为萤幕 FireflyStage v0.5.0 正式稳定版，已完成全栈地毯式除虫与
+  OBS / 多外部播放器实机验证：
+  · 18 套文字 PV 特效字幕独立源（/effect.html），全面适配 16:9 / 16:10 /
+    21:9 / 32:9 / 4:3 / 1:1 / 9:16 竖屏及自定义分辨率，支持一键匹配本机屏幕
+    或 OBS 基础画布；
+  · 独立纯 Rust PlayerCap v4 兼容服务（默认端口 8765）与浏览器沙盒第三方
+    Folium / PixiJS 8 特效模组导入；
+  · 桌面悬浮穿透提词窗彻底解耦 OBS 歌词上下句设置，独立预览下 1~2 句并支持
+    时间微调与鼠标穿透；
+  · 内置播放与外部播放器（Spotify / QQ 音乐 / 酷狗 / 网易云 / Apple Music /
+    全民K歌）全链路音画同步加固，彻底消除暂停恢复时钟跳变与切歌闪现旧词；
+  · B 站 BV 视频自动跳过歌词搜索与补词，并隔离视频倍速不串台至下一首歌曲。
+- 从旧版（含 v0.4.x / v0.5.0-beta.*）覆盖升级时，歌单、规则、OBS 排版与
+  平台登录态均无损保留。
+
+【零、v0.4.0 及以上升级安装提醒（从 v0.3.x 升级必看）】
 
 - v0.4.0 起本软件采用系统级安装（Program Files）与管理员权限清单，
   以确保「全民K歌伴奏接管」与「进程树独占频谱隔离」开箱即用。
@@ -47,25 +64,22 @@
 继续安装即表示您已知晓上述说明。
 
 ========================================================================
-【二、MIT 开源许可协议 (MIT License)】
+【二、开源许可协议与第三方致谢 (GNU AGPL-3.0)】
 ========================================================================
 
 Copyright (c) 2026 Morphling0717 / FireflyStage Contributors
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+本软件自 v0.5.0 起采用 GNU Affero General Public License v3.0 (AGPL-3.0)
+开源许可协议发布。完整协议文本请查阅项目源码仓库根目录的 LICENSE 文件或：
+https://www.gnu.org/licenses/agpl-3.0.html
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+第三方开源项目致谢：
+- Folia (https://github.com/chthollyphile/folia-major) — GNU AGPL-3.0
+  独立特效字幕源（/effect.html）文字 PV 歌词动画引擎移植自本项目并适配至
+  FireflyStage 纯 Rust 后端与 OBS 透明叠加环境。
+- VTB-LINK/Metabox-Nexus-PlayerCap — MIT License
+- AynaLivePlayer / miaosic — MIT License
+- SardineFish (nebbiaRaindrop.png) — MIT License
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+本软件按「现状」提供，不作任何明示或暗示的担保。源码地址：
+https://github.com/Morphling0717/FireflyStage

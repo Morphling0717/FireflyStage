@@ -405,8 +405,11 @@ mod imp {
                         .read_i64(last_addr)
                         .filter(|&v| (0..=MAX_MS).contains(&v))
                     {
-                        let raw_pos = (last_ms as f64) / 1000.0;
-                        if raw_pos.is_finite() && raw_pos <= duration_secs + 5.0 {
+                        let raw_pos = (last_ms as f64) / 1000.0 - start_offset;
+                        if raw_pos.is_finite()
+                            && raw_pos >= -1.0
+                            && raw_pos <= duration_secs + 5.0
+                        {
                             position_secs = Some(raw_pos.clamp(0.0, duration_secs));
                         }
                     }

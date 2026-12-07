@@ -1,4 +1,6 @@
+use base64::Engine as _;
 use firefly_core::config::{AppConfig, AutoPlayMode, PlayOrderMode};
+use firefly_core::effect_mods::EffectModInfo;
 use firefly_core::model::{
     BlacklistEntry, BlacklistKind, FireflyBackupBundle, PlaybackMode, QueueItem, SavedPlaylist,
     StageSnapshot,
@@ -29,6 +31,7 @@ pub struct DesktopLyricsStatus {
 
 pub struct AppState {
     pub engine: Arc<FireflyEngine>,
+    pub playercap_rt: Arc<firefly_server::playercap::PlayerCapRuntime>,
     pub desktop_lyrics_click_through: Arc<AtomicBool>,
     /// Serializes lazy creation/show/hide/click-through changes so rapid double-clicks
     /// can never race to create two `"desktop-lyrics"` windows simultaneously.
@@ -216,8 +219,11 @@ pub async fn set_video_quality(
 }
 
 #[tauri::command]
-pub fn list_system_fonts(state: State<'_, AppState>) -> Vec<String> {
-    state.engine.list_system_fonts()
+pub async fn list_system_fonts(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.list_system_fonts())
+        .await
+        .map_err(|e| format!("读取系统字体列表任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -481,7 +487,7 @@ pub fn report_video_progress(
 ) {
     state
         .engine
-        .report_video_progress(&track_id, position_secs, duration_secs);
+        .report_video_progress_with_origin(&track_id, position_secs, duration_secs, false);
 }
 
 #[tauri::command]
@@ -507,8 +513,11 @@ pub fn set_audio_output_device(state: State<'_, AppState>, device_name: Option<S
 }
 
 #[tauri::command]
-pub fn rescan_local_library(state: State<'_, AppState>) -> usize {
-    state.engine.rescan_local_library()
+pub async fn rescan_local_library(state: State<'_, AppState>) -> Result<usize, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.rescan_local_library())
+        .await
+        .map_err(|e| format!("扫描本地曲库任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -602,8 +611,14 @@ pub async fn sync_netease_daily(state: State<'_, AppState>) -> Result<usize, Str
 }
 
 #[tauri::command]
-pub fn probe_mpv(state: State<'_, AppState>, path: Option<String>) -> MpvProbeResult {
-    state.engine.probe_mpv(path.as_deref())
+pub async fn probe_mpv(
+    state: State<'_, AppState>,
+    path: Option<String>,
+) -> Result<MpvProbeResult, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || eng.probe_mpv(path.as_deref()))
+        .await
+        .map_err(|e| format!("检测 mpv 任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -806,7 +821,10 @@ pub fn get_desktop_lyrics_state(
 
 /// Defense-in-depth fallback command: relaunch FireflyStage elevated via Windows `ShellExecuteW("runas")`.
 #[tauri::command]
-pub fn restart_as_admin(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn restart_as_admin(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::OsStr;
@@ -825,36 +843,42 @@ pub fn restart_as_admin(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
         }
 
         let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
-        let verb: Vec<u16> = OsStr::new("runas")
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let file: Vec<u16> = exe
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let params_str = format!("--wait-pid {}", std::process::id());
-        let params: Vec<u16> = OsStr::new(&params_str)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let pid = std::process::id();
 
         // Release our single-instance mutex BEFORE launching the elevated child; if the user
         // cancels the UAC prompt, re-acquire cleanly without exiting.
         let prev_guard = state.single_instance.lock().take();
         drop(prev_guard);
 
-        let ret = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                params.as_ptr(),
-                std::ptr::null(),
-                1, // SW_SHOWNORMAL
-            )
-        };
+        let ret = tokio::task::spawn_blocking(move || {
+            let verb: Vec<u16> = OsStr::new("runas")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let file: Vec<u16> = exe
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let params_str = format!("--wait-pid {pid}");
+            let params: Vec<u16> = OsStr::new(&params_str)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    std::ptr::null(),
+                    1, // SW_SHOWNORMAL
+                )
+            }
+        })
+        .await
+        .map_err(|e| format!("管理员重启任务异常: {e}"))?;
+
         if ret <= 32 {
             *state.single_instance.lock() = crate::single_instance::acquire_or_focus_existing();
             return Err("未获得管理员权限或用户取消了 UAC 提权弹窗".into());
@@ -872,4 +896,52 @@ pub fn restart_as_admin(app: tauri::AppHandle, state: State<'_, AppState>) -> Re
         let _ = (app, state);
         Err("管理员权限重启仅支持 Windows 平台".into())
     }
+}
+
+#[tauri::command]
+pub fn get_playercap_status(
+    state: State<'_, AppState>,
+) -> firefly_server::playercap::PlayerCapRuntimeStatus {
+    state.playercap_rt.status()
+}
+
+#[tauri::command]
+pub fn list_effect_mods(state: State<'_, AppState>) -> Vec<EffectModInfo> {
+    state.engine.list_effect_mods()
+}
+
+#[tauri::command]
+pub async fn import_effect_mod_zip(
+    state: State<'_, AppState>,
+    zip_base64: String,
+) -> Result<EffectModInfo, String> {
+    let eng = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(zip_base64.trim())
+            .map_err(|_| "无效的 ZIP Base64 数据".to_string())?;
+        eng.import_effect_mod_zip(&bytes).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("导入特效模组任务异常: {e}"))?
+}
+
+#[tauri::command]
+pub fn toggle_effect_mod(
+    state: State<'_, AppState>,
+    id: String,
+    enabled: bool,
+) -> Result<EffectModInfo, String> {
+    state
+        .engine
+        .toggle_effect_mod(&id, enabled)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_effect_mod(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state
+        .engine
+        .delete_effect_mod(&id)
+        .map_err(|e| e.to_string())
 }

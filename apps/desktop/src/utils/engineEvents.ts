@@ -2,8 +2,8 @@ import type { EngineEvent, PlayerStatus, StageSnapshot } from "../types";
 
 /**
  * Shared pure state reducer for `EngineEvent` across `App.tsx`, `overlay-main.tsx`,
- * and `desktop-lyrics-main.tsx` so all three surfaces stay 100% consistent on playback
- * rate, pause/loading status reconciliation, lyrics, and routed stage views.
+ * `desktop-lyrics-main.tsx`, and `EffectStageApp.tsx` so all surfaces stay 100% consistent
+ * on playback rate, pause/loading status reconciliation, lyrics, seeks, and routed stage views.
  */
 export function applyEngineEvent(
   prev: StageSnapshot | null,
@@ -12,25 +12,86 @@ export function applyEngineEvent(
   switch (ev.event) {
     case "snapshot":
       return ev.data;
-    case "status_changed":
-      return prev ? { ...prev, status: ev.data } : prev;
-    case "now_playing_changed":
-      return prev ? { ...prev, now_playing: ev.data } : prev;
+    case "status_changed": {
+      if (!prev) return prev;
+      const nextStage =
+        prev.stage_output && prev.stage_output.source === "internal"
+          ? {
+              ...prev.stage_output,
+              status: ev.data,
+              position_at_ms: Date.now(),
+            }
+          : prev.stage_output;
+      return { ...prev, status: ev.data, stage_output: nextStage };
+    }
+    case "now_playing_changed": {
+      if (!prev) return prev;
+      const np = ev.data;
+      const nextStage =
+        prev.stage_output && prev.stage_output.source === "internal"
+          ? np
+            ? {
+                ...prev.stage_output,
+                track_key: np.item.id,
+                title: np.item.media.title,
+                artist: np.item.media.artist,
+                album: np.item.media.album,
+                cover_url: np.item.media.cover.url,
+                requester_name: np.item.requester.name,
+                duration_secs: np.duration_secs,
+                position_secs: np.position_secs,
+                position_at_ms: np.position_at_ms,
+                playback_rate:
+                  np.effective_mode === "video_stage"
+                    ? prev.config.video_playback_rate ?? 1.0
+                    : 1.0,
+                lyrics: np.lyrics,
+                lyric_now: np.lyric_now,
+                lyric_trans: np.lyric_trans,
+                lyric_roma: np.lyric_roma,
+              }
+            : null
+          : prev.stage_output;
+      return { ...prev, now_playing: np, stage_output: nextStage };
+    }
     case "progress_tick": {
       if (!prev || !prev.now_playing) return prev;
+      // Preserve `loading` status when backend sends `is_paused: true` during initial load
       const nextStatus: PlayerStatus =
         ev.data.is_paused === true
-          ? "paused"
+          ? prev.status === "loading"
+            ? "loading"
+            : "paused"
           : ev.data.is_paused === false && prev.status === "paused"
           ? "playing"
           : prev.status;
+      const nextPosAt = ev.data.server_ts_ms ?? prev.now_playing.position_at_ms;
+      const nextStage =
+        prev.stage_output && prev.stage_output.source === "internal"
+          ? {
+              ...prev.stage_output,
+              status: nextStatus,
+              position_secs: ev.data.position_secs,
+              position_at_ms: nextPosAt,
+              duration_secs: ev.data.duration_secs,
+              playback_rate:
+                ev.data.playback_rate ??
+                (prev.now_playing.effective_mode === "video_stage"
+                  ? prev.config.video_playback_rate ?? 1.0
+                  : 1.0),
+              lyric_now: ev.data.lyric_now,
+              lyric_trans: ev.data.lyric_trans,
+              lyric_roma: ev.data.lyric_roma,
+            }
+          : prev.stage_output;
       return {
         ...prev,
         status: nextStatus,
+        stage_output: nextStage,
         now_playing: {
           ...prev.now_playing,
           position_secs: ev.data.position_secs,
-          position_at_ms: ev.data.server_ts_ms ?? prev.now_playing.position_at_ms,
+          position_at_ms: nextPosAt,
           duration_secs: ev.data.duration_secs,
           lyric_now: ev.data.lyric_now,
           lyric_trans: ev.data.lyric_trans,
@@ -61,25 +122,43 @@ export function applyEngineEvent(
       return prev ? { ...prev, config: ev.data } : prev;
     case "update_checked":
       return prev ? { ...prev, last_update_check: ev.data } : prev;
-    case "video_seek":
+    case "video_seek": {
       if (!prev || !prev.now_playing || prev.now_playing.item.id !== ev.data.track_id) {
         return prev;
       }
+      const nowMs = Date.now();
+      const nextStage =
+        prev.stage_output && prev.stage_output.source === "internal"
+          ? {
+              ...prev.stage_output,
+              position_secs: ev.data.position_secs,
+              position_at_ms: nowMs,
+            }
+          : prev.stage_output;
       return {
         ...prev,
+        stage_output: nextStage,
         now_playing: {
           ...prev.now_playing,
           position_secs: ev.data.position_secs,
+          position_at_ms: nowMs,
           initial_seek_secs: ev.data.position_secs,
         },
       };
-    case "video_playback_rate_changed":
-      return prev
-        ? {
-            ...prev,
-            config: { ...prev.config, video_playback_rate: ev.data },
-          }
-        : prev;
+    }
+    case "video_playback_rate_changed": {
+      if (!prev) return prev;
+      const isVideoStage = prev.now_playing?.effective_mode === "video_stage";
+      const nextStage =
+        prev.stage_output && prev.stage_output.source === "internal" && isVideoStage
+          ? { ...prev.stage_output, playback_rate: ev.data }
+          : prev.stage_output;
+      return {
+        ...prev,
+        stage_output: nextStage,
+        config: { ...prev.config, video_playback_rate: ev.data },
+      };
+    }
     case "stage_output_changed":
       return prev
         ? {
@@ -95,7 +174,9 @@ export function applyEngineEvent(
         if (!v || v.source_id !== ev.data.source_id) return v;
         const nextStatus: PlayerStatus =
           ev.data.is_paused === true
-            ? "paused"
+            ? v.status === "loading"
+              ? "loading"
+              : "paused"
             : ev.data.is_paused === false
             ? v.status === "loading"
               ? "loading"

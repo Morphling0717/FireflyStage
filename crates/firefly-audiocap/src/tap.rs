@@ -1,4 +1,4 @@
-use crate::dsp::{SpectrumAnalyzer, SpectrumFrame};
+use crate::dsp::{LinearAudioFrame, SpectrumAnalyzer, SpectrumFrame};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
@@ -65,6 +65,7 @@ impl Drop for SpectrumSubscription {
 ///   threads NEVER block, and when `subscriber_count() == 0`, PCM pushing is a 1-instruction no-op.
 pub struct SpectrumHub {
     watch_tx: watch::Sender<SpectrumFrame>,
+    linear_latest: Arc<Mutex<LinearAudioFrame>>,
     cmd_tx: mpsc::SyncSender<DspCommand>,
     subscribers: Arc<AtomicUsize>,
     sub_lock: Arc<Mutex<()>>,
@@ -82,6 +83,7 @@ impl SpectrumHub {
     pub fn new() -> Self {
         let initial = SpectrumFrame::silence(chrono::Utc::now().timestamp_millis());
         let (watch_tx, _rx) = watch::channel(initial);
+        let linear_latest = Arc::new(Mutex::new(LinearAudioFrame::default()));
         let (sub_count_tx, _sub_rx) = watch::channel(0usize);
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<DspCommand>(32);
         let subscribers = Arc::new(AtomicUsize::new(0));
@@ -89,15 +91,17 @@ impl SpectrumHub {
         let reset_gen = Arc::new(AtomicU64::new(0));
 
         let worker_tx = watch_tx.clone();
+        let worker_linear = Arc::clone(&linear_latest);
         let worker_subs = Arc::clone(&subscribers);
         let worker_gen = Arc::clone(&reset_gen);
         std::thread::Builder::new()
             .name("firefly-spectrum-dsp".into())
-            .spawn(move || dsp_worker_loop(cmd_rx, worker_tx, worker_subs, worker_gen))
+            .spawn(move || dsp_worker_loop(cmd_rx, worker_tx, worker_linear, worker_subs, worker_gen))
             .expect("spawn firefly spectrum DSP thread");
 
         Self {
             watch_tx,
+            linear_latest,
             cmd_tx,
             subscribers,
             sub_lock,
@@ -158,20 +162,26 @@ impl SpectrumHub {
     pub fn reset_silence(&self) {
         let gen = self.reset_gen.fetch_add(1, Ordering::AcqRel) + 1;
         let _ = self.cmd_tx.try_send(DspCommand::ResetSilence { gen });
-        let _ = self
-            .watch_tx
-            .send(SpectrumFrame::silence(chrono::Utc::now().timestamp_millis()));
+        let ts = chrono::Utc::now().timestamp_millis();
+        *self.linear_latest.lock() = LinearAudioFrame::silence(ts);
+        let _ = self.watch_tx.send(SpectrumFrame::silence(ts));
     }
 
     /// Latest frame snapshot (handy for diagnostics & tests).
     pub fn latest_frame(&self) -> SpectrumFrame {
         self.watch_tx.borrow().clone()
     }
+
+    /// Latest 512-bin linear amplitude snapshot (for PlayerCap `/audio-ws` binary encoding).
+    pub fn latest_linear_frame(&self) -> LinearAudioFrame {
+        self.linear_latest.lock().clone()
+    }
 }
 
 fn dsp_worker_loop(
     cmd_rx: mpsc::Receiver<DspCommand>,
     watch_tx: watch::Sender<SpectrumFrame>,
+    linear_latest: Arc<Mutex<LinearAudioFrame>>,
     subscribers: Arc<AtomicUsize>,
     reset_gen: Arc<AtomicU64>,
 ) {
@@ -207,6 +217,7 @@ fn dsp_worker_loop(
                     last_emit = Some(now);
                     let ts_ms = chrono::Utc::now().timestamp_millis();
                     let frame = analyzer.compute_frame(ts_ms);
+                    *linear_latest.lock() = analyzer.last_linear_frame().clone();
                     let _ = watch_tx.send(frame);
                 }
             }
@@ -215,9 +226,9 @@ fn dsp_worker_loop(
                 seen_gen = latest_gen;
                 analyzer.reset();
                 active = false;
-                let _ = watch_tx.send(SpectrumFrame::silence(
-                    chrono::Utc::now().timestamp_millis(),
-                ));
+                let ts = chrono::Utc::now().timestamp_millis();
+                *linear_latest.lock() = LinearAudioFrame::silence(ts);
+                let _ = watch_tx.send(SpectrumFrame::silence(ts));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let latest_gen = reset_gen.load(Ordering::Acquire);
@@ -233,6 +244,7 @@ fn dsp_worker_loop(
                 {
                     let ts_ms = chrono::Utc::now().timestamp_millis();
                     let silent = analyzer.process_interleaved(48_000, 2, &[], ts_ms);
+                    *linear_latest.lock() = analyzer.last_linear_frame().clone();
                     let all_zero = silent.bands.iter().all(|&b| b == 0)
                         && silent.rms == 0
                         && silent.peak_l == 0

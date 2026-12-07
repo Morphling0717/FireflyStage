@@ -11,9 +11,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 authors = ["Morphling0717"]
 repository = "https://github.com/Morphling0717/FireflyStage"
 description = "萤幕 FireflyStage — 原生 Rust + Tauri v2 驱动的 B站直播自动点歌 & BV点视频工作台"
@@ -53,6 +53,7 @@ num-bigint = "0.4"
 rand = "0.8"
 flate2 = "1.0"
 brotli = "7.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 bytes = "1.9"
 
 # Regex, logging, errors

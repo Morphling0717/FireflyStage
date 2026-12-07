@@ -697,6 +697,38 @@ pub struct UpdateManager {
     inner: Mutex<UpdateManagerInner>,
 }
 
+struct CheckInFlightGuard<'a> {
+    inner: &'a Mutex<UpdateManagerInner>,
+}
+
+impl Drop for CheckInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.lock().check_in_flight = false;
+    }
+}
+
+struct DownloadCancelGuard<'a> {
+    inner: &'a Mutex<UpdateManagerInner>,
+    part_path: PathBuf,
+}
+
+impl Drop for DownloadCancelGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.inner.lock();
+        if st.result.stage == "downloading" || st.result.stage == "verifying" {
+            st.cancel_tx = None;
+            st.result.stage = if st.result.has_update {
+                "available".into()
+            } else {
+                "idle".into()
+            };
+            st.result.speed_bytes_per_sec = 0;
+            st.result.status_message = "下载连接已中断，请重新点击下载".into();
+            let _ = std::fs::remove_file(&self.part_path);
+        }
+    }
+}
+
 impl UpdateManager {
     pub fn new(cfg: UpdaterConfig) -> Self {
         let initial = UpdateCheckResult::initial(&cfg.current_version, &cfg.repo);
@@ -740,6 +772,7 @@ impl UpdateManager {
             }
             st.check_in_flight = true;
         }
+        let _in_flight_guard = CheckInFlightGuard { inner: &self.inner };
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         let mut primary_err: Option<String> = None;
@@ -985,6 +1018,10 @@ impl UpdateManager {
             .cfg
             .updates_dir
             .join(format!("{file_name}.downloading"));
+        let _download_guard = DownloadCancelGuard {
+            inner: &self.inner,
+            part_path: part_path.clone(),
+        };
 
         // Reuse previously downloaded verified installer if exact hash & size already match on disk
         if final_path.is_file() {

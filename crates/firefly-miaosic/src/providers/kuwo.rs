@@ -357,15 +357,15 @@ fn generate_kuwo_secret(token: &str, key: &str) -> String {
     n.push_str(&d.to_string());
 
     while n.len() > 10 {
-        let (num1, num2): (i64, i64) = if n.len() - 10 > 19 {
+        let (num1, num2): (u128, u128) = if n.len() - 10 > 19 {
             let a = n[10..11].parse().unwrap_or(0);
-            let mut b: i64 = n[19..28].parse().unwrap_or(0);
+            let mut b: u128 = n[19..28].parse().unwrap_or(0);
             b = if b % 10 >= 5 { b / 10 + 1 } else { b / 10 };
             (a, b)
         } else {
             (n[..10].parse().unwrap_or(0), n[10..].parse().unwrap_or(0))
         };
-        n = (num1 + num2).to_string();
+        n = num1.saturating_add(num2).to_string();
     }
 
     let mut n_val: i64 = n.parse().unwrap_or(0);

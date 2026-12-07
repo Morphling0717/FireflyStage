@@ -6,7 +6,8 @@ pub mod tap;
 pub mod wasapi;
 
 pub use dsp::{
-    fft_radix2, freq_to_band_index, SpectrumAnalyzer, SpectrumFrame, FFT_SIZE, SPECTRUM_BANDS,
+    fft_radix2, freq_to_band_index, LinearAudioFrame, SpectrumAnalyzer, SpectrumFrame, FFT_SIZE,
+    LINEAR_SPECTRUM_BINS, SPECTRUM_BANDS,
 };
 pub use helper::ExternalLoopbackManager;
 pub use protocol::{parse_audio_helper_args, EXIT_UNSUPPORTED_OS};
@@ -263,5 +264,84 @@ mod tests {
         subs.clear();
         assert_eq!(hub.subscriber_count(), 0, "subscriber count must return strictly to 0");
         assert!(!hub.has_subscribers());
+    }
+
+    #[test]
+    fn five_perceptual_bands_isolate_bass_lowmid_mid_vocal_and_treble() {
+        let sr = 48_000u32;
+        let run_tone = |freq: f32| -> SpectrumFrame {
+            let mut a = SpectrumAnalyzer::new();
+            let pcm = gen_stereo_sine(freq, sr, 0.30, 4096);
+            let mut f = SpectrumFrame::default();
+            for chunk in pcm.chunks(1024) {
+                f = a.process_interleaved(sr, 2, chunk, 100);
+            }
+            f
+        };
+
+        let f_bass = run_tone(80.0);
+        assert!(f_bass.bass > 150 && f_bass.bass > f_bass.mid && f_bass.bass > f_bass.treble, "80Hz -> bass: {f_bass:?}");
+
+        let f_lm = run_tone(250.0);
+        assert!(f_lm.low_mid > 150 && f_lm.low_mid > f_lm.bass && f_lm.low_mid > f_lm.treble, "250Hz -> low_mid: {f_lm:?}");
+
+        let f_mid = run_tone(700.0);
+        assert!(f_mid.mid > 150 && f_mid.mid > f_mid.bass && f_mid.mid > f_mid.treble, "700Hz -> mid: {f_mid:?}");
+
+        let f_voc = run_tone(2000.0);
+        assert!(f_voc.vocal > 150 && f_voc.vocal > f_voc.bass && f_voc.vocal > f_voc.treble, "2kHz -> vocal: {f_voc:?}");
+
+        let f_trb = run_tone(8000.0);
+        assert!(f_trb.treble > 150 && f_trb.treble > f_trb.bass && f_trb.treble > f_trb.mid, "8kHz -> treble: {f_trb:?}");
+    }
+
+    #[test]
+    fn realtime_spectral_flux_detects_kick_beats_vocal_onsets_and_emits_512_linear_bins() {
+        let sr = 48_000u32;
+        let mut a = SpectrumAnalyzer::new();
+        // Prime steady soft background (500ms at -34 dBFS)
+        let quiet = gen_stereo_sine(300.0, sr, 0.02, 1600);
+        for step in 0..15 {
+            let _ = a.process_interleaved(sr, 2, &quiet, step * 33);
+        }
+        let before_beats = a.process_interleaved(sr, 2, &quiet, 500).beat_seq;
+
+        // Inject a sharp 75Hz kick transient + 2kHz vocal syllable burst
+        let mut burst = Vec::with_capacity(1600 * 2);
+        for i in 0..1600 {
+            let t = i as f32 / sr as f32;
+            let s = 0.55 * (2.0 * PI * 75.0 * t).sin() + 0.35 * (2.0 * PI * 2000.0 * t).sin();
+            burst.push(s);
+            burst.push(s);
+        }
+        let hit = a.process_interleaved(sr, 2, &burst, 540);
+        assert!(hit.beat_seq > before_beats, "kick transient must increment beat_seq");
+        assert!(hit.downbeat_seq >= 1, "75Hz kick must increment downbeat_seq");
+        assert!(hit.vocal_onset_seq >= 1, "2kHz burst must increment vocal_onset_seq");
+        assert!(hit.beat_pulse > 120, "beat_pulse should spike on transient");
+        assert!(hit.downbeat_pulse > 120, "downbeat_pulse should spike on kick");
+
+        // Verify 512-bin linear spectrum snapshot is finite and non-zero
+        let lin = a.last_linear_frame();
+        assert!(lin.active);
+        assert_eq!(lin.bins.len(), LINEAR_SPECTRUM_BINS);
+        assert!(lin.bins.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(lin.bins.iter().copied().fold(0.0f32, f32::max) > 0.05);
+
+        // Refractory guard: immediate repeated frame (<180ms) must NOT double-trigger beat_seq
+        let seq_after_hit = hit.beat_seq;
+        let next = a.process_interleaved(sr, 2, &burst, 573);
+        assert_eq!(next.beat_seq, seq_after_hit, "beat refractory window (180ms) must prevent double fire");
+
+        // Silence decay clears 5 bands & beat envelopes while preserving monotonic counters
+        let mut decayed = next;
+        for step in 0..20 {
+            decayed = a.process_interleaved(sr, 2, &[], 600 + step * 50);
+        }
+        assert!(!decayed.active);
+        assert_eq!(decayed.bass, 0);
+        assert_eq!(decayed.beat_pulse, 0);
+        assert_eq!(decayed.downbeat_pulse, 0);
+        assert_eq!(decayed.beat_seq, seq_after_hit);
     }
 }

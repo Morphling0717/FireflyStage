@@ -5,6 +5,7 @@
 //! owns the active stage or has auto-ducked internal BGM, preventing accidental un-ducking or
 //! Windows SMTC focus stealing.
 
+use firefly_core::config::AutoPlayMode;
 use firefly_core::event::EngineEvent;
 use firefly_core::model::{NowPlaying, PlayerStatus};
 use firefly_core::FireflyEngine;
@@ -68,10 +69,18 @@ impl SmtcController {
             match ev {
                 MediaControlEvent::Play => {
                     if matches!(status, PlayerStatus::Idle | PlayerStatus::Error) {
-                        let e = Arc::clone(&eng_for_cb);
-                        tauri::async_runtime::spawn(async move {
-                            let _ = e.play_next().await;
-                        });
+                        if eng_for_cb
+                            .snapshot()
+                            .config
+                            .diange
+                            .effective_auto_play_mode()
+                            != AutoPlayMode::ManualAll
+                        {
+                            let e = Arc::clone(&eng_for_cb);
+                            tauri::async_runtime::spawn(async move {
+                                let _ = e.play_next().await;
+                            });
+                        }
                     } else {
                         eng_for_cb.resume();
                     }
@@ -79,10 +88,18 @@ impl SmtcController {
                 MediaControlEvent::Pause => eng_for_cb.pause(),
                 MediaControlEvent::Toggle => {
                     if matches!(status, PlayerStatus::Idle | PlayerStatus::Error) {
-                        let e = Arc::clone(&eng_for_cb);
-                        tauri::async_runtime::spawn(async move {
-                            let _ = e.play_next().await;
-                        });
+                        if eng_for_cb
+                            .snapshot()
+                            .config
+                            .diange
+                            .effective_auto_play_mode()
+                            != AutoPlayMode::ManualAll
+                        {
+                            let e = Arc::clone(&eng_for_cb);
+                            tauri::async_runtime::spawn(async move {
+                                let _ = e.play_next().await;
+                            });
+                        }
                     } else {
                         eng_for_cb.toggle_pause();
                     }

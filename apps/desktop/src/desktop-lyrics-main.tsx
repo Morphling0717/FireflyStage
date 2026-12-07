@@ -10,10 +10,83 @@ import {
   stageOutputToNowPlaying,
   type DesktopLyricsStatus,
   type EngineEvent,
+  type LyricsWidgetConfig,
   type PlayerStatus,
   type StageSnapshot,
 } from "./types";
 import "./index.css";
+
+interface TeleprompterPrefs {
+  /** Number of upcoming lyric lines to preview (independent of OBS `show_prev_next`) */
+  nextLines: 0 | 1 | 2;
+  /** Whether to also show the previous sung line above current lyric */
+  showPrev: boolean;
+  /** Independent translation toggle */
+  showTranslation: boolean;
+  /** Independent romanization / pronunciation toggle */
+  showRoma: boolean;
+  /** Independent Japanese furigana toggle */
+  showFurigana: boolean;
+  /** Independent teleprompter font scale (0.7..1.8), decoupled from OBS canvas font_scale */
+  fontScale: number;
+}
+
+const TELEPROMPTER_PREFS_KEY = "firefly_teleprompter_prefs_v1";
+
+const DEFAULT_TELEPROMPTER_PREFS: TeleprompterPrefs = {
+  nextLines: 2,
+  showPrev: false,
+  showTranslation: true,
+  showRoma: true,
+  showFurigana: true,
+  fontScale: 1.05,
+};
+
+function loadTeleprompterPrefs(): TeleprompterPrefs {
+  try {
+    const raw = window.localStorage.getItem(TELEPROMPTER_PREFS_KEY);
+    if (!raw) return DEFAULT_TELEPROMPTER_PREFS;
+    const parsed = JSON.parse(raw) as Partial<TeleprompterPrefs>;
+    const nextLines =
+      parsed.nextLines === 0 || parsed.nextLines === 1 || parsed.nextLines === 2
+        ? parsed.nextLines
+        : DEFAULT_TELEPROMPTER_PREFS.nextLines;
+    const fontScale =
+      typeof parsed.fontScale === "number" && Number.isFinite(parsed.fontScale)
+        ? Math.max(0.7, Math.min(1.8, Math.round(parsed.fontScale * 100) / 100))
+        : DEFAULT_TELEPROMPTER_PREFS.fontScale;
+    return {
+      nextLines,
+      showPrev:
+        typeof parsed.showPrev === "boolean"
+          ? parsed.showPrev
+          : DEFAULT_TELEPROMPTER_PREFS.showPrev,
+      showTranslation:
+        typeof parsed.showTranslation === "boolean"
+          ? parsed.showTranslation
+          : DEFAULT_TELEPROMPTER_PREFS.showTranslation,
+      showRoma:
+        typeof parsed.showRoma === "boolean"
+          ? parsed.showRoma
+          : DEFAULT_TELEPROMPTER_PREFS.showRoma,
+      showFurigana:
+        typeof parsed.showFurigana === "boolean"
+          ? parsed.showFurigana
+          : DEFAULT_TELEPROMPTER_PREFS.showFurigana,
+      fontScale,
+    };
+  } catch {
+    return DEFAULT_TELEPROMPTER_PREFS;
+  }
+}
+
+function saveTeleprompterPrefs(prefs: TeleprompterPrefs) {
+  try {
+    window.localStorage.setItem(TELEPROMPTER_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 function buildFontStack(fontFamily?: string): string | undefined {
   const custom = (fontFamily || "").trim();
@@ -63,7 +136,23 @@ const DesktopLyricsApp: React.FC = () => {
     visible: true,
     click_through: false,
   });
+  const [prefs, setPrefs] = useState<TeleprompterPrefs>(loadTeleprompterPrefs);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const updatePrefs = (patch: Partial<TeleprompterPrefs>) => {
+    setPrefs((prev) => {
+      const next: TeleprompterPrefs = {
+        ...prev,
+        ...patch,
+        fontScale:
+          patch.fontScale !== undefined
+            ? Math.max(0.7, Math.min(1.8, Math.round(patch.fontScale * 100) / 100))
+            : prev.fontScale,
+      };
+      saveTeleprompterPrefs(next);
+      return next;
+    });
+  };
   const stageContentRef = useRef<HTMLDivElement | null>(null);
   const hasWsSnapshotRef = useRef(false);
   const serverPortLockedRef = useRef(false);
@@ -254,30 +343,57 @@ const DesktopLyricsApp: React.FC = () => {
   };
 
   const adjustOffset = (deltaMs: number | null) => {
-    setSnapshot((prev) => {
-      if (!prev) return prev;
-      const cur = prev.config.lyric_offset_ms ?? 0;
-      const next = deltaMs === null ? 0 : Math.max(-2000, Math.min(2000, cur + deltaMs));
-      fireflyApi.setLyricOffsetMs(next).catch(() => {});
-      return { ...prev, config: { ...prev.config, lyric_offset_ms: next } };
-    });
+    const cur = snapshot?.config.lyric_offset_ms ?? 0;
+    const next = deltaMs === null ? 0 : Math.max(-2000, Math.min(2000, cur + deltaMs));
+    setSnapshot((prev) =>
+      prev ? { ...prev, config: { ...prev.config, lyric_offset_ms: next } } : prev,
+    );
+    fireflyApi.setLyricOffsetMs(next).catch(() => {});
   };
 
-  const lyricsCfg = snapshot
-    ? resolveLyricsWidget(snapshot.config.overlay)
-    : resolveLyricsWidget({
-        theme: "firefly",
-        opacity: 0.95,
-        scale: 1,
-        corner_radius: 18,
-        accent_color: "#f5b95f",
-        show_lyrics: true,
-        show_translation: true,
-        show_queue: true,
-        max_visible_queue: 5,
-        show_requester: true,
-        video_layout: "card",
-      });
+  const obsLyricsCfg = useMemo(
+    () =>
+      snapshot?.config.overlay
+        ? resolveLyricsWidget(snapshot.config.overlay)
+        : resolveLyricsWidget({
+            theme: "firefly",
+            opacity: 0.95,
+            scale: 1,
+            corner_radius: 18,
+            accent_color: "#f5b95f",
+            show_lyrics: true,
+            show_translation: true,
+            show_queue: true,
+            max_visible_queue: 5,
+            show_requester: true,
+            video_layout: "card",
+          }),
+    [snapshot?.config.overlay],
+  );
+
+  // Decouple singer teleprompter readability from OBS viewer overlay toggles:
+  // turning off OBS `show_prev_next` / `show_translation` / `show_roma`, shrinking OBS font_scale,
+  // left-aligning OBS, or picking `apple_depth` blur will NEVER hide or blur upcoming singer cues!
+  const lyricsCfg = useMemo<LyricsWidgetConfig>(
+    () => ({
+      ...obsLyricsCfg,
+      theme: "transparent",
+      align: "center",
+      scale: 1.0,
+      opacity: 1.0,
+      font_scale: prefs.fontScale,
+      show_prev_next: prefs.nextLines > 0 || prefs.showPrev,
+      show_translation: prefs.showTranslation,
+      show_roma: prefs.showRoma,
+      show_furigana: prefs.showFurigana,
+      effect_style:
+        obsLyricsCfg.effect_style === "apple_depth"
+          ? "karaoke_sweep"
+          : obsLyricsCfg.effect_style,
+      stroke_width: Math.max(2, obsLyricsCfg.stroke_width ?? 2),
+    }),
+    [obsLyricsCfg, prefs],
+  );
 
   const externalActiveView =
     snapshot?.stage_output && snapshot.stage_output.source !== "internal"
@@ -351,6 +467,9 @@ const DesktopLyricsApp: React.FC = () => {
     lyricsCfg.show_roma,
     lyricsCfg.show_translation,
     lyricsCfg.show_furigana,
+    prefs.nextLines,
+    prefs.showPrev,
+    prefs.fontScale,
   ]);
 
   return (
@@ -386,7 +505,7 @@ const DesktopLyricsApp: React.FC = () => {
             </span>
           )}
           <span
-            className={`truncate rounded-full border px-1.5 py-0.2 text-[10px] font-medium ${
+            className={`hidden truncate rounded-full border px-1.5 py-0.2 text-[10px] font-medium lg:inline ${
               lyricCapability.tone === "emerald"
                 ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
                 : lyricCapability.tone === "amber"
@@ -406,6 +525,76 @@ const DesktopLyricsApp: React.FC = () => {
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+          {/* Independent teleprompter display controls (never affected by OBS lyrics widget settings) */}
+          <button
+            onClick={() =>
+              updatePrefs({
+                nextLines: prefs.nextLines === 2 ? 1 : prefs.nextLines === 1 ? 0 : 2,
+              })
+            }
+            className={`whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+              prefs.nextLines > 0
+                ? "border-emerald-400/45 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30"
+                : "border-white/15 bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white"
+            }`}
+            title="独立控制提词窗「下一句」预览行数（点击切换 2句 / 1句 / 关；不受 OBS 歌词上下句开关影响）"
+          >
+            {prefs.nextLines === 2 ? "下句×2" : prefs.nextLines === 1 ? "下句×1" : "下句关"}
+          </button>
+
+          <button
+            onClick={() => updatePrefs({ showPrev: !prefs.showPrev })}
+            className={`hidden whitespace-nowrap rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition-colors sm:inline-flex ${
+              prefs.showPrev
+                ? "border-sky-400/40 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
+                : "border-white/10 bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white"
+            }`}
+            title="在提词窗独立显示/隐藏上一句歌词"
+          >
+            上句
+          </button>
+
+          <button
+            onClick={() => updatePrefs({ showTranslation: !prefs.showTranslation })}
+            className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+              prefs.showTranslation
+                ? "border-amber-300/40 bg-amber-400/18 text-amber-100 hover:bg-amber-400/28"
+                : "border-white/10 bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white"
+            }`}
+            title="在提词窗独立显示/隐藏双语翻译"
+          >
+            译
+          </button>
+
+          <button
+            onClick={() => updatePrefs({ showRoma: !prefs.showRoma })}
+            className={`rounded-full border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+              prefs.showRoma
+                ? "border-amber-300/40 bg-amber-400/18 text-amber-100 hover:bg-amber-400/28"
+                : "border-white/10 bg-white/5 text-slate-400 hover:bg-white/10 hover:text-white"
+            }`}
+            title="在提词窗独立显示/隐藏罗马音 / 音译"
+          >
+            音
+          </button>
+
+          <button
+            onClick={() => updatePrefs({ fontScale: prefs.fontScale - 0.1 })}
+            className="hidden rounded-md px-1 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-white/10 hover:text-white md:inline-flex"
+            title={`缩小提词字号（当前 ${Math.round(prefs.fontScale * 100)}%，独立于 OBS 字号）`}
+          >
+            A-
+          </button>
+          <button
+            onClick={() => updatePrefs({ fontScale: prefs.fontScale + 0.1 })}
+            className="hidden rounded-md px-1 py-0.5 font-mono text-[10px] text-slate-300 hover:bg-white/10 hover:text-white md:inline-flex"
+            title={`放大提词字号（当前 ${Math.round(prefs.fontScale * 100)}%，独立于 OBS 字号）`}
+          >
+            A+
+          </button>
+
+          <span className="mx-0.5 h-3 w-px bg-white/15" />
+
           <button
             onClick={() => adjustOffset(-100)}
             className="rounded-md px-1 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white"
@@ -432,7 +621,7 @@ const DesktopLyricsApp: React.FC = () => {
           <span className="mx-0.5 h-3 w-px bg-white/15" />
 
           <button
-            onClick={() => fireflyApi.setDesktopLyricsClickThrough(true)}
+            onClick={() => fireflyApi.setDesktopLyricsClickThrough(true).catch(() => {})}
             className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-amber-300/45 bg-amber-400/20 px-2 py-0.5 font-semibold text-amber-100 hover:bg-amber-400/30"
             title="锁定后隐去背景框并完全穿透鼠标点击（主控台顶栏或系统托盘右键可随时解锁）"
           >
@@ -440,7 +629,7 @@ const DesktopLyricsApp: React.FC = () => {
           </button>
 
           <button
-            onClick={() => fireflyApi.toggleDesktopLyrics()}
+            onClick={() => fireflyApi.toggleDesktopLyrics().catch(() => {})}
             className="rounded-full p-1 text-slate-400 hover:bg-rose-500/25 hover:text-rose-200"
             title="隐藏桌面提词窗"
           >
@@ -480,6 +669,10 @@ const DesktopLyricsApp: React.FC = () => {
               videoPlaybackRate={activeRate}
               isLiveObs={false}
               isDesktopTeleprompter={true}
+              teleprompter={{
+                prevCount: prefs.showPrev ? 1 : 0,
+                nextCount: prefs.nextLines,
+              }}
               fontFamily={buildFontStack(lyricsCfg.font_family)}
             />
           )}
@@ -493,7 +686,7 @@ const DesktopLyricsApp: React.FC = () => {
           locked ? "select-none opacity-0" : "opacity-100"
         }`}
       >
-        拖拽空白处可移动位置 / 拖边角可缩放 · 点「锁定穿透」后隐去边框且不挡鼠标（托盘右键或主控台可随时解锁）
+        提词窗下一句/翻译/字号已独立于 OBS 歌词源 · 拖拽空白处移动 / 拖边角缩放 · 点「锁定穿透」后隐去边框且不挡鼠标
       </div>
     </div>
   );

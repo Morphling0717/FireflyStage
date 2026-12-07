@@ -18,6 +18,7 @@ import {
   Volume2,
 } from "lucide-react";
 import { fireflyApi } from "../api/bridge";
+import { PlayerCapCompatCard } from "./PlayerCapCompatCard";
 import {
   getAutoPlayMode,
   providerBadge,
@@ -48,6 +49,7 @@ const DraftTextInput: React.FC<{
   const [draft, setDraft] = useState(value);
   const focusedRef = useRef(false);
   const composingRef = useRef(false);
+  const flushedOnEnterRef = useRef(false);
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -69,6 +71,7 @@ const DraftTextInput: React.FC<{
       value={draft}
       onFocus={() => {
         focusedRef.current = true;
+        flushedOnEnterRef.current = false;
       }}
       onCompositionStart={() => {
         composingRef.current = true;
@@ -80,10 +83,15 @@ const DraftTextInput: React.FC<{
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => {
         focusedRef.current = false;
+        if (flushedOnEnterRef.current) {
+          flushedOnEnterRef.current = false;
+          return;
+        }
         flush();
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter" && !composingRef.current) {
+          flushedOnEnterRef.current = true;
           flush();
           e.currentTarget.blur();
         }
@@ -104,6 +112,7 @@ const DraftIntInput: React.FC<{
 }> = ({ value, min = 0, max, onCommit, className }) => {
   const [draft, setDraft] = useState(String(value));
   const focusedRef = useRef(false);
+  const flushedOnEnterRef = useRef(false);
   const draftRef = useRef(draft);
   draftRef.current = draft;
 
@@ -136,14 +145,20 @@ const DraftIntInput: React.FC<{
       value={draft}
       onFocus={() => {
         focusedRef.current = true;
+        flushedOnEnterRef.current = false;
       }}
       onChange={(e) => setDraft(e.target.value)}
       onBlur={() => {
         focusedRef.current = false;
+        if (flushedOnEnterRef.current) {
+          flushedOnEnterRef.current = false;
+          return;
+        }
         flush();
       }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
+          flushedOnEnterRef.current = true;
           flush();
           e.currentTarget.blur();
         }
@@ -171,6 +186,8 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   const [mpvPathDraft, setMpvPathDraft] = useState(snapshot.config.mpv_path);
   const [mpvArgsDraft, setMpvArgsDraft] = useState(snapshot.config.mpv_extra_args);
   const [priorityDrafts, setPriorityDrafts] = useState<Record<string, string>>({});
+  const priorityDraftsRef = useRef<Record<string, string>>({});
+  priorityDraftsRef.current = priorityDrafts;
   const [mpvProbe, setMpvProbe] = useState<MpvProbeResult | null>(null);
   const [probingMpv, setProbingMpv] = useState(false);
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -251,18 +268,22 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   }, []);
 
   const patchConfig = (next: AppConfig) => {
+    cfgRef.current = next;
     fireflyApi.updateConfig(next).catch(() => {});
   };
 
+  const updateCfg = (mutate: (latest: AppConfig) => AppConfig) => {
+    patchConfig(mutate(cfgRef.current));
+  };
+
   const patchCapture = (patch: Partial<CaptureRouterConfig>) => {
-    const latest = cfgRef.current;
-    patchConfig({
+    updateCfg((latest) => ({
       ...latest,
       capture: {
         ...resolveCaptureConfig(latest),
         ...patch,
       },
-    });
+    }));
   };
 
   const scheduleSlider = (
@@ -292,10 +313,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
   };
 
   const commitMpvSettings = () => {
+    const latest = cfgRef.current;
     const nextPath = mpvPathDraft.trim();
     const nextArgs = mpvArgsDraft.trim();
-    if (nextPath !== cfg.mpv_path || nextArgs !== cfg.mpv_extra_args) {
-      patchConfig({ ...cfg, mpv_path: nextPath, mpv_extra_args: nextArgs });
+    if (nextPath !== latest.mpv_path || nextArgs !== latest.mpv_extra_args) {
+      patchConfig({ ...latest, mpv_path: nextPath, mpv_extra_args: nextArgs });
     }
   };
 
@@ -407,10 +429,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <select
                 value={cfg.video_audio_output}
                 onChange={(e) =>
-                  patchConfig({
-                    ...cfg,
+                  updateCfg((latest) => ({
+                    ...latest,
                     video_audio_output: e.target.value as AppConfig["video_audio_output"],
-                  })
+                  }))
                 }
                 className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
               >
@@ -427,37 +449,46 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 label: "单人冷却 (秒)",
                 val: cfg.diange.cooldown_secs,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, cooldown_secs: n } }),
+                  updateCfg((latest) => ({ ...latest, diange: { ...latest.diange, cooldown_secs: n } })),
               },
               {
                 label: "单人队列上限",
                 val: cfg.diange.user_max,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, user_max: n } }),
+                  updateCfg((latest) => ({ ...latest, diange: { ...latest.diange, user_max: n } })),
               },
               {
                 label: "总队列上限",
                 val: cfg.diange.queue_max,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, queue_max: n } }),
+                  updateCfg((latest) => ({ ...latest, diange: { ...latest.diange, queue_max: n } })),
               },
               {
                 label: "音频最长 (秒)",
                 val: cfg.diange.max_audio_duration_secs,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, max_audio_duration_secs: n } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, max_audio_duration_secs: n },
+                  })),
               },
               {
                 label: "BV视频最长 (秒)",
                 val: cfg.diange.max_video_duration_secs,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, max_video_duration_secs: n } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, max_video_duration_secs: n },
+                  })),
               },
               {
                 label: "投票切歌人数",
                 val: cfg.qiege.vote_skip_threshold,
                 onChange: (n: number) =>
-                  patchConfig({ ...cfg, qiege: { ...cfg.qiege, vote_skip_threshold: n } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    qiege: { ...latest.qiege, vote_skip_threshold: n },
+                  })),
               },
             ].map((field) => (
               <div key={field.label}>
@@ -479,14 +510,14 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               value={getAutoPlayMode(cfg.diange)}
               onChange={(e) => {
                 const mode = e.target.value as AutoPlayMode;
-                patchConfig({
-                  ...cfg,
+                updateCfg((latest) => ({
+                  ...latest,
                   diange: {
-                    ...cfg.diange,
+                    ...latest.diange,
                     auto_play_mode: mode,
                     manual_only_mode: mode === "manual_all",
                   },
-                });
+                }));
               }}
               className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-3 py-2 text-xs text-white outline-none focus:border-amber-300/40"
             >
@@ -507,60 +538,87 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 label: "启用点歌优先权分级插队（房管/总督/提督/舰长/灯牌自动排位）",
                 checked: cfg.diange.guard_priority_insert,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, guard_priority_insert: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, guard_priority_insert: v },
+                  })),
               },
               {
                 label: "发「点歌 BV...」也默认出视频画面",
                 checked: cfg.diange.default_bv_video_mode,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, default_bv_video_mode: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, default_bv_video_mode: v },
+                  })),
               },
               {
                 label: "有人点歌时立即跳过空闲 BGM",
                 checked: cfg.diange.skip_idle_on_request,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, skip_idle_on_request: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, skip_idle_on_request: v },
+                  })),
               },
               {
                 label: "队列去重（禁止重复点同一首歌）",
                 checked: cfg.diange.dedupe_in_queue,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, dedupe_in_queue: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, dedupe_in_queue: v },
+                  })),
               },
               {
                 label: "允许所有观众点歌（关闭则仅限舰长/粉丝牌）",
                 checked: cfg.diange.allow_everyone,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, allow_everyone: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, allow_everyone: v },
+                  })),
               },
               {
                 label: "播放失败时自动切下一首",
                 checked: cfg.play_next_on_error,
-                onChange: (v: boolean) => patchConfig({ ...cfg, play_next_on_error: v }),
+                onChange: (v: boolean) => updateCfg((latest) => ({ ...latest, play_next_on_error: v })),
               },
               {
                 label: "开播检测到实际时长超限立即跳过",
                 checked: cfg.diange.skip_on_play_exceed,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, skip_on_play_exceed: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, skip_on_play_exceed: v },
+                  })),
               },
               {
                 label: "播中到达上限时长自动强切 (SkipOnReach)",
                 checked: cfg.diange.skip_on_reach_exceed,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, skip_on_reach_exceed: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, skip_on_reach_exceed: v },
+                  })),
               },
               {
                 label: "允许大航海（舰长/提督/总督）点歌",
                 checked: cfg.diange.allow_guard,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, allow_guard: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, allow_guard: v },
+                  })),
               },
               {
                 label: "允许房管点歌",
                 checked: cfg.diange.allow_admin,
                 onChange: (v: boolean) =>
-                  patchConfig({ ...cfg, diange: { ...cfg.diange, allow_admin: v } }),
+                  updateCfg((latest) => ({
+                    ...latest,
+                    diange: { ...latest.diange, allow_admin: v },
+                  })),
               },
             ].map((t) => (
               <label
@@ -640,10 +698,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   type="checkbox"
                   checked={cfg.diange.sc_priority_insert !== false}
                   onChange={(e) =>
-                    patchConfig({
-                      ...cfg,
-                      diange: { ...cfg.diange, sc_priority_insert: e.target.checked },
-                    })
+                    updateCfg((latest) => ({
+                      ...latest,
+                      diange: { ...latest.diange, sc_priority_insert: e.target.checked },
+                    }))
                   }
                   className="accent-amber-400"
                 />
@@ -679,10 +737,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                         key={amt}
                         type="button"
                         onClick={() =>
-                          patchConfig({
-                            ...cfg,
-                            diange: { ...cfg.diange, sc_min_price_cny: amt },
-                          })
+                          updateCfg((latest) => ({
+                            ...latest,
+                            diange: { ...latest.diange, sc_min_price_cny: amt },
+                          }))
                         }
                         className={`rounded-lg border px-2 py-1 font-mono text-[11px] transition-colors ${
                           (cfg.diange.sc_min_price_cny ?? 30) === amt
@@ -703,10 +761,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                       type="checkbox"
                       checked={cfg.diange.sc_bypass_limits !== false}
                       onChange={(e) =>
-                        patchConfig({
-                          ...cfg,
-                          diange: { ...cfg.diange, sc_bypass_limits: e.target.checked },
-                        })
+                        updateCfg((latest) => ({
+                          ...latest,
+                          diange: { ...latest.diange, sc_bypass_limits: e.target.checked },
+                        }))
                       }
                       className="accent-amber-400"
                     />
@@ -717,10 +775,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                       type="checkbox"
                       checked={cfg.diange.sc_sort_by_price !== false}
                       onChange={(e) =>
-                        patchConfig({
-                          ...cfg,
-                          diange: { ...cfg.diange, sc_sort_by_price: e.target.checked },
-                        })
+                        updateCfg((latest) => ({
+                          ...latest,
+                          diange: { ...latest.diange, sc_sort_by_price: e.target.checked },
+                        }))
                       }
                       className="accent-amber-400"
                     />
@@ -731,10 +789,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                       type="checkbox"
                       checked={Boolean(cfg.diange.sc_skip_current_playing)}
                       onChange={(e) =>
-                        patchConfig({
-                          ...cfg,
-                          diange: { ...cfg.diange, sc_skip_current_playing: e.target.checked },
-                        })
+                        updateCfg((latest) => ({
+                          ...latest,
+                          diange: { ...latest.diange, sc_skip_current_playing: e.target.checked },
+                        }))
                       }
                       className="accent-amber-400"
                     />
@@ -861,7 +919,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     )}
                   </div>
                   <button
-                    onClick={() => fireflyApi.removeBlacklist(entry.id)}
+                    onClick={() => fireflyApi.removeBlacklist(entry.id).catch(() => {})}
                     className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-500/15 hover:text-rose-300"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -914,11 +972,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 {devPrivEnabled ? (
                   <button
                     onClick={() =>
-                      patchConfig({
-                        ...cfg,
+                      updateCfg((latest) => ({
+                        ...latest,
                         privileged_uids: [],
                         privilege_notice_acknowledged: true,
-                      })
+                      }))
                     }
                     className="inline-flex items-center gap-1.5 rounded-xl border border-rose-400/35 bg-rose-500/15 px-3.5 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/25"
                   >
@@ -927,10 +985,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 ) : (
                   <button
                     onClick={() =>
-                      patchConfig({
-                        ...cfg,
+                      updateCfg((latest) => ({
+                        ...latest,
                         privileged_uids: ["8628183"],
-                      })
+                      }))
                     }
                     className="rounded-xl border border-amber-300/35 bg-amber-400/15 px-3.5 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/25"
                   >
@@ -961,21 +1019,26 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             .map(([sourceKey, rule]) => {
               const badge = providerBadge(sourceKey);
               const updateRule = (patch: Partial<typeof rule>) => {
-                patchConfig({
-                  ...cfg,
-                  diange: {
-                    ...cfg.diange,
-                    sources: {
-                      ...cfg.diange.sources,
-                      [sourceKey]: { ...rule, ...patch },
+                updateCfg((latest) => {
+                  const latestRule = latest.diange.sources[sourceKey] ?? rule;
+                  return {
+                    ...latest,
+                    diange: {
+                      ...latest.diange,
+                      sources: {
+                        ...latest.diange.sources,
+                        [sourceKey]: { ...latestRule, ...patch },
+                      },
                     },
-                  },
+                  };
                 });
               };
               const commitPriorityDraft = () => {
-                const raw = priorityDrafts[sourceKey];
+                const raw = priorityDraftsRef.current[sourceKey];
                 if (raw === undefined) return;
+                delete priorityDraftsRef.current[sourceKey];
                 setPriorityDrafts((prev) => {
+                  if (!(sourceKey in prev)) return prev;
                   const next = { ...prev };
                   delete next[sourceKey];
                   return next;
@@ -983,7 +1046,8 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 const n = Number(raw);
                 if (Number.isFinite(n)) {
                   const clamped = Math.max(1, Math.min(99, Math.round(n)));
-                  if (clamped !== rule.priority) {
+                  const latestRule = cfgRef.current.diange.sources[sourceKey] ?? rule;
+                  if (clamped !== latestRule.priority) {
                     updateRule({ priority: clamped });
                   }
                 }
@@ -1049,7 +1113,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               type="checkbox"
               checked={cfg.yinliang.enabled}
               onChange={(e) =>
-                patchConfig({ ...cfg, yinliang: { ...cfg.yinliang, enabled: e.target.checked } })
+                updateCfg((latest) => ({
+                  ...latest,
+                  yinliang: { ...latest.yinliang, enabled: e.target.checked },
+                }))
               }
               className="accent-amber-400"
             />
@@ -1061,10 +1128,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 type="checkbox"
                 checked={cfg.yinliang.allow_admin}
                 onChange={(e) =>
-                  patchConfig({
-                    ...cfg,
-                    yinliang: { ...cfg.yinliang, allow_admin: e.target.checked },
-                  })
+                  updateCfg((latest) => ({
+                    ...latest,
+                    yinliang: { ...latest.yinliang, allow_admin: e.target.checked },
+                  }))
                 }
                 className="accent-amber-400"
               />
@@ -1075,10 +1142,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 type="checkbox"
                 checked={cfg.yinliang.allow_guard}
                 onChange={(e) =>
-                  patchConfig({
-                    ...cfg,
-                    yinliang: { ...cfg.yinliang, allow_guard: e.target.checked },
-                  })
+                  updateCfg((latest) => ({
+                    ...latest,
+                    yinliang: { ...latest.yinliang, allow_guard: e.target.checked },
+                  }))
                 }
                 className="accent-amber-400"
               />
@@ -1162,7 +1229,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 <h3 className="text-sm font-bold text-white">本地曲库目录</h3>
               </div>
               <button
-                onClick={() => fireflyApi.rescanLocalLibrary()}
+                onClick={() => fireflyApi.rescanLocalLibrary().catch(() => {})}
                 className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] text-slate-300 hover:text-amber-200"
               >
                 <RefreshCw className="h-3 w-3" /> 重新扫描
@@ -1176,9 +1243,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && newLocalDir.trim()) {
                     const dir = newLocalDir.trim();
-                    if (!cfg.local_music_dirs.includes(dir)) {
-                      patchConfig({ ...cfg, local_music_dirs: [...cfg.local_music_dirs, dir] });
-                    }
+                    updateCfg((latest) =>
+                      latest.local_music_dirs.includes(dir)
+                        ? latest
+                        : { ...latest, local_music_dirs: [...latest.local_music_dirs, dir] },
+                    );
                     setNewLocalDir("");
                   }
                 }}
@@ -1189,9 +1258,11 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 onClick={() => {
                   const dir = newLocalDir.trim();
                   if (!dir) return;
-                  if (!cfg.local_music_dirs.includes(dir)) {
-                    patchConfig({ ...cfg, local_music_dirs: [...cfg.local_music_dirs, dir] });
-                  }
+                  updateCfg((latest) =>
+                    latest.local_music_dirs.includes(dir)
+                      ? latest
+                      : { ...latest, local_music_dirs: [...latest.local_music_dirs, dir] },
+                  );
                   setNewLocalDir("");
                 }}
                 className="rounded-xl bg-amber-400/20 border border-amber-300/30 px-3 py-1.5 text-xs text-amber-200 hover:bg-amber-400/30"
@@ -1214,10 +1285,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                     <span className="truncate font-mono text-slate-200">{dir}</span>
                     <button
                       onClick={() =>
-                        patchConfig({
-                          ...cfg,
-                          local_music_dirs: cfg.local_music_dirs.filter((d) => d !== dir),
-                        })
+                        updateCfg((latest) => ({
+                          ...latest,
+                          local_music_dirs: latest.local_music_dirs.filter((d) => d !== dir),
+                        }))
                       }
                       className="text-slate-500 hover:text-rose-300"
                     >
@@ -1241,7 +1312,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               type="checkbox"
               checked={cfg.textinfo.enabled}
               onChange={(e) =>
-                patchConfig({ ...cfg, textinfo: { ...cfg.textinfo, enabled: e.target.checked } })
+                updateCfg((latest) => ({
+                  ...latest,
+                  textinfo: { ...latest.textinfo, enabled: e.target.checked },
+                }))
               }
               className="accent-amber-400"
             />
@@ -1326,7 +1400,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             ).map((opt) => (
               <button
                 key={opt.id}
-                onClick={() => patchConfig({ ...cfg, audio_backend: opt.id })}
+                onClick={() => updateCfg((latest) => ({ ...latest, audio_backend: opt.id }))}
                 className={`rounded-2xl border p-3 text-left transition-all ${
                   cfg.audio_backend === opt.id
                     ? "border-amber-300/45 bg-amber-400/15 text-white"
@@ -1406,7 +1480,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   type="checkbox"
                   checked={cfg.pause_fade_enabled !== false}
                   onChange={(e) =>
-                    patchConfig({ ...cfg, pause_fade_enabled: e.target.checked })
+                    updateCfg((latest) => ({ ...latest, pause_fade_enabled: e.target.checked }))
                   }
                   className="accent-amber-400"
                 />
@@ -1459,10 +1533,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                 type="checkbox"
                 checked={cfg.loudness.enabled}
                 onChange={(e) =>
-                  patchConfig({
-                    ...cfg,
-                    loudness: { ...cfg.loudness, enabled: e.target.checked },
-                  })
+                  updateCfg((latest) => ({
+                    ...latest,
+                    loudness: { ...latest.loudness, enabled: e.target.checked },
+                  }))
                 }
                 className="accent-emerald-400"
               />
@@ -1613,7 +1687,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   type="checkbox"
                   checked={cfg.auto_enrich_lyrics !== false}
                   onChange={(e) =>
-                    patchConfig({ ...cfg, auto_enrich_lyrics: e.target.checked })
+                    updateCfg((latest) => ({ ...latest, auto_enrich_lyrics: e.target.checked }))
                   }
                   className="shrink-0 accent-emerald-400"
                 />
@@ -1631,7 +1705,10 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
                   checked={cfg.upgrade_lrc_to_karaoke !== false}
                   disabled={cfg.auto_enrich_lyrics === false}
                   onChange={(e) =>
-                    patchConfig({ ...cfg, upgrade_lrc_to_karaoke: e.target.checked })
+                    updateCfg((latest) => ({
+                      ...latest,
+                      upgrade_lrc_to_karaoke: e.target.checked,
+                    }))
                   }
                   className="shrink-0 accent-emerald-400 disabled:opacity-40"
                 />
@@ -1656,7 +1733,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <input
                 type="checkbox"
                 checked={cfg.close_to_tray ?? true}
-                onChange={(e) => patchConfig({ ...cfg, close_to_tray: e.target.checked })}
+                onChange={(e) =>
+                  updateCfg((latest) => ({ ...latest, close_to_tray: e.target.checked }))
+                }
                 className="accent-amber-400"
               />
             </label>
@@ -1669,7 +1748,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <input
                 type="checkbox"
                 checked={cfg.preserve_queue_on_exit ?? true}
-                onChange={(e) => patchConfig({ ...cfg, preserve_queue_on_exit: e.target.checked })}
+                onChange={(e) =>
+                  updateCfg((latest) => ({ ...latest, preserve_queue_on_exit: e.target.checked }))
+                }
                 className="accent-amber-400"
               />
             </label>
@@ -1682,7 +1763,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <input
                 type="checkbox"
                 checked={cfg.smtc_enabled}
-                onChange={(e) => patchConfig({ ...cfg, smtc_enabled: e.target.checked })}
+                onChange={(e) =>
+                  updateCfg((latest) => ({ ...latest, smtc_enabled: e.target.checked }))
+                }
                 className="accent-amber-400"
               />
             </label>
@@ -1695,7 +1778,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
               <input
                 type="checkbox"
                 checked={cfg.auto_check_updates}
-                onChange={(e) => patchConfig({ ...cfg, auto_check_updates: e.target.checked })}
+                onChange={(e) =>
+                  updateCfg((latest) => ({ ...latest, auto_check_updates: e.target.checked }))
+                }
                 className="accent-amber-400"
               />
             </label>
@@ -1761,7 +1846,7 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
             className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-300/35 bg-amber-400/15 py-2 text-xs font-medium text-amber-200 hover:bg-amber-400/25 disabled:opacity-60"
           >
             <ArrowUpCircle className={`h-3.5 w-3.5 ${checkingUpdate ? "animate-spin" : ""}`} />
-            {checkingUpdate ? "正在检查 GitHub Release..." : "立即检查新版本"}
+            {checkingUpdate ? "正在检查新版本..." : "立即检查新版本"}
           </button>
         </div>
       </div>
@@ -2077,6 +2162,9 @@ export const RulesPanel: React.FC<RulesPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Standalone PlayerCap v4 Compatible Server */}
+      <PlayerCapCompatCard config={cfg} onUpdateConfig={(next) => patchConfig(next)} />
       </div>
     </div>
   );

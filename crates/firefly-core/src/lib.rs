@@ -1,5 +1,6 @@
 pub mod config;
 pub mod decoder;
+pub mod effect_mods;
 pub mod event;
 pub mod fonts;
 pub mod logging;
@@ -127,6 +128,10 @@ struct EngineState {
     now_playing: Option<NowPlaying>,
     /// Monotonic instant when `now_playing.position_secs` was last sampled (cleared while paused/idle).
     position_sample_instant: Option<std::time::Instant>,
+    /// Monotonic instant of the most recent explicit `seek()` to ignore stale in-flight backend ticks.
+    last_seek_at: Option<std::time::Instant>,
+    /// Monotonic instant when OBS Overlay last reported BV video progress (leader election over Desktop preview).
+    last_obs_video_progress_at: Option<std::time::Instant>,
     queue: Vec<QueueItem>,
     saved_playlists: Vec<SavedPlaylist>,
     idle_cursor: usize,
@@ -445,6 +450,8 @@ impl FireflyEngine {
                 status: PlayerStatus::Idle,
                 now_playing: None,
                 position_sample_instant: None,
+                last_seek_at: None,
+                last_obs_video_progress_at: None,
                 queue,
                 saved_playlists,
                 idle_cursor: 0,
@@ -616,6 +623,20 @@ impl FireflyEngine {
                                     st.position_sample_instant = None;
                                     should_pause_backend = true;
                                 } else {
+                                    // If already playing (e.g. secondary mpv `duration` property event),
+                                    // rebase elapsed position before resetting the sample instant so we
+                                    // never drop ~240ms of elapsed playback!
+                                    if st.status == PlayerStatus::Playing {
+                                        let elapsed_pos = st
+                                            .now_playing
+                                            .as_ref()
+                                            .map(|np| live_position_secs(&st, np));
+                                        if let (Some(np_mut), Some(pos)) =
+                                            (st.now_playing.as_mut(), elapsed_pos)
+                                        {
+                                            np_mut.position_secs = pos;
+                                        }
+                                    }
                                     st.status = PlayerStatus::Playing;
                                     st.position_sample_instant = Some(std::time::Instant::now());
                                     if let Some(np_mut) = st.now_playing.as_mut() {
@@ -650,7 +671,7 @@ impl FireflyEngine {
                         track_id,
                         position_secs,
                     } => {
-                        engine.update_playback_position(&track_id, position_secs, None);
+                        engine.update_playback_position(&track_id, position_secs, None, false);
                     }
                     PlayerBackendEvent::Finished { track_id } => {
                         let (matches, mode, should_stay_stopped) = {
@@ -883,6 +904,54 @@ impl FireflyEngine {
 
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")
+    }
+
+    pub fn list_effect_mods(&self) -> Vec<effect_mods::EffectModInfo> {
+        effect_mods::list_effect_mods(&self.data_dir)
+    }
+
+    pub fn import_effect_mod_zip(&self, zip_bytes: &[u8]) -> Result<effect_mods::EffectModInfo> {
+        let info = effect_mods::import_effect_mod_zip_bytes(&self.data_dir, zip_bytes)?;
+        let cfg = self.state.read().config.clone();
+        self.events.publish(EngineEvent::ConfigUpdated(cfg));
+        Ok(info)
+    }
+
+    pub fn toggle_effect_mod(&self, id: &str, enabled: bool) -> Result<effect_mods::EffectModInfo> {
+        let info = effect_mods::toggle_effect_mod(&self.data_dir, id, enabled)?;
+        if !enabled {
+            let prefix = format!("mod:{id}:");
+            let mut cfg = self.state.read().config.clone();
+            if cfg.overlay.effect.mode.starts_with(&prefix) {
+                cfg.overlay.effect.mode = "classic".to_string();
+                let _ = self.update_config(cfg);
+                return Ok(info);
+            }
+        }
+        let cfg = self.state.read().config.clone();
+        self.events.publish(EngineEvent::ConfigUpdated(cfg));
+        Ok(info)
+    }
+
+    pub fn delete_effect_mod(&self, id: &str) -> Result<()> {
+        effect_mods::delete_effect_mod(&self.data_dir, id)?;
+        let prefix = format!("mod:{id}:");
+        let mut cfg = self.state.read().config.clone();
+        if cfg.overlay.effect.mode.starts_with(&prefix) {
+            cfg.overlay.effect.mode = "classic".to_string();
+            let _ = self.update_config(cfg);
+            return Ok(());
+        }
+        self.events.publish(EngineEvent::ConfigUpdated(cfg));
+        Ok(())
+    }
+
+    pub fn resolve_effect_mod_file(
+        &self,
+        mod_id: &str,
+        rel_path: &str,
+    ) -> Result<(PathBuf, &'static str)> {
+        effect_mods::resolve_effect_mod_file(&self.data_dir, mod_id, rel_path)
     }
 
     pub fn request_focus_main_window(&self) {
@@ -1597,6 +1666,7 @@ impl FireflyEngine {
         track_id: &str,
         position_secs: f64,
         duration_override: Option<f64>,
+        from_explicit_seek: bool,
     ) {
         let (tick, skip_reason) = {
             let mut st = self.state.write();
@@ -1616,12 +1686,28 @@ impl FireflyEngine {
             let is_paused = st.status != PlayerStatus::Playing;
             let video_rate = st.config.video_playback_rate.clamp(0.5, 2.0);
             let now_ms = chrono::Utc::now().timestamp_millis();
+            let recent_seek = !from_explicit_seek
+                && st
+                    .last_seek_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(450));
 
             let Some(np) = st.now_playing.as_mut() else {
                 return;
             };
             if np.item.id != track_id {
                 return;
+            }
+            // Drop stale in-flight backend/video ticks arriving right after an explicit seek
+            if recent_seek && (position_secs - np.position_secs).abs() > 1.0 {
+                return;
+            }
+            // While paused, only accept explicit seeks or bounded pause-fade resting positions
+            // (prevents stale pre-pause ticks from overwriting a paused seek target!)
+            if is_paused && !from_explicit_seek {
+                let delta = position_secs - np.position_secs;
+                if delta < -0.15 || delta > 2.2 {
+                    return;
+                }
             }
             np.position_secs = position_secs;
             np.position_at_ms = now_ms;
@@ -2833,16 +2919,20 @@ impl FireflyEngine {
         }
 
         let chosen = urls[0].clone();
-        let raw_lyrics = self
-            .registry
-            .get_media_lyrics(&item.media.meta)
-            .await
-            .unwrap_or_default();
-        let was_pure_music = firefly_miaosic::is_pure_music_lyrics(&raw_lyrics);
-        let lyrics = if was_pure_music {
-            Vec::new()
+        // Bilibili BV videos (both VideoStage and AudioOnly) skip lyric/subtitle lookup & enrichment
+        // so non-music videos never receive mismatched cross-platform song lyrics.
+        let skip_lyrics_for_bv_video =
+            item.media.meta.provider == "bilibili-video" || effective_mode == PlaybackMode::VideoStage;
+        let (lyrics, was_pure_music) = if skip_lyrics_for_bv_video {
+            (Vec::new(), false)
         } else {
-            raw_lyrics
+            let raw_lyrics = self
+                .registry
+                .get_media_lyrics(&item.media.meta)
+                .await
+                .unwrap_or_default();
+            let pure = firefly_miaosic::is_pure_music_lyrics(&raw_lyrics);
+            (if pure { Vec::new() } else { raw_lyrics }, pure)
         };
 
         if !self.is_current_generation(my_gen) {
@@ -2887,11 +2977,11 @@ impl FireflyEngine {
                 } else {
                     PlayerStatus::Playing
                 };
-                st.position_sample_instant = if start_paused {
-                    None
-                } else {
-                    Some(std::time::Instant::now())
-                };
+                // Hold extrapolation until the `<video>` element reports its first decoded frame
+                // so initial MP4 buffering (1-3s) never causes false forward drift!
+                st.position_sample_instant = None;
+                st.last_seek_at = None;
+                st.last_obs_video_progress_at = None;
                 st.consecutive_play_errors = 0;
                 let lyric_offset_ms = st.config.lyric_offset_ms;
                 if let Some(np) = st.now_playing.as_mut() {
@@ -2909,7 +2999,7 @@ impl FireflyEngine {
                 }
             }
             self.publish_full_snapshot();
-            if auto_enrich_lyrics && !was_pure_music {
+            if auto_enrich_lyrics && !was_pure_music && !skip_lyrics_for_bv_video {
                 self.spawn_async_lyric_enrichment(
                     my_gen,
                     item.media.clone(),
@@ -2989,7 +3079,7 @@ impl FireflyEngine {
             };
             let _ = (actual_vol, loudness_cfg, start_paused);
             self.publish_full_snapshot();
-            if auto_enrich_lyrics && !was_pure_music {
+            if auto_enrich_lyrics && !was_pure_music && !skip_lyrics_for_bv_video {
                 self.spawn_async_lyric_enrichment(
                     my_gen,
                     item.media.clone(),
@@ -3429,6 +3519,7 @@ impl FireflyEngine {
                 } else {
                     None
                 };
+                st.last_seek_at = Some(std::time::Instant::now());
                 res
             } else {
                 (None, clamped_raw)
@@ -3447,7 +3538,8 @@ impl FireflyEngine {
                     });
                 }
             }
-            self.update_playback_position(&tid, clamped, None);
+            self.update_playback_position(&tid, clamped, None, true);
+            self.reconcile_stage_router(true);
         }
     }
 
@@ -3985,20 +4077,20 @@ impl FireflyEngine {
 
     pub fn update_config(&self, mut new_cfg: AppConfig) -> Result<()> {
         new_cfg.sanitize();
-        let local_dirs: Vec<PathBuf> = new_cfg
-            .local_music_dirs
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        self.registry
-            .register(Arc::new(firefly_miaosic::providers::local::LocalProvider::new(local_dirs)));
-
-        let vol = if new_cfg.muted { 0.0 } else { new_cfg.volume };
-        self.audio.set_volume(vol);
-
-        let (device_changed, loudness_changed, backend_changed, prev_auto_mode, prev_manual_only) = {
+        let (
+            local_dirs_changed,
+            device_changed,
+            loudness_changed,
+            backend_changed,
+            prev_auto_mode,
+            prev_manual_only,
+        ) = {
             let st = self.state.read();
+            // Restore redacted secrets and synchronize auto_play_mode BEFORE persisting
+            new_cfg.restore_redacted_secrets(&st.config);
+            new_cfg.sanitize();
             (
+                st.config.local_music_dirs != new_cfg.local_music_dirs,
                 st.config.audio_output_device != new_cfg.audio_output_device,
                 st.config.loudness != new_cfg.loudness,
                 st.config.audio_backend != new_cfg.audio_backend
@@ -4009,6 +4101,42 @@ impl FireflyEngine {
             )
         };
 
+        // Keep `auto_play_mode` and legacy `manual_only_mode` cleanly synchronized
+        if new_cfg.diange.auto_play_mode != prev_auto_mode {
+            new_cfg.diange.manual_only_mode =
+                new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
+        } else if new_cfg.diange.manual_only_mode != prev_manual_only {
+            new_cfg.diange.auto_play_mode = if new_cfg.diange.manual_only_mode {
+                AutoPlayMode::ManualAll
+            } else {
+                AutoPlayMode::AutoAll
+            };
+        } else {
+            new_cfg.diange.manual_only_mode =
+                new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
+        }
+
+        // Persist to SQLite BEFORE committing in-memory config & audio side effects so a disk
+        // failure never leaves memory diverged from storage.
+        self.storage.save_config(&new_cfg)?;
+
+        if local_dirs_changed {
+            let local_dirs: Vec<PathBuf> = new_cfg
+                .local_music_dirs
+                .iter()
+                .map(PathBuf::from)
+                .collect();
+            let reg = Arc::clone(&self.registry);
+            std::thread::spawn(move || {
+                reg.register(Arc::new(
+                    firefly_miaosic::providers::local::LocalProvider::new(local_dirs),
+                ));
+            });
+        }
+
+        let vol = if new_cfg.muted { 0.0 } else { new_cfg.volume };
+        self.audio.set_volume(vol);
+
         if backend_changed {
             match self.audio.configure_backend(
                 new_cfg.audio_backend,
@@ -4018,7 +4146,10 @@ impl FireflyEngine {
                 new_cfg.loudness,
             ) {
                 Ok(active) => {
-                    new_cfg.audio_backend = active;
+                    if new_cfg.audio_backend != active {
+                        new_cfg.audio_backend = active;
+                        let _ = self.storage.save_config(&new_cfg);
+                    }
                     self.emit_toast(
                         "success",
                         "音频后端已切换",
@@ -4030,6 +4161,7 @@ impl FireflyEngine {
                 }
                 Err(err) => {
                     new_cfg.audio_backend = config::AudioBackendKind::NativeRodio;
+                    let _ = self.storage.save_config(&new_cfg);
                     self.emit_toast(
                         "warning",
                         "mpv 后端启动失败，已回退原生内核",
@@ -4049,25 +4181,9 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
-            // P0 security/integrity guard: preserve real stored OBS WebSocket password and saved
-            // live room credentials whenever any client echoes the redaction sentinel!
+            // Re-restore in case secrets changed concurrently while saving
             new_cfg.restore_redacted_secrets(&st.config);
             new_cfg.sanitize();
-            // Keep `auto_play_mode` and legacy `manual_only_mode` cleanly synchronized without letting
-            // a stale `manual_only_mode = true` trap the user out of switching back to `AutoAll`!
-            if new_cfg.diange.auto_play_mode != prev_auto_mode {
-                new_cfg.diange.manual_only_mode =
-                    new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
-            } else if new_cfg.diange.manual_only_mode != prev_manual_only {
-                new_cfg.diange.auto_play_mode = if new_cfg.diange.manual_only_mode {
-                    AutoPlayMode::ManualAll
-                } else {
-                    AutoPlayMode::AutoAll
-                };
-            } else {
-                new_cfg.diange.manual_only_mode =
-                    new_cfg.diange.auto_play_mode == AutoPlayMode::ManualAll;
-            }
 
             // If audio backend was hot-switched while an AudioOnly track was active, reset to Idle
             // cleanly instead of leaving a ghost `Playing` state with silent audio.
@@ -4086,7 +4202,6 @@ impl FireflyEngine {
             }
 
             st.config = new_cfg.clone();
-            self.storage.save_config(&st.config)?;
         }
         if let Some(mgr) = self.capture_manager.lock().as_ref() {
             mgr.update_settings(CaptureRuntimeSettings {
@@ -4218,6 +4333,10 @@ impl FireflyEngine {
                 );
             }
             st.room_statuses = next_statuses;
+            let (rid, st_agg, msg_agg) = recompute_aggregate_room(&st.room_statuses);
+            st.room_id = rid;
+            st.room_state = st_agg;
+            st.room_message = msg_agg;
             to_disconnect
         };
         if !removed_room_ids.is_empty() {
@@ -4308,6 +4427,16 @@ impl FireflyEngine {
 
         {
             let mut st = self.state.write();
+            // P0 security/integrity guard: if a browser/LAN client echoes redacted credentials
+            // (e.g. clicking "重连" on an OpenBLive or custom-cookie room), restore the real stored
+            // credentials instead of overwriting SQLite with `REDACTED_OBS_PASSWORD`!
+            let mut tmp_cfg = st.config.clone();
+            tmp_cfg.saved_rooms = vec![profile.clone()];
+            tmp_cfg.restore_redacted_secrets(&st.config);
+            if let Some(restored) = tmp_cfg.saved_rooms.pop() {
+                profile = restored;
+            }
+
             if let Some(existing) = st.config.saved_rooms.iter_mut().find(|r| r.id == profile.id) {
                 *existing = profile.clone();
             } else {
@@ -4484,7 +4613,32 @@ impl FireflyEngine {
         position_secs: f64,
         duration_secs: f64,
     ) {
-        self.update_playback_position(track_id, position_secs, Some(duration_secs));
+        self.report_video_progress_with_origin(track_id, position_secs, duration_secs, true);
+    }
+
+    /// Report BV video playback progress from either the OBS Overlay (`from_obs = true`) or the
+    /// Desktop Backstage Preview (`from_obs = false`). Elects OBS as primary reporter whenever
+    /// OBS has reported within the last 1.8s so dual `<video>` elements never ping-pong lyrics!
+    pub fn report_video_progress_with_origin(
+        self: &Arc<Self>,
+        track_id: &str,
+        position_secs: f64,
+        duration_secs: f64,
+        from_obs: bool,
+    ) {
+        {
+            let mut st = self.state.write();
+            if from_obs {
+                st.last_obs_video_progress_at = Some(std::time::Instant::now());
+            } else if st.config.video_audio_output == config::VideoAudioOutput::ObsOverlay
+                && st
+                    .last_obs_video_progress_at
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(1800))
+            {
+                return;
+            }
+        }
+        self.update_playback_position(track_id, position_secs, Some(duration_secs), false);
     }
 
     pub async fn report_video_ended(self: &Arc<Self>, track_id: &str) -> Result<()> {

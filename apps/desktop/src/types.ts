@@ -460,6 +460,109 @@ export interface SpectrumFrame {
   peak_l: number;
   peak_r: number;
   active: boolean;
+  bass?: number;
+  low_mid?: number;
+  mid?: number;
+  vocal?: number;
+  treble?: number;
+  beat_pulse?: number;
+  downbeat_pulse?: number;
+  beat_seq?: number;
+  downbeat_seq?: number;
+  vocal_onset_seq?: number;
+}
+
+export interface EffectWidgetConfig {
+  mode: string;
+  transparent: boolean;
+  background_mode: "latent" | "common" | "monet" | "nomand" | "sora" | "url" | string;
+  is_daylight: boolean;
+  color_mode: "cover_auto" | "custom" | string;
+  primary_color: string;
+  accent_color: string;
+  secondary_color: string;
+  background_color: string;
+  font_family: string;
+  font_weight: number;
+  lyrics_font_scale: number;
+  subtitle_font_scale: number;
+  opacity: number;
+  subtitle_content_mode: "translation" | "romanization" | "both" | "none" | string;
+  subtitle_overlay_background: boolean;
+  audio_reactive: boolean;
+  beat_strength: number;
+  render_scale: 0.5 | 0.75 | 1 | 1.5 | 2 | number;
+  antialias: "auto" | "on" | "off" | string;
+  static_mode: boolean;
+  show_now_playing_card: boolean;
+  width: number;
+  height: number;
+  mode_tunings: Record<string, unknown>;
+}
+
+export interface PlayerCapCompatConfig {
+  enabled: boolean;
+  port: number;
+  allow_lan: boolean;
+  expose_audio_ws: boolean;
+}
+
+export interface PlayerCapRuntimeStatus {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  allow_lan: boolean;
+  expose_audio_ws: boolean;
+  ws_clients: number;
+  audio_ws_clients: number;
+  active_player: string;
+  error?: string | null;
+}
+
+export interface EffectModInfo {
+  id: string;
+  name: string;
+  version: string;
+  author: string;
+  description: string;
+  client: string;
+  preview?: string | null;
+  enabled: boolean;
+  revision: number;
+  installed_at_ms: number;
+  file_count: number;
+  total_bytes: number;
+  folium_api: number;
+  error?: string | null;
+}
+
+export type FoliumSettingLocalized = string | Record<string, string>;
+
+export interface FoliumSettingOption {
+  value: string;
+  label: FoliumSettingLocalized;
+}
+
+export interface FoliumSettingField {
+  key: string;
+  type: "number" | "boolean" | "select" | "string" | "color" | string;
+  label: FoliumSettingLocalized;
+  description?: FoliumSettingLocalized;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: FoliumSettingOption[];
+  defaultValue?: unknown;
+}
+
+export interface FoliumModVisualizerDescriptor {
+  mode: string;
+  modId: string;
+  modName: string;
+  visualizerId: string;
+  label: string;
+  order: number;
+  settings: FoliumSettingField[];
 }
 
 export interface OverlayConfig {
@@ -491,6 +594,7 @@ export interface OverlayConfig {
   video?: VideoWidgetConfig;
   lyrics?: LyricsWidgetConfig;
   spectrum?: SpectrumWidgetConfig;
+  effect?: EffectWidgetConfig;
   cover_ambient_glow?: boolean;
 }
 
@@ -562,6 +666,52 @@ export function resolveLyricsWidget(overlay: OverlayConfig): LyricsWidgetConfig 
   };
 }
 
+export const DEFAULT_EFFECT_WIDGET: EffectWidgetConfig = {
+  mode: "fume",
+  transparent: true,
+  background_mode: "latent",
+  is_daylight: false,
+  color_mode: "cover_auto",
+  primary_color: "#f8fafc",
+  accent_color: "#f5b95f",
+  secondary_color: "#38bdf8",
+  background_color: "#090d1a",
+  font_family: "",
+  font_weight: 600,
+  lyrics_font_scale: 1.0,
+  subtitle_font_scale: 1.0,
+  opacity: 1.0,
+  subtitle_content_mode: "translation",
+  subtitle_overlay_background: false,
+  audio_reactive: true,
+  beat_strength: 1.0,
+  render_scale: 1.0,
+  antialias: "auto",
+  static_mode: false,
+  show_now_playing_card: false,
+  width: 1920,
+  height: 1080,
+  mode_tunings: {},
+};
+
+export function resolveEffectWidget(overlay: OverlayConfig): EffectWidgetConfig {
+  return {
+    ...DEFAULT_EFFECT_WIDGET,
+    ...(overlay.effect ?? {}),
+    mode_tunings:
+      overlay.effect?.mode_tunings && typeof overlay.effect.mode_tunings === "object"
+        ? overlay.effect.mode_tunings
+        : {},
+  };
+}
+
+export const DEFAULT_PLAYERCAP_COMPAT: PlayerCapCompatConfig = {
+  enabled: false,
+  port: 8765,
+  allow_lan: false,
+  expose_audio_ws: true,
+};
+
 export function resolveSpectrumWidget(overlay: OverlayConfig): SpectrumWidgetConfig {
   return {
     ...DEFAULT_SPECTRUM_WIDGET,
@@ -586,6 +736,8 @@ export interface ObsProbeStatus {
   current_scene?: string | null;
   scenes: string[];
   existing_firefly_sources: string[];
+  canvas_width?: number | null;
+  canvas_height?: number | null;
   message: string;
 }
 
@@ -791,6 +943,7 @@ export interface AppConfig {
   overlay: OverlayConfig;
   obs_ws?: ObsWebSocketConfig;
   capture?: CaptureRouterConfig;
+  playercap_compat?: PlayerCapCompatConfig;
   textinfo: TextInfoConfig;
 }
 

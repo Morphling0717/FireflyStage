@@ -25,11 +25,16 @@ import {
 import { fireflyApi, isTauriRuntime } from "../api/bridge";
 import {
   REDACTED_OBS_PASSWORD,
+  resolveEffectWidget,
   resolveLyricsWidget,
   resolveSpectrumWidget,
   resolveVideoWidget,
   stageOutputToNowPlaying,
   type AppConfig,
+  type EffectModInfo,
+  type EffectWidgetConfig,
+  type FoliumModVisualizerDescriptor,
+  type FoliumSettingLocalized,
   type LyricsWidgetConfig,
   type NowPlaying,
   type ObsProbeStatus,
@@ -42,6 +47,19 @@ import {
   type VideoWidgetConfig,
 } from "../types";
 import { ObsOverlayView, type ObsWidgetMode } from "./ObsOverlayView";
+import { EffectModsManagerCard } from "./EffectModsManagerCard";
+import { PlayerCapCompatCard } from "./PlayerCapCompatCard";
+
+function resolveLocalizedSettingText(
+  value: FoliumSettingLocalized | undefined | null,
+  fallback: string,
+): string {
+  if (!value) return fallback;
+  if (typeof value === "string") return value.trim() || fallback;
+  const hit =
+    value["zh-CN"] ?? value["zh"] ?? value["zh-Hans"] ?? value["en"] ?? Object.values(value)[0];
+  return typeof hit === "string" && hit.trim() ? hit.trim() : fallback;
+}
 
 interface OverlayStudioProps {
   snapshot: StageSnapshot;
@@ -121,6 +139,39 @@ const SPECTRUM_THEMES = [
   { id: "glass", name: "极简毛玻璃", desc: "通透雾面玻璃卡片", accent: "#e2e8f0" },
   { id: "cyber", name: "赛博霓虹", desc: "电光青冷色扫描底框", accent: "#22d3ee" },
   { id: "sakura", name: "樱夜绯云", desc: "粉紫柔光底框", accent: "#f472b6" },
+] as const;
+
+const EFFECT_VISUALIZER_PRESETS = [
+  // Canvas 2D 轻量（4 套）
+  { id: "fume", name: "浮名 Fume", group: "canvas", tier: "Canvas 2D", desc: "杂志排版与渐进运镜，透明叠字极佳（默认）", ready: true },
+  { id: "cadenza", name: "心象 Cadenza", group: "canvas", tier: "Canvas 2D", desc: "逐字碎片浮现与诗意动态编排", ready: true },
+  { id: "pendolo", name: "时计 Pendolo", group: "canvas", tier: "Canvas·节拍", desc: "钟摆表盘随 Rust 实时鼓点律动旋转", ready: true },
+  { id: "monet", name: "莫奈 Monet", group: "canvas", tier: "Canvas 2D", desc: "印象派柔和竖/横轨与流光氛围", ready: true },
+  // PixiJS 8 华丽文字 PV（4 套）
+  { id: "sonnet", name: "商籁 Sonnet", group: "pixi", tier: "PixiJS 8", desc: "日系 MG 电影感镜头撕裂与节拍运镜", ready: true },
+  { id: "tempera", name: "凝彩 Tempera", group: "pixi", tier: "PixiJS 8", desc: "蛋彩油画块面构图与鼓点墨迹闪烁", ready: true },
+  { id: "lumiere", name: "绘光 Lumiere", group: "pixi", tier: "PixiJS 8", desc: "细腻线稿光影与拖尾流光文字 PV", ready: true },
+  { id: "hanabi", name: "花火 Hanabi", group: "pixi", tier: "PixiJS 8", desc: "拼贴绽放与夏日花火鼓点粒子特效", ready: true },
+  // WebGL & Three.js 3D（4 套 · 推荐独显）
+  { id: "nebbia", name: "雾笺 Nebbia", group: "webgl3d", tier: "WebGL 雨窗", desc: "Rust 实时人声与低鼓直驱雨滴玻璃水雾", ready: true },
+  { id: "metaphor", name: "隐喻 Metaphor", group: "webgl3d", tier: "Three 3D", desc: "3D 空间透视与光影悬浮字幕舞台", ready: true },
+  { id: "machi", name: "町景 Machi", group: "webgl3d", tier: "Three 3D", desc: "3D 赛博霓虹街景（便利店/车站/九龙）看板字幕", ready: true },
+  { id: "diorama", name: "镜台 Diorama", group: "webgl3d", tier: "Three 3D", desc: "3D 微缩电影运镜与节拍粒子波纹", ready: true },
+  // DOM 极速（6 套 · 零显存压力）
+  { id: "classic", name: "流光 Luminous", group: "dom", tier: "DOM 极速", desc: "经典逐字流光焦点排版（支持防重叠）", ready: true },
+  { id: "partita", name: "云阶 Partita", group: "dom", tier: "DOM 极速", desc: "错落阶梯式节奏文字 PV（支持防重叠）", ready: true },
+  { id: "tilt", name: "倾诉 Tilt", group: "dom", tier: "DOM 极速", desc: "戏剧斜切视觉焦点与大字张力", ready: true },
+  { id: "claddagh", name: "回环 Claddagh", group: "dom", tier: "DOM 极速", desc: "环形歌词轨道与低频脉冲柔光", ready: true },
+  { id: "cappella", name: "群唱 Cappella", group: "dom", tier: "DOM 极速", desc: "聊天室气泡互动式逐句歌词", ready: true },
+  { id: "still", name: "静止 Still", group: "dom", tier: "DOM 超轻", desc: "极简静谧排版，零 GPU 负担", ready: true },
+] as const;
+
+const EFFECT_BG_MODES = [
+  { id: "latent", name: "隐现流光", desc: "双层封面流光着色器（推荐）" },
+  { id: "common", name: "几何氛围", desc: "音频几何线条与封面渐变" },
+  { id: "monet", name: "莫奈油画", desc: "Worker 离屏印象派封面虚化" },
+  { id: "nomand", name: "漫游抖动", desc: "复古像素抖动/瓦楞玻璃滤镜" },
+  { id: "sora", name: "璀璨星空", desc: "深空星海粒子着色器" },
 ] as const;
 
 const ACCENT_PRESETS = ["#f5b95f", "#38bdf8", "#f472b6", "#34d399", "#a78bfa", "#fb7185", "#ffffff"];
@@ -496,11 +547,22 @@ const FontFamilyPicker: React.FC<FontFamilyPickerProps> = ({
 
 export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [useDemoData, setUseDemoData] = useState(true);
-  const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics" | "spectrum">("board");
+  const [activeWidget, setActiveWidget] = useState<"board" | "video" | "lyrics" | "spectrum" | "effect">("board");
   const [urlSourceMode, setUrlSourceMode] = useState<ObsSourceParam>("auto");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [systemFonts, setSystemFonts] = useState<string[]>([]);
   const [loadingFonts, setLoadingFonts] = useState(false);
+  const [effectGroupFilter, setEffectGroupFilter] = useState<
+    "all" | "dom" | "canvas" | "pixi" | "webgl3d" | "mods"
+  >("all");
+  const effectIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [effectMods, setEffectMods] = useState<EffectModInfo[]>([]);
+  const [modVisualizers, setModVisualizers] = useState<FoliumModVisualizerDescriptor[]>([]);
+  const [modRuntimeErrors, setModRuntimeErrors] = useState<Record<string, string>>({});
+  const [importingMod, setImportingMod] = useState(false);
+  const [modActionMsg, setModActionMsg] = useState<{ tone: "ok" | "err"; text: string } | null>(
+    null,
+  );
 
   // OBS process detection & OBS WebSocket v5 one-click source injection
   const obsHasSavedPw = snapshot.config.obs_ws?.password === REDACTED_OBS_PASSWORD;
@@ -509,6 +571,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [obsPassword, setObsPassword] = useState(
     obsHasSavedPw ? "" : snapshot.config.obs_ws?.password || "",
   );
+  const [obsPwCleared, setObsPwCleared] = useState(false);
   const [showObsPw, setShowObsPw] = useState(false);
   const [obsStatus, setObsStatus] = useState<ObsProbeStatus | null>(null);
   const [probingObs, setProbingObs] = useState(false);
@@ -517,12 +580,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const [injectVideo, setInjectVideo] = useState(true);
   const [injectLyrics, setInjectLyrics] = useState(snapshot.config.overlay.lyrics_mode === "separate");
   const [injectSpectrum, setInjectSpectrum] = useState(true);
+  const [injectEffect, setInjectEffect] = useState(false);
   const [injectingObs, setInjectingObs] = useState(false);
   const [refreshingObs, setRefreshingObs] = useState(false);
   const [obsActionMsg, setObsActionMsg] = useState<{ tone: "ok" | "err" | "info"; text: string } | null>(null);
   const [sliderDrafts, setSliderDrafts] = useState<Record<string, number>>({});
+  const sliderDraftsRef = useRef<Record<string, number>>({});
+  sliderDraftsRef.current = sliderDrafts;
   const sliderTimersRef = useRef<Record<string, number>>({});
   const sliderPendingRef = useRef<Record<string, () => void>>({});
+  const [effectDimDraft, setEffectDimDraft] = useState<{ w: string; h: string } | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   const [overlayDraft, setOverlayDraft] = useState<OverlayConfig | null>(null);
   const pendingOverlayRef = useRef<OverlayConfig | null>(null);
@@ -563,6 +630,10 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   }, [snapshot.config.overlay]);
 
   const flushPendingOverlay = async () => {
+    const flushedLyricOffset =
+      "lyric_offset_ms" in sliderTimersRef.current
+        ? sliderDraftsRef.current.lyric_offset_ms
+        : undefined;
     Object.entries(sliderTimersRef.current).forEach(([k, id]) => {
       window.clearTimeout(id);
       delete sliderTimersRef.current[k];
@@ -578,7 +649,11 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
       const toSave = pendingOverlayRef.current;
       pendingOverlayRef.current = null;
       await fireflyApi
-        .updateConfig({ ...cfgRef.current, overlay: toSave })
+        .updateConfig({
+          ...cfgRef.current,
+          ...(flushedLyricOffset !== undefined ? { lyric_offset_ms: flushedLyricOffset } : {}),
+          overlay: toSave,
+        })
         .catch(() => {});
     }
   };
@@ -625,9 +700,10 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   };
 
   const resolveEffectiveObsPw = (overridePw?: string): string | undefined => {
-    const pw = overridePw !== undefined ? overridePw : obsPassword;
-    if (pw === "" && obsHasSavedPw) return undefined;
-    return pw;
+    if (overridePw !== undefined) return overridePw;
+    if (obsPwCleared) return "";
+    if (obsPassword === "" && obsHasSavedPw) return undefined;
+    return obsPassword;
   };
 
   const loadSystemFonts = async () => {
@@ -670,6 +746,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     if (injectVideo) widgets.push("video");
     if (injectLyrics) widgets.push("lyrics");
     if (injectSpectrum) widgets.push("spectrum");
+    if (injectEffect) widgets.push("effect");
     if (widgets.length === 0) {
       setObsActionMsg({ tone: "err", text: "请至少勾选一个要添加的 OBS 源" });
       return;
@@ -719,6 +796,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     setObsPort(String(snapshot.config.obs_ws?.port || 4455));
     const pw = snapshot.config.obs_ws?.password || "";
     setObsPassword(pw === REDACTED_OBS_PASSWORD ? "" : pw);
+    setObsPwCleared(false);
   }, [
     snapshot.config.obs_ws?.host,
     snapshot.config.obs_ws?.port,
@@ -743,20 +821,167 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const videoCfg = resolveVideoWidget(overlay);
   const lyricsCfg = resolveLyricsWidget(overlay);
   const spectrumCfg = resolveSpectrumWidget(overlay);
+  const effectCfg = useMemo(() => resolveEffectWidget(overlay), [overlay]);
+  const effectiveLyricOffsetMs =
+    sliderDrafts.lyric_offset_ms ?? snapshot.config.lyric_offset_ms ?? 0;
 
-  const baseUrl =
+  useEffect(() => {
+    if (effectGroupFilter === "mods" && modVisualizers.length === 0) {
+      setEffectGroupFilter("all");
+    }
+  }, [effectGroupFilter, modVisualizers.length]);
+
+  const serverOrigin =
     !isTauriRuntime() &&
     typeof window !== "undefined" &&
     /^https?:$/i.test(window.location.protocol) &&
     window.location.port !== "1420"
-      ? `${window.location.origin}/overlay.html`
-      : `http://127.0.0.1:${snapshot.config.server_port}/overlay.html`;
+      ? window.location.origin
+      : `http://127.0.0.1:${snapshot.config.server_port}`;
+  const baseUrl = `${serverOrigin}/overlay.html`;
   const sourceSuffix = urlSourceMode === "auto" ? "" : `&source=${urlSourceMode}`;
   const combinedUrl = urlSourceMode === "auto" ? baseUrl : `${baseUrl}?source=${urlSourceMode}`;
   const boardUrl = `${baseUrl}?widget=board${sourceSuffix}`;
   const videoUrl = `${baseUrl}?widget=video`;
   const lyricsUrl = `${baseUrl}?widget=lyrics${sourceSuffix}`;
   const spectrumUrl = `${baseUrl}?widget=spectrum${sourceSuffix}`;
+  const effectUrl =
+    urlSourceMode === "auto"
+      ? `${serverOrigin}/effect.html`
+      : `${serverOrigin}/effect.html?source=${urlSourceMode}`;
+  const effectPreviewBase =
+    typeof window !== "undefined" && window.location.port === "1420"
+      ? `${window.location.origin}/effect.html`
+      : `${serverOrigin}/effect.html`;
+  const effectPreviewUrl = `${effectPreviewBase}?preview=1&source=${urlSourceMode}`;
+
+  // Push live draft EffectWidgetConfig into the isolated preview iframe with 0ms latency
+  // and receive registered third-party Folium mod visualizers + setting schemas back from the iframe.
+  useEffect(() => {
+    if (activeWidget !== "effect") return;
+    const postConfig = () => {
+      try {
+        effectIframeRef.current?.contentWindow?.postMessage(
+          {
+            type: "firefly-effect-preview-config",
+            config: effectCfg,
+            useDemo: useDemoData,
+            lyricOffsetMs: effectiveLyricOffsetMs,
+          },
+          "*",
+        );
+      } catch {
+        // ignore transient iframe load state
+      }
+    };
+    postConfig();
+    const onIframeMessage = (evt: MessageEvent) => {
+      const msg = evt.data as {
+        type?: string;
+        descriptors?: FoliumModVisualizerDescriptor[];
+        errors?: Record<string, string>;
+      } | null;
+      if (!msg) return;
+      if (msg.type === "firefly-effect-preview-ready") {
+        postConfig();
+        try {
+          effectIframeRef.current?.contentWindow?.postMessage(
+            { type: "firefly-effect-mods-sync" },
+            "*",
+          );
+        } catch {
+          // ignore
+        }
+      } else if (msg.type === "firefly-effect-mods-registered") {
+        if (Array.isArray(msg.descriptors)) setModVisualizers(msg.descriptors);
+        if (msg.errors && typeof msg.errors === "object") setModRuntimeErrors(msg.errors);
+      }
+    };
+    window.addEventListener("message", onIframeMessage);
+    return () => window.removeEventListener("message", onIframeMessage);
+  }, [activeWidget, effectCfg, useDemoData, effectiveLyricOffsetMs]);
+
+  const loadEffectMods = async (alsoSyncIframe = false) => {
+    try {
+      const list = await fireflyApi.listEffectMods();
+      setEffectMods(list);
+      if (alsoSyncIframe) {
+        try {
+          effectIframeRef.current?.contentWindow?.postMessage(
+            { type: "firefly-effect-mods-sync" },
+            "*",
+          );
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    if (activeWidget === "effect") {
+      void loadEffectMods(false);
+    }
+  }, [activeWidget]);
+
+  const handleImportEffectMod = async (file: File) => {
+    setImportingMod(true);
+    setModActionMsg(null);
+    try {
+      const info = await fireflyApi.importEffectModZip(file);
+      setModActionMsg({
+        tone: "ok",
+        text: `已导入模组「${info.name}」v${info.version}（${info.file_count} 个文件），正在热加载到特效舞台`,
+      });
+      await loadEffectMods(true);
+    } catch (e) {
+      setModActionMsg({
+        tone: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    } finally {
+      setImportingMod(false);
+    }
+  };
+
+  const handleToggleEffectMod = async (id: string, enabled: boolean) => {
+    setModActionMsg(null);
+    try {
+      const info = await fireflyApi.toggleEffectMod(id, enabled);
+      if (!enabled && effectCfg.mode.startsWith(`mod:${id}:`)) {
+        updateEffect({ mode: "fume" });
+      }
+      setModActionMsg({
+        tone: "ok",
+        text: enabled ? `已启用模组「${info.name}」` : `已停用模组「${info.name}」`,
+      });
+      await loadEffectMods(true);
+    } catch (e) {
+      setModActionMsg({
+        tone: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    }
+  };
+
+  const handleDeleteEffectMod = async (id: string) => {
+    setModActionMsg(null);
+    try {
+      await fireflyApi.deleteEffectMod(id);
+      if (effectCfg.mode.startsWith(`mod:${id}:`)) {
+        updateEffect({ mode: "fume" });
+      }
+      setModActionMsg({ tone: "ok", text: `已卸载删除模组 ${id}` });
+      await loadEffectMods(true);
+    } catch (e) {
+      setModActionMsg({
+        tone: "err",
+        text: e instanceof Error ? e.message : String(e),
+      });
+    }
+  };
 
   const separateVideo = overlay.separate_video_source !== false;
   const lyricsSeparate = overlay.lyrics_mode === "separate";
@@ -818,6 +1043,38 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
     commitOverlayDebounced({
       ...baseOverlay,
       spectrum: { ...curSpectrum, ...patch },
+    });
+  };
+
+  const updateEffect = (
+    patch: Partial<EffectWidgetConfig>,
+    _baseCfg: AppConfig = cfgRef.current,
+  ) => {
+    const baseOverlay = pendingOverlayRef.current ?? cfgRef.current.overlay;
+    const curEffect = resolveEffectWidget(baseOverlay);
+    commitOverlayDebounced({
+      ...baseOverlay,
+      effect: { ...curEffect, ...patch },
+    });
+  };
+
+  const updateEffectModeTuning = (mode: string, patch: Record<string, unknown>) => {
+    const baseOverlay = pendingOverlayRef.current ?? cfgRef.current.overlay;
+    const curEffect = resolveEffectWidget(baseOverlay);
+    const prevAll = curEffect.mode_tunings ?? {};
+    const prevMode =
+      prevAll[mode] && typeof prevAll[mode] === "object"
+        ? (prevAll[mode] as Record<string, unknown>)
+        : {};
+    commitOverlayDebounced({
+      ...baseOverlay,
+      effect: {
+        ...curEffect,
+        mode_tunings: {
+          ...prevAll,
+          [mode]: { ...prevMode, ...patch },
+        },
+      },
     });
   };
 
@@ -900,7 +1157,11 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
   const previewStatus: PlayerStatus =
     (useDemoData && !routedLiveNp) || needVideoDemoFallback ? "playing" : routedLiveStatus;
   const effectivePreviewWidget: ObsWidgetMode =
-    activeWidget === "board" && !separateVideo ? "all" : activeWidget;
+    activeWidget === "effect"
+      ? "lyrics"
+      : activeWidget === "board" && !separateVideo
+      ? "all"
+      : activeWidget;
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6">
@@ -1032,10 +1293,17 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                 <input
                   type={showObsPw ? "text" : "password"}
                   value={obsPassword}
-                  onChange={(e) => setObsPassword(e.target.value)}
+                  onChange={(e) => {
+                    setObsPassword(e.target.value);
+                    setObsPwCleared(false);
+                  }}
                   onKeyDown={(e) => e.key === "Enter" && runProbeObs()}
                   placeholder={
-                    obsHasSavedPw ? "已保存密码（留空沿用）" : "WebSocket 密码（如开启）"
+                    obsPwCleared
+                      ? "已清空密码（连接后生效）"
+                      : obsHasSavedPw
+                      ? "已保存密码（留空沿用）"
+                      : "WebSocket 密码（如开启）"
                   }
                   className="w-40 rounded-xl border border-white/10 bg-black/40 py-1 pl-2.5 pr-7 text-[11px] text-white outline-none focus:border-sky-400/45"
                 />
@@ -1048,6 +1316,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   {showObsPw ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
                 </button>
               </div>
+              {obsHasSavedPw && !obsPassword && !obsPwCleared && (
+                <button
+                  type="button"
+                  onClick={() => setObsPwCleared(true)}
+                  className="rounded-xl border border-white/10 bg-white/5 px-2 py-1 text-[10px] text-slate-300 hover:border-rose-400/35 hover:text-rose-200"
+                  title="若 OBS 已关闭密码认证，点击此处清空已保存密码"
+                >
+                  清除密码
+                </button>
+              )}
               <button
                 onClick={() => runProbeObs()}
                 disabled={probingObs}
@@ -1118,6 +1396,15 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   />
                   音频频谱源
                 </label>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-rose-200">
+                  <input
+                    type="checkbox"
+                    checked={injectEffect}
+                    onChange={(e) => setInjectEffect(e.target.checked)}
+                    className="accent-rose-400"
+                  />
+                  特效字幕源（文字 PV）
+                </label>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
@@ -1166,7 +1453,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
           )}
         </div>
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 2xl:grid-cols-4">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-5">
           {[
             {
               key: "board" as const,
@@ -1192,7 +1479,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
             },
             {
               key: "lyrics" as const,
-              title: "3. 60fps 特效歌词源",
+              title: "3. 一般歌词源（轻量）",
               desc: (() => {
                 const lw = Math.round(Math.max(420, Math.min(1600, lyricsCfg.width * Math.max(0.5, lyricsCfg.scale)))) + 40;
                 let baseLh =
@@ -1214,7 +1501,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     ),
                   ),
                 );
-                return `推荐画布 ${lw} × ${lh} · 5 套卡拉OK特效 + 振假名/音译`;
+                return `推荐画布 ${lw} × ${lh} · 5 套轻量卡拉OK字幕 + 桌面提词`;
               })(),
               url: lyricsUrl,
               activeTone: "border-emerald-400/60 bg-emerald-400/[0.12] ring-1 ring-emerald-400/30",
@@ -1231,6 +1518,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               idleTone: "border-fuchsia-400/25 bg-fuchsia-400/[0.04] hover:border-fuchsia-400/45",
               btnCls: "bg-fuchsia-400 text-slate-950 hover:bg-fuchsia-300",
               tagCls: "bg-fuchsia-400/20 text-fuchsia-200",
+            },
+            {
+              key: "effect" as const,
+              title: "5. 特效字幕源（文字 PV）",
+              desc: `独立入口 /effect.html · ${effectCfg.width} × ${effectCfg.height} @60fps · 纯 Rust 真频谱节拍直驱`,
+              url: effectUrl,
+              activeTone: "border-rose-400/60 bg-rose-400/[0.12] ring-1 ring-rose-400/30",
+              idleTone: "border-rose-400/25 bg-rose-400/[0.04] hover:border-rose-400/45",
+              btnCls: "bg-rose-400 text-slate-950 hover:bg-rose-300",
+              tagCls: "bg-rose-400/20 text-rose-200",
             },
           ].map((src) => {
             const selected = activeWidget === src.key;
@@ -1280,13 +1577,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
       </div>
 
       {/* WYSIWYG Studio Split */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-        {/* Live Transparent Preview Canvas */}
-        <div className="glass-panel flex min-w-0 flex-col rounded-3xl p-5 xl:col-span-7">
+      <div className="grid grid-cols-1 items-start gap-5 xl:grid-cols-12">
+        {/* Live Transparent Preview Canvas (sticky on desktop so live preview stays in sight while tuning) */}
+        <div className="glass-panel flex min-w-0 flex-col rounded-3xl p-5 xl:sticky xl:top-0 xl:col-span-7">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-white">所见即所得实时预览（棋盘格 = 100% 透明）</span>
               {(() => {
+                if (activeWidget === "effect") return null;
+                const isFluidVideo = effectivePreviewWidget === "video" && videoCfg.fill_canvas;
+                if (isFluidVideo) return null;
                 const availW = Math.max(0, previewHostW - 40);
                 const contentW = previewContentSize.w;
                 if (availW > 80 && contentW > availW + 2) {
@@ -1324,7 +1624,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     activeWidget === "lyrics" ? "bg-emerald-400/20 font-medium text-emerald-200" : "text-slate-400 hover:text-slate-200"
                   }`}
                 >
-                  <Music2 className="h-3 w-3" /> 特效歌词
+                  <Music2 className="h-3 w-3" /> 一般歌词
                 </button>
                 <button
                   onClick={() => setActiveWidget("spectrum")}
@@ -1333,6 +1633,14 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   }`}
                 >
                   <Activity className="h-3 w-3" /> 音频频谱
+                </button>
+                <button
+                  onClick={() => setActiveWidget("effect")}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 ${
+                    activeWidget === "effect" ? "bg-rose-400/20 font-medium text-rose-200" : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3" /> 特效字幕
                 </button>
               </div>
               <label className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-300">
@@ -1349,9 +1657,57 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
 
           <div
             ref={previewHostRef}
-            className="checkerboard-bg flex min-h-[420px] flex-1 items-start justify-center overflow-auto rounded-2xl border border-white/10 p-5"
+            className="checkerboard-bg flex min-h-[420px] items-start justify-center overflow-auto rounded-2xl border border-white/10 p-5 xl:max-h-[calc(100vh-150px)]"
           >
-            {(() => {
+            {activeWidget === "effect" ? (() => {
+              const effW = Math.max(360, Math.min(5120, Math.round(effectCfg.width || 1920)));
+              const effH = Math.max(360, Math.min(3840, Math.round(effectCfg.height || 1080)));
+              const gcd = (a: number, b: number): number => (b === 0 ? a : gcd(b, a % b));
+              const d = gcd(effW, effH);
+              const rw = effW / d;
+              const rh = effH / d;
+              const aspectTag =
+                rw === 8 && rh === 5
+                  ? "16:10"
+                  : rw === 5 && rh === 8
+                  ? "10:16"
+                  : rw <= 32 && rh <= 32
+                  ? `${rw}:${rh}`
+                  : Math.abs(effW / effH - 21 / 9) < 0.08
+                  ? "21:9"
+                  : Math.abs(effW / effH - 32 / 9) < 0.08
+                  ? "32:9"
+                  : `${(effW / effH).toFixed(2)}:1`;
+              return (
+                <div className="flex w-full flex-col gap-2.5">
+                  <div className="flex w-full items-center justify-center">
+                    <div
+                      className="relative overflow-hidden rounded-2xl border border-white/15 bg-transparent shadow-2xl"
+                      style={{
+                        aspectRatio: `${effW} / ${effH}`,
+                        width: `min(100%, calc(min(540px, 62vh) * ${(effW / effH).toFixed(6)}))`,
+                      }}
+                    >
+                      <iframe
+                        ref={effectIframeRef}
+                        src={effectPreviewUrl}
+                        title="萤幕特效字幕源实时预览"
+                        className="h-full w-full border-0 bg-transparent"
+                        allow="autoplay"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                    <span>
+                      独立沙盒实时预览（与 OBS 加载的 <code className="font-mono text-rose-200">/effect.html</code> 完全一致，切离页签自动释放显存）
+                    </span>
+                    <span className="font-mono text-[10px] text-slate-300">
+                      {aspectTag} · {effW} × {effH} @60fps · {effectCfg.transparent ? "透明底" : "带背景"}
+                    </span>
+                  </div>
+                </div>
+              );
+            })() : (() => {
               const isFluidVideo = effectivePreviewWidget === "video" && videoCfg.fill_canvas;
               const availW = Math.max(0, previewHostW - 40);
               const fitScale =
@@ -1421,7 +1777,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
         <div className="glass-panel flex min-w-0 flex-col gap-4 rounded-3xl p-5 xl:col-span-5">
           {/* Inspector Active Widget Header & Isolation Notice */}
           <div className="space-y-2.5">
-            <div className="grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1 text-[11px] sm:grid-cols-4 sm:text-xs">
+            <div className="grid grid-cols-2 gap-1 rounded-2xl border border-white/10 bg-black/30 p-1 text-[11px] sm:grid-cols-5 sm:text-xs">
               <button
                 onClick={() => setActiveWidget("board")}
                 className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
@@ -1450,7 +1806,7 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                <Music2 className="h-3.5 w-3.5" /> 歌词源
+                <Music2 className="h-3.5 w-3.5" /> 一般歌词
               </button>
               <button
                 onClick={() => setActiveWidget("spectrum")}
@@ -1462,6 +1818,16 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
               >
                 <Activity className="h-3.5 w-3.5" /> 频谱源
               </button>
+              <button
+                onClick={() => setActiveWidget("effect")}
+                className={`inline-flex items-center justify-center gap-1 rounded-xl py-2 font-semibold transition-all ${
+                  activeWidget === "effect"
+                    ? "bg-rose-400/20 text-rose-200 shadow-inner"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" /> 特效字幕
+              </button>
             </div>
 
             <div
@@ -1472,17 +1838,21 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   ? "border-sky-400/30 bg-sky-400/10 text-sky-100"
                   : activeWidget === "lyrics"
                   ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-100"
-                  : "border-fuchsia-400/30 bg-fuchsia-400/10 text-fuchsia-100"
+                  : activeWidget === "spectrum"
+                  ? "border-fuchsia-400/30 bg-fuchsia-400/10 text-fuchsia-100"
+                  : "border-rose-400/30 bg-rose-400/10 text-rose-100"
               }`}
             >
               <span>
                 {activeWidget === "board"
-                  ? "当前仅修改【点歌板源】，不影响视频 / 歌词 / 频谱源"
+                  ? "当前仅修改【点歌板源】，不影响其他源"
                   : activeWidget === "video"
-                  ? "当前仅修改【独立视频源】，不影响点歌板 / 歌词 / 频谱源"
+                  ? "当前仅修改【独立视频源】，不影响其他源"
                   : activeWidget === "lyrics"
-                  ? "当前仅修改【特效歌词源】，同时同步应用于桌面提词窗"
-                  : "当前仅修改【音频频谱源】，2048点真 FFT + EMA-AGC 实时驱动"}
+                  ? "当前仅修改【OBS 轻量歌词源】；桌面提词窗已独立控制下一句、翻译、音译与字号，关闭 OBS 上下句不影响提词器"
+                  : activeWidget === "spectrum"
+                  ? "当前仅修改【音频频谱源】，2048点真 FFT + EMA-AGC 实时驱动"
+                  : "当前仅修改【特效字幕源 /effect.html】，与一般歌词源完全物理隔离（文字 PV 引擎源自 Folia AGPL-3.0）"}
               </span>
               {activeWidget !== "board" && (
                 <button
@@ -1496,8 +1866,13 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                       updateLyrics({
                         accent_color: overlay.accent_color,
                       });
-                    } else {
+                    } else if (activeWidget === "spectrum") {
                       updateSpectrum({
+                        accent_color: overlay.accent_color,
+                      });
+                    } else {
+                      updateEffect({
+                        color_mode: "custom",
                         accent_color: overlay.accent_color,
                       });
                     }
@@ -2486,6 +2861,919 @@ export const OverlayStudio: React.FC<OverlayStudioProps> = ({ snapshot }) => {
                   className="accent-fuchsia-400"
                 />
               </label>
+            </div>
+          )}
+
+          {/* ======================== 5. STANDALONE EFFECT LYRICS INSPECTOR ======================== */}
+          {activeWidget === "effect" && (
+            <div className="space-y-4">
+              {/* 18-mode Kinetic Typography / PV Picker */}
+              <div>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-1.5 text-xs font-semibold text-slate-300">
+                  <span className="flex items-center gap-1.5">
+                    <Sparkles className="h-3.5 w-3.5 text-rose-300" /> 全量 18 套文字 PV 特效模式
+                  </span>
+                  <div className="inline-flex flex-wrap rounded-lg border border-white/10 bg-black/40 p-0.5 text-[10px]">
+                    {(
+                      [
+                        { id: "all", label: `全部 ${18 + modVisualizers.length}` },
+                        { id: "dom", label: "DOM 极速" },
+                        { id: "canvas", label: "Canvas 2D" },
+                        { id: "pixi", label: "PixiJS 华丽" },
+                        { id: "webgl3d", label: "WebGL / 3D" },
+                        ...(modVisualizers.length > 0
+                          ? [{ id: "mods" as const, label: `第三方模组 ${modVisualizers.length}` }]
+                          : []),
+                      ] as const
+                    ).map((g) => (
+                      <button
+                        key={g.id}
+                        onClick={() => setEffectGroupFilter(g.id)}
+                        className={`rounded-md px-2 py-0.5 transition-all ${
+                          effectGroupFilter === g.id
+                            ? "bg-rose-400/25 font-medium text-rose-100"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {g.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="grid max-h-[270px] grid-cols-2 gap-2 overflow-y-auto pr-1">
+                  {effectGroupFilter !== "mods" &&
+                    EFFECT_VISUALIZER_PRESETS.filter(
+                      (m) => effectGroupFilter === "all" || m.group === effectGroupFilter,
+                    ).map((m) => {
+                      const selected = effectCfg.mode === m.id;
+                      const badgeTone = selected
+                        ? "bg-rose-400/25 text-rose-100"
+                        : m.group === "pixi"
+                        ? "bg-fuchsia-400/15 text-fuchsia-200"
+                        : m.group === "webgl3d"
+                        ? "bg-amber-400/15 text-amber-200"
+                        : m.group === "canvas"
+                        ? "bg-sky-400/15 text-sky-200"
+                        : "bg-emerald-400/15 text-emerald-200";
+                      return (
+                        <button
+                          key={m.id}
+                          onClick={() => updateEffect({ mode: m.id })}
+                          className={`rounded-2xl border p-2.5 text-left transition-all ${
+                            selected
+                              ? "border-rose-400/60 bg-rose-400/15 ring-1 ring-rose-400/30"
+                              : "border-white/10 bg-white/[0.03] hover:border-white/25"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-white">{m.name}</span>
+                            <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-medium ${badgeTone}`}>
+                              {m.tier}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-[10px] leading-snug text-slate-400">
+                            {m.desc}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  {(effectGroupFilter === "all" || effectGroupFilter === "mods") &&
+                    modVisualizers.map((mv) => {
+                      const selected = effectCfg.mode === mv.mode;
+                      return (
+                        <button
+                          key={mv.mode}
+                          onClick={() => updateEffect({ mode: mv.mode })}
+                          className={`rounded-2xl border p-2.5 text-left transition-all ${
+                            selected
+                              ? "border-violet-400/70 bg-violet-500/20 ring-1 ring-violet-400/35"
+                              : "border-violet-400/20 bg-violet-500/[0.05] hover:border-violet-400/45"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="text-xs font-semibold text-white">{mv.label}</span>
+                            <span className="rounded-full bg-violet-400/25 px-1.5 py-0.5 text-[9px] font-medium text-violet-100">
+                              模组
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-[10px] leading-snug text-slate-400">
+                            {mv.modName} · {mv.modId}
+                          </div>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+
+              {/* Dynamic Settings for Active Third-Party Folium Mod Visualizer */}
+              {(() => {
+                const activeModVis = modVisualizers.find((mv) => mv.mode === effectCfg.mode);
+                if (!activeModVis || !activeModVis.settings || activeModVis.settings.length === 0) {
+                  return null;
+                }
+                const modeTune =
+                  (effectCfg.mode_tunings?.[effectCfg.mode] as Record<string, unknown> | undefined) ?? {};
+                return (
+                  <div className="space-y-2.5 rounded-2xl border border-violet-400/30 bg-violet-500/[0.06] p-3 text-xs">
+                    <div className="font-semibold text-violet-200">
+                      第三方模组「{activeModVis.label}」专属参数
+                    </div>
+                    <div className="space-y-2">
+                      {activeModVis.settings.map((field) => {
+                        const label = resolveLocalizedSettingText(field.label, field.key);
+                        const desc = field.description
+                          ? resolveLocalizedSettingText(field.description, "")
+                          : "";
+                        const currentVal =
+                          modeTune[field.key] !== undefined ? modeTune[field.key] : field.defaultValue;
+
+                        if (field.type === "number") {
+                          const min = typeof field.min === "number" ? field.min : 0;
+                          const max = typeof field.max === "number" ? field.max : 2;
+                          const step = typeof field.step === "number" ? field.step : 0.05;
+                          const numVal =
+                            typeof currentVal === "number" && Number.isFinite(currentVal)
+                              ? currentVal
+                              : min;
+                          return (
+                            <div key={field.key} className="rounded-xl border border-white/10 bg-black/25 px-3 py-2">
+                              <div className="mb-1 flex items-center justify-between text-[11px] text-slate-200">
+                                <span>{label}</span>
+                                <span className="font-mono text-violet-200">{numVal.toFixed(2)}</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={min}
+                                max={max}
+                                step={step}
+                                value={numVal}
+                                onChange={(e) =>
+                                  updateEffectModeTuning(effectCfg.mode, {
+                                    [field.key]: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full accent-violet-400"
+                              />
+                              {desc && <div className="mt-0.5 text-[10px] text-slate-400">{desc}</div>}
+                            </div>
+                          );
+                        }
+
+                        if (field.type === "boolean") {
+                          return (
+                            <label
+                              key={field.key}
+                              className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] text-slate-200"
+                            >
+                              <div>
+                                <div>{label}</div>
+                                {desc && <div className="text-[10px] text-slate-400">{desc}</div>}
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(currentVal)}
+                                onChange={(e) =>
+                                  updateEffectModeTuning(effectCfg.mode, {
+                                    [field.key]: e.target.checked,
+                                  })
+                                }
+                                className="accent-violet-400"
+                              />
+                            </label>
+                          );
+                        }
+
+                        if (field.type === "select" && Array.isArray(field.options)) {
+                          return (
+                            <div key={field.key} className="rounded-xl border border-white/10 bg-black/25 px-3 py-2">
+                              <div className="mb-1 text-[11px] text-slate-200">{label}</div>
+                              <select
+                                value={String(currentVal ?? "")}
+                                onChange={(e) =>
+                                  updateEffectModeTuning(effectCfg.mode, {
+                                    [field.key]: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded-lg border border-white/10 bg-[#0d111e] px-2.5 py-1 text-xs text-white outline-none focus:border-violet-400/50"
+                              >
+                                {field.options.map((opt) => (
+                                  <option key={opt.value} value={opt.value} className="bg-[#0d111e]">
+                                    {resolveLocalizedSettingText(opt.label, opt.value)}
+                                  </option>
+                                ))}
+                              </select>
+                              {desc && <div className="mt-0.5 text-[10px] text-slate-400">{desc}</div>}
+                            </div>
+                          );
+                        }
+
+                        if (field.type === "color") {
+                          return (
+                            <label
+                              key={field.key}
+                              className="flex items-center justify-between rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] text-slate-200"
+                            >
+                              <span>{label}</span>
+                              <input
+                                type="color"
+                                value={typeof currentVal === "string" ? currentVal : "#ffffff"}
+                                onChange={(e) =>
+                                  updateEffectModeTuning(effectCfg.mode, {
+                                    [field.key]: e.target.value,
+                                  })
+                                }
+                                className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
+                              />
+                            </label>
+                          );
+                        }
+
+                        if (field.type === "string") {
+                          return (
+                            <div key={field.key} className="rounded-xl border border-white/10 bg-black/25 px-3 py-2">
+                              <div className="mb-1 text-[11px] text-slate-200">{label}</div>
+                              <input
+                                type="text"
+                                value={typeof currentVal === "string" ? currentVal : String(currentVal ?? "")}
+                                onChange={(e) =>
+                                  updateEffectModeTuning(effectCfg.mode, {
+                                    [field.key]: e.target.value,
+                                  })
+                                }
+                                className="w-full rounded-lg border border-white/10 bg-[#0d111e] px-2.5 py-1 text-xs text-white outline-none focus:border-violet-400/50"
+                              />
+                              {desc && <div className="mt-0.5 text-[10px] text-slate-400">{desc}</div>}
+                            </div>
+                          );
+                        }
+
+                        return null;
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Per-mode Quick Controls (avoidOverlap for Classic/Partita, Nebbia glass/scene, Machi 3D, Sonnet, Diorama) */}
+              {(effectCfg.mode === "classic" ||
+                effectCfg.mode === "partita" ||
+                effectCfg.mode === "nebbia" ||
+                effectCfg.mode === "machi" ||
+                effectCfg.mode === "sonnet" ||
+                effectCfg.mode === "diorama") && (() => {
+                const modeTune =
+                  (effectCfg.mode_tunings?.[effectCfg.mode] as Record<string, unknown> | undefined) ?? {};
+                return (
+                  <div className="space-y-2 rounded-2xl border border-rose-400/25 bg-rose-400/[0.05] p-3 text-xs">
+                    <div className="font-semibold text-rose-200">当前模式专属微调</div>
+
+                    {(effectCfg.mode === "classic" || effectCfg.mode === "partita") && (
+                      <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-black/30 px-3 py-2 text-slate-200">
+                        <div>
+                          <div>防止歌词重叠（avoidOverlap）</div>
+                          <div className="text-[10px] text-slate-400">
+                            开启后自动根据放大/旋转外扩计算间距，避免长句字词叠压
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(modeTune.avoidOverlap)}
+                          onChange={(e) =>
+                            updateEffectModeTuning(effectCfg.mode, { avoidOverlap: e.target.checked })
+                          }
+                          className="accent-rose-400"
+                        />
+                      </label>
+                    )}
+
+                    {effectCfg.mode === "nebbia" && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">窗外场景</div>
+                          <select
+                            value={String(modeTune.behind || "night")}
+                            onChange={(e) => updateEffectModeTuning("nebbia", { behind: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2.5 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="night" className="bg-[#0d111e]">雨夜车窗街景</option>
+                            <option value="aquarium" className="bg-[#0d111e]">深海水母水族箱</option>
+                            <option value="backdrop" className="bg-[#0d111e]">通用动态背景</option>
+                          </select>
+                        </div>
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">玻璃质感</div>
+                          <select
+                            value={String(modeTune.glass || "rain")}
+                            onChange={(e) => updateEffectModeTuning("nebbia", { glass: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2.5 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="rain" className="bg-[#0d111e]">人声雨滴玻璃</option>
+                            <option value="dew" className="bg-[#0d111e]">细密凝露水珠</option>
+                            <option value="snow" className="bg-[#0d111e]">冬日飘雪窗霜</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+
+                    {effectCfg.mode === "machi" && (
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">3D 街区</div>
+                          <select
+                            value={String(modeTune.scene || "auto")}
+                            onChange={(e) => updateEffectModeTuning("machi", { scene: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="auto" className="bg-[#0d111e]">按曲自动</option>
+                            <option value="konbini" className="bg-[#0d111e]">深夜便利店</option>
+                            <option value="station" className="bg-[#0d111e]">电车站台</option>
+                            <option value="kowloon" className="bg-[#0d111e]">九龙霓虹</option>
+                          </select>
+                        </div>
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">时段光照</div>
+                          <select
+                            value={String(modeTune.timeOfDay || "auto")}
+                            onChange={(e) => updateEffectModeTuning("machi", { timeOfDay: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="auto" className="bg-[#0d111e]">自动</option>
+                            <option value="night" className="bg-[#0d111e]">夜景</option>
+                            <option value="dusk" className="bg-[#0d111e]">黄昏</option>
+                            <option value="day" className="bg-[#0d111e]">晴昼</option>
+                          </select>
+                        </div>
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">天气粒子</div>
+                          <select
+                            value={String(modeTune.weather || "auto")}
+                            onChange={(e) => updateEffectModeTuning("machi", { weather: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="auto" className="bg-[#0d111e]">自动</option>
+                            <option value="clear" className="bg-[#0d111e]">晴朗</option>
+                            <option value="rain" className="bg-[#0d111e]">细雨</option>
+                            <option value="snow" className="bg-[#0d111e]">飞雪</option>
+                            <option value="fog" className="bg-[#0d111e]">迷雾</option>
+                          </select>
+                        </div>
+                      </div>
+                    )}
+
+                    {effectCfg.mode === "sonnet" && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <div className="mb-1 text-[11px] text-slate-300">海报画框</div>
+                          <select
+                            value={String(modeTune.outerFrameMode || "frame")}
+                            onChange={(e) => updateEffectModeTuning("sonnet", { outerFrameMode: e.target.value })}
+                            className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2.5 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                          >
+                            <option value="frame" className="bg-[#0d111e]">胶片边角框</option>
+                            <option value="full" className="bg-[#0d111e]">完整画框</option>
+                            <option value="none" className="bg-[#0d111e]">无边框透明</option>
+                          </select>
+                        </div>
+                        <label className="mt-4 flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5 text-slate-200">
+                          <span>色散/后处理</span>
+                          <input
+                            type="checkbox"
+                            checked={modeTune.postProcessEnabled !== false}
+                            onChange={(e) =>
+                              updateEffectModeTuning("sonnet", { postProcessEnabled: e.target.checked })
+                            }
+                            className="accent-rose-400"
+                          />
+                        </label>
+                      </div>
+                    )}
+
+                    {effectCfg.mode === "diorama" && (
+                      <div className="grid grid-cols-2 gap-2">
+                        <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5 text-slate-200">
+                          <span>关键词高光着色</span>
+                          <input
+                            type="checkbox"
+                            checked={modeTune.keywordColoringEnabled !== false}
+                            onChange={(e) =>
+                              updateEffectModeTuning("diorama", { keywordColoringEnabled: e.target.checked })
+                            }
+                            className="accent-rose-400"
+                          />
+                        </label>
+                        <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-black/30 px-2.5 py-1.5 text-slate-200">
+                          <span>节拍粒子重影</span>
+                          <input
+                            type="checkbox"
+                            checked={modeTune.soulEnabled !== false}
+                            onChange={(e) =>
+                              updateEffectModeTuning("diorama", { soulEnabled: e.target.checked })
+                            }
+                            className="accent-rose-400"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {/* Transparent & Polarity Toggles */}
+              <div className="grid grid-cols-2 gap-2">
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>OBS 纯透明背景（推荐）</span>
+                  <input
+                    type="checkbox"
+                    checked={effectCfg.transparent}
+                    onChange={(e) => updateEffect({ transparent: e.target.checked })}
+                    className="accent-rose-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>亮色/日间配色模式</span>
+                  <input
+                    type="checkbox"
+                    checked={effectCfg.is_daylight}
+                    onChange={(e) => updateEffect({ is_daylight: e.target.checked })}
+                    className="accent-rose-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>纯 Rust 真频谱与节拍直驱</span>
+                  <input
+                    type="checkbox"
+                    checked={effectCfg.audio_reactive}
+                    onChange={(e) => updateEffect({ audio_reactive: e.target.checked })}
+                    className="accent-rose-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>极低负载静态降载模式</span>
+                  <input
+                    type="checkbox"
+                    checked={effectCfg.static_mode}
+                    onChange={(e) => updateEffect({ static_mode: e.target.checked })}
+                    className="accent-rose-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>副字幕半透明护眼底板</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(effectCfg.subtitle_overlay_background)}
+                    onChange={(e) =>
+                      updateEffect({ subtitle_overlay_background: e.target.checked })
+                    }
+                    className="accent-rose-400"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-slate-200">
+                  <span>角落显示歌曲信息卡</span>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(effectCfg.show_now_playing_card)}
+                    onChange={(e) => updateEffect({ show_now_playing_card: e.target.checked })}
+                    className="accent-rose-400"
+                  />
+                </label>
+              </div>
+
+              {/* Animated Background Mode Picker (active when transparent == false) */}
+              {!effectCfg.transparent && (
+                <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.025] p-3">
+                  <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
+                    <span>非透明动态背景渲染器（5 套着色器/油画背景）</span>
+                    <span className="text-[10px] font-normal text-slate-400">开启透明底时自动休眠零占用</span>
+                  </div>
+                  <div className="grid grid-cols-5 gap-1.5">
+                    {EFFECT_BG_MODES.map((bg) => {
+                      const active = (effectCfg.background_mode || "latent") === bg.id;
+                      return (
+                        <button
+                          key={bg.id}
+                          title={bg.desc}
+                          onClick={() => updateEffect({ background_mode: bg.id })}
+                          className={`rounded-xl border px-2 py-1.5 text-[11px] font-medium transition-all ${
+                            active
+                              ? "border-rose-400/60 bg-rose-400/20 text-rose-100"
+                              : "border-white/10 bg-black/30 text-slate-300 hover:border-white/25 hover:text-white"
+                          }`}
+                        >
+                          {bg.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* Color Mode & Custom Accent */}
+              <div className="space-y-2 rounded-2xl border border-white/10 bg-white/[0.025] p-3">
+                <div className="flex items-center justify-between text-xs font-semibold text-slate-200">
+                  <span className="flex items-center gap-1.5">
+                    <Palette className="h-3.5 w-3.5 text-rose-300" /> 配色方案
+                  </span>
+                  <div className="inline-flex rounded-lg border border-white/10 bg-black/40 p-0.5 text-[11px]">
+                    <button
+                      onClick={() => updateEffect({ color_mode: "cover_auto" })}
+                      className={`rounded-md px-2 py-0.5 ${
+                        effectCfg.color_mode !== "custom"
+                          ? "bg-rose-400/25 text-rose-100"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      封面自动取色
+                    </button>
+                    <button
+                      onClick={() => updateEffect({ color_mode: "custom" })}
+                      className={`rounded-md px-2 py-0.5 ${
+                        effectCfg.color_mode === "custom"
+                          ? "bg-rose-400/25 text-rose-100"
+                          : "text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      自定义配色
+                    </button>
+                  </div>
+                </div>
+                {effectCfg.color_mode === "custom" && (
+                  <div className="grid grid-cols-2 gap-2 pt-1 text-[11px] text-slate-300">
+                    <label className="flex items-center justify-between rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5">
+                      <span>主文字色</span>
+                      <input
+                        type="color"
+                        value={effectCfg.primary_color}
+                        onChange={(e) => updateEffect({ primary_color: e.target.value })}
+                        className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5">
+                      <span>高光强调色</span>
+                      <input
+                        type="color"
+                        value={effectCfg.accent_color}
+                        onChange={(e) => updateEffect({ accent_color: e.target.value })}
+                        className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5">
+                      <span>辅色/辉光</span>
+                      <input
+                        type="color"
+                        value={effectCfg.secondary_color}
+                        onChange={(e) => updateEffect({ secondary_color: e.target.value })}
+                        className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between rounded-lg border border-white/10 bg-black/30 px-2.5 py-1.5">
+                      <span>背景底色</span>
+                      <input
+                        type="color"
+                        value={effectCfg.background_color}
+                        onChange={(e) => updateEffect({ background_color: e.target.value })}
+                        className="h-5 w-7 cursor-pointer rounded border-0 bg-transparent"
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              {/* Subtitle Content Mode, Font Weight, Render Scale & Antialias */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                <div>
+                  <div className="mb-1 text-xs text-slate-300">副字幕轨道</div>
+                  <select
+                    value={effectCfg.subtitle_content_mode}
+                    onChange={(e) => updateEffect({ subtitle_content_mode: e.target.value })}
+                    className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                  >
+                    <option value="translation" className="bg-[#0d111e]">仅显示翻译</option>
+                    <option value="romanization" className="bg-[#0d111e]">仅显示音译</option>
+                    <option value="both" className="bg-[#0d111e]">翻译 + 音译双显</option>
+                    <option value="none" className="bg-[#0d111e]">隐藏副字幕</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="mb-1 text-xs text-slate-300">歌词字重</div>
+                  <select
+                    value={String(effectCfg.font_weight || 600)}
+                    onChange={(e) => updateEffect({ font_weight: Number(e.target.value) })}
+                    className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                  >
+                    <option value="400" className="bg-[#0d111e]">400 常规</option>
+                    <option value="500" className="bg-[#0d111e]">500 中等</option>
+                    <option value="600" className="bg-[#0d111e]">600 半粗</option>
+                    <option value="700" className="bg-[#0d111e]">700 粗体</option>
+                    <option value="800" className="bg-[#0d111e]">800 特粗</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="mb-1 text-xs text-slate-300">清晰度倍率</div>
+                  <select
+                    value={String(effectCfg.render_scale)}
+                    onChange={(e) => updateEffect({ render_scale: Number(e.target.value) })}
+                    className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                  >
+                    <option value="0.5" className="bg-[#0d111e]">0.5x（极省 GPU）</option>
+                    <option value="0.75" className="bg-[#0d111e]">0.75x（推荐集显）</option>
+                    <option value="1" className="bg-[#0d111e]">1.0x（标准高清）</option>
+                    <option value="1.5" className="bg-[#0d111e]">1.5x（超清抗锯齿）</option>
+                    <option value="2" className="bg-[#0d111e]">2.0x（极致超采）</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="mb-1 text-xs text-slate-300">抗锯齿 (MSAA)</div>
+                  <select
+                    value={effectCfg.antialias || "auto"}
+                    onChange={(e) => updateEffect({ antialias: e.target.value })}
+                    className="w-full rounded-xl border border-white/10 bg-[#0d111e] px-2 py-1.5 text-xs text-white outline-none focus:border-rose-400/45"
+                  >
+                    <option value="auto" className="bg-[#0d111e]">自动均衡</option>
+                    <option value="on" className="bg-[#0d111e]">强制开启</option>
+                    <option value="off" className="bg-[#0d111e]">关闭省显存</option>
+                  </select>
+                </div>
+              </div>
+
+              {/* Typography & Beat Sliders */}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>主歌词字号缩放</span>
+                    <span className="font-mono text-rose-300">{effectCfg.lyrics_font_scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={effectCfg.lyrics_font_scale}
+                    onChange={(e) => updateEffect({ lyrics_font_scale: Number(e.target.value) })}
+                    className="w-full accent-rose-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>副字幕字号缩放</span>
+                    <span className="font-mono text-rose-300">{effectCfg.subtitle_font_scale.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={2.0}
+                    step={0.05}
+                    value={effectCfg.subtitle_font_scale}
+                    onChange={(e) => updateEffect({ subtitle_font_scale: Number(e.target.value) })}
+                    className="w-full accent-rose-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>实时节拍脉冲强度</span>
+                    <span className="font-mono text-rose-300">{effectCfg.beat_strength.toFixed(2)}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={2.0}
+                    step={0.05}
+                    value={effectCfg.beat_strength}
+                    onChange={(e) => updateEffect({ beat_strength: Number(e.target.value) })}
+                    className="w-full accent-rose-400"
+                  />
+                </div>
+                <div>
+                  <div className="mb-1 flex justify-between text-xs text-slate-300">
+                    <span>整体不透明度</span>
+                    <span className="font-mono text-rose-300">{Math.round(effectCfg.opacity * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.1}
+                    max={1.0}
+                    step={0.02}
+                    value={effectCfg.opacity}
+                    onChange={(e) => updateEffect({ opacity: Number(e.target.value) })}
+                    className="w-full accent-rose-400"
+                  />
+                </div>
+              </div>
+
+              {/* Multi-Aspect OBS Canvas Size Presets, Custom W×H, Match Screen & Match OBS Canvas */}
+              {(() => {
+                const clampW = (v: number) => Math.max(360, Math.min(5120, Math.round(v)));
+                const clampH = (v: number) => Math.max(360, Math.min(3840, Math.round(v)));
+                const commitDim = (nextWStr: string, nextHStr: string) => {
+                  const nw = Number(nextWStr);
+                  const nh = Number(nextHStr);
+                  setEffectDimDraft(null);
+                  const patch: Partial<EffectWidgetConfig> = {};
+                  if (Number.isFinite(nw) && nw > 0) patch.width = clampW(nw);
+                  if (Number.isFinite(nh) && nh > 0) patch.height = clampH(nh);
+                  if (patch.width !== undefined || patch.height !== undefined) {
+                    updateEffect(patch);
+                  }
+                };
+                const presets = [
+                  { label: "16:9 1080p", w: 1920, h: 1080 },
+                  { label: "16:9 720p", w: 1280, h: 720 },
+                  { label: "16:10 2.5K", w: 2560, h: 1600 },
+                  { label: "16:10", w: 1920, h: 1200 },
+                  { label: "21:9 带鱼屏", w: 3440, h: 1440 },
+                  { label: "32:9 超宽", w: 5120, h: 1440 },
+                  { label: "4:3", w: 1440, h: 1080 },
+                  { label: "1:1 方形", w: 1080, h: 1080 },
+                  { label: "9:16 竖屏", w: 1080, h: 1920 },
+                  { label: "9:16 2K竖屏", w: 1440, h: 2560 },
+                ];
+                const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
+                const snapScreenDim = (raw: number) => Math.floor(raw / 2) * 2;
+                const screenPhysW =
+                  typeof window !== "undefined"
+                    ? clampW(snapScreenDim(window.screen.width * dpr))
+                    : 1920;
+                const screenPhysH =
+                  typeof window !== "undefined"
+                    ? clampH(snapScreenDim(window.screen.height * dpr))
+                    : 1080;
+                const obsCanvasW = obsStatus?.canvas_width
+                  ? clampW(obsStatus.canvas_width)
+                  : null;
+                const obsCanvasH = obsStatus?.canvas_height
+                  ? clampH(obsStatus.canvas_height)
+                  : null;
+
+                return (
+                  <div className="space-y-2.5 rounded-2xl border border-white/10 bg-white/[0.025] p-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-200">
+                        多比例画布尺寸（同步左侧预览 &amp; OBS 一键加源）
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEffectDimDraft(null);
+                            updateEffect({ width: screenPhysW, height: screenPhysH });
+                          }}
+                          className="rounded-lg border border-sky-400/35 bg-sky-500/15 px-2 py-0.5 text-sky-100 hover:bg-sky-500/25"
+                          title={`自动匹配当前物理屏幕分辨率 ${screenPhysW}×${screenPhysH}`}
+                        >
+                          匹配本机屏幕 ({screenPhysW}×{screenPhysH})
+                        </button>
+                        {obsCanvasW && obsCanvasH && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEffectDimDraft(null);
+                              updateEffect({ width: obsCanvasW, height: obsCanvasH });
+                            }}
+                            className="rounded-lg border border-emerald-400/35 bg-emerald-500/15 px-2 py-0.5 text-emerald-100 hover:bg-emerald-500/25"
+                            title={`自动匹配已连接 OBS 基础画布 ${obsCanvasW}×${obsCanvasH}`}
+                          >
+                            匹配 OBS 画布 ({obsCanvasW}×{obsCanvasH})
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5 text-[11px]">
+                      {presets.map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => {
+                            setEffectDimDraft(null);
+                            updateEffect({ width: p.w, height: p.h });
+                          }}
+                          title={`${p.w} × ${p.h}`}
+                          className={`rounded-lg border px-2 py-0.5 transition-colors ${
+                            effectCfg.width === p.w && effectCfg.height === p.h
+                              ? "border-rose-400/60 bg-rose-400/20 font-medium text-rose-100"
+                              : "border-white/10 bg-black/30 text-slate-300 hover:border-white/25 hover:text-white"
+                          }`}
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px] text-slate-300">
+                      <span>自定义分辨率</span>
+                      <input
+                        type="number"
+                        min={360}
+                        max={5120}
+                        value={effectDimDraft ? effectDimDraft.w : String(effectCfg.width)}
+                        onFocus={() =>
+                          setEffectDimDraft({
+                            w: String(effectCfg.width),
+                            h: String(effectCfg.height),
+                          })
+                        }
+                        onChange={(e) =>
+                          setEffectDimDraft((prev) => ({
+                            w: e.target.value,
+                            h: prev?.h ?? String(effectCfg.height),
+                          }))
+                        }
+                        onBlur={(e) =>
+                          commitDim(e.target.value, effectDimDraft?.h ?? String(effectCfg.height))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            commitDim(
+                              e.currentTarget.value,
+                              effectDimDraft?.h ?? String(effectCfg.height),
+                            );
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        aria-label="特效画布宽度"
+                        className="w-20 rounded-lg border border-white/15 bg-black/45 px-2 py-1 text-center font-mono text-xs text-white outline-none focus:border-rose-400/55"
+                      />
+                      <span className="text-slate-500">×</span>
+                      <input
+                        type="number"
+                        min={360}
+                        max={3840}
+                        value={effectDimDraft ? effectDimDraft.h : String(effectCfg.height)}
+                        onFocus={() =>
+                          setEffectDimDraft({
+                            w: String(effectCfg.width),
+                            h: String(effectCfg.height),
+                          })
+                        }
+                        onChange={(e) =>
+                          setEffectDimDraft((prev) => ({
+                            w: prev?.w ?? String(effectCfg.width),
+                            h: e.target.value,
+                          }))
+                        }
+                        onBlur={(e) =>
+                          commitDim(effectDimDraft?.w ?? String(effectCfg.width), e.target.value)
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            commitDim(
+                              effectDimDraft?.w ?? String(effectCfg.width),
+                              e.currentTarget.value,
+                            );
+                            e.currentTarget.blur();
+                          }
+                        }}
+                        aria-label="特效画布高度"
+                        className="w-20 rounded-lg border border-white/15 bg-black/45 px-2 py-1 text-center font-mono text-xs text-white outline-none focus:border-rose-400/55"
+                      />
+                      <span className="text-[10px] text-slate-400">
+                        支持 360~5120 × 360~3840，OBS 自动按等比铺满画布不裁切
+                      </span>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Installed Local System Font Picker (1800+ Windows fonts) */}
+              <FontFamilyPicker
+                label="特效字幕专属本机字体"
+                value={effectCfg.font_family || ""}
+                fonts={systemFonts}
+                loading={loadingFonts}
+                accentTone="amber"
+                onRefresh={loadSystemFonts}
+                onChange={(family) => updateEffect({ font_family: family })}
+              />
+
+              {/* Third-Party Folium Effect Mod Manager (Browser-Only ZIP Sandbox) */}
+              <EffectModsManagerCard
+                mods={effectMods}
+                descriptors={modVisualizers}
+                runtimeErrors={modRuntimeErrors}
+                activeMode={effectCfg.mode}
+                importing={importingMod}
+                actionMsg={modActionMsg}
+                onImportZip={(file) => void handleImportEffectMod(file)}
+                onToggleMod={(id, enabled) => void handleToggleEffectMod(id, enabled)}
+                onDeleteMod={(id) => void handleDeleteEffectMod(id)}
+                onSelectMode={(mode) => updateEffect({ mode })}
+                onRefresh={() => void loadEffectMods(true)}
+              />
+
+              {/* Standalone PlayerCap v4 Compatible Server (8765) */}
+              <PlayerCapCompatCard
+                compact
+                config={snapshot.config}
+                onUpdateConfig={(next) => {
+                  void flushPendingOverlay()
+                    .then(() =>
+                      fireflyApi.updateConfig({
+                        ...cfgRef.current,
+                        playercap_compat: next.playercap_compat,
+                      }),
+                    )
+                    .catch(() => {});
+                }}
+              />
             </div>
           )}
         </div>

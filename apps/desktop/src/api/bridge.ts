@@ -7,6 +7,7 @@ import type {
   BlacklistEntry,
   BlacklistKind,
   DesktopLyricsStatus,
+  EffectModInfo,
   EngineEvent,
   FireflyBackupBundle,
   MediaInfo,
@@ -15,6 +16,7 @@ import type {
   ObsProbeStatus,
   ObsSourceParam,
   PlaybackMode,
+  PlayerCapRuntimeStatus,
   PlayOrderMode,
   ProviderAuthStatus,
   QrLoginPollResult,
@@ -683,13 +685,15 @@ export const fireflyApi = {
     let unlisten: (() => void) | null = null;
     listen<DesktopLyricsStatus>("firefly://desktop-lyrics-state", (e) => {
       if (!disposed) onChange(e.payload);
-    }).then((fn) => {
-      if (disposed) {
-        fn();
-      } else {
-        unlisten = fn;
-      }
-    });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       if (unlisten) unlisten();
@@ -703,19 +707,88 @@ export const fireflyApi = {
     throw new Error("管理员权限重启仅在桌面客户端中可用");
   },
 
+  async getPlayerCapStatus(): Promise<PlayerCapRuntimeStatus> {
+    if (isTauriRuntime()) {
+      return invoke<PlayerCapRuntimeStatus>("get_playercap_status");
+    }
+    return apiJson<PlayerCapRuntimeStatus>("/api/playercap/status");
+  },
+
+  async listEffectMods(): Promise<EffectModInfo[]> {
+    if (isTauriRuntime()) {
+      return invoke<EffectModInfo[]>("list_effect_mods");
+    }
+    return apiJson<EffectModInfo[]>("/api/effects/mods");
+  },
+
+  async importEffectModZip(file: File): Promise<EffectModInfo> {
+    const buffer = await file.arrayBuffer();
+    if (isTauriRuntime()) {
+      const bytes = new Uint8Array(buffer);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const zipBase64 = btoa(binary);
+      return invoke<EffectModInfo>("import_effect_mod_zip", { zipBase64 });
+    }
+    const res = await fetch(`${httpBase()}/api/effects/mods/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/zip" },
+      body: buffer,
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      const raw = await res.text().catch(() => "");
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw) as { error?: string };
+          msg = parsed?.error || raw;
+        } catch {
+          msg = raw;
+        }
+      }
+      throw new Error(msg);
+    }
+    return (await res.json()) as EffectModInfo;
+  },
+
+  async toggleEffectMod(id: string, enabled: boolean): Promise<EffectModInfo> {
+    if (isTauriRuntime()) {
+      return invoke<EffectModInfo>("toggle_effect_mod", { id, enabled });
+    }
+    return apiJson<EffectModInfo>("/api/effects/mods/toggle", {
+      method: "POST",
+      body: JSON.stringify({ id, enabled }),
+    });
+  },
+
+  async deleteEffectMod(id: string): Promise<void> {
+    if (isTauriRuntime()) {
+      return invoke("delete_effect_mod", { id });
+    }
+    await apiJson("/api/effects/mods/delete", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    });
+  },
+
   subscribeEvents(onEvent: (ev: EngineEvent) => void): () => void {
     if (isTauriRuntime()) {
       let disposed = false;
       let unlisten: (() => void) | null = null;
       listen<EngineEvent>("firefly://event", (e) => {
         if (!disposed) onEvent(e.payload);
-      }).then((fn) => {
-        if (disposed) {
-          fn();
-        } else {
-          unlisten = fn;
-        }
-      });
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlisten = fn;
+          }
+        })
+        .catch(() => {});
       return () => {
         disposed = true;
         if (unlisten) unlisten();
@@ -731,7 +804,12 @@ export const fireflyApi = {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const host = window.location.host || "127.0.0.1:29580";
-      ws = new WebSocket(`${proto}//${host}/ws`);
+      try {
+        ws = new WebSocket(`${proto}//${host}/ws`);
+      } catch {
+        retryTimer = window.setTimeout(connect, 2000);
+        return;
+      }
       ws.onmessage = (evt) => {
         try {
           const parsed = JSON.parse(evt.data) as EngineEvent;
@@ -743,6 +821,13 @@ export const fireflyApi = {
       ws.onclose = () => {
         if (!closed) {
           retryTimer = window.setTimeout(connect, 2000);
+        }
+      };
+      ws.onerror = () => {
+        try {
+          ws?.close();
+        } catch {
+          // ignore
         }
       };
     };

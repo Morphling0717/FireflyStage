@@ -458,13 +458,15 @@ impl PcmClockMonitor {
             // Only unpause on genuine forward playback progress (never flip to Playing on a
             // backward seek / zero reset while already paused!).
             if self.is_paused && moved_forward {
+                let decoded_pos = (decoded_bytes as f64) / self.bytes_per_sec;
+                let paused_seeked_forward = (decoded_pos - self.fallback_anchor_pos).abs() > 1.5;
                 self.is_paused = false;
                 self.window_start_wall_ms = now_ms;
                 self.window_start_bytes = decoded_bytes;
                 // In fallback-rate mode, preserve the accurately frozen wall-clock anchor unless
-                // the user actually seeked!
-                if !self.using_fallback_rate || seeked_forward {
-                    self.fallback_anchor_pos = (decoded_bytes as f64) / self.bytes_per_sec;
+                // the user actually seeked forward while paused!
+                if !self.using_fallback_rate || seeked_forward || paused_seeked_forward {
+                    self.fallback_anchor_pos = decoded_pos;
                 }
                 self.fallback_anchor_wall_ms = now_ms;
             }

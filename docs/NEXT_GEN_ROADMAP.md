@@ -312,34 +312,28 @@ pub struct LyricLine {
 
 ---
 
-## 五、里程碑三：`v0.5.0` — 网易云原生 WebGL 特效镜像与生态互通
+## 五、里程碑三：`v0.5.0` — 独立特效字幕舞台（Folia 18 套文字 PV）× PlayerCap v4 纯 Rust 兼容层 × 浏览器端第三方模组生态【已完成落地】
 
-> **核心目标**：拿下网易云音乐最吸睛的原生 WebGL 流光特效歌词纯层镜像，同时通过轻量兼容层反向接管主播已有的第三方 PlayerCap OBS 皮肤生态。
+> **架构演进说明**：经过实机评估，相较于脆弱的「网易云 Chromium 91 CDP Canvas 镜像」，自建 **AGPL-3.0 独立透明文字 PV 特效舞台（`/effect.html`）+ 18 套内置引擎 + 纯 Rust PlayerCap v4 兼容服务（8765）+ 浏览器沙盒 Folium ZIP 模组导入** 具备 100% 跨音源通用（点歌台 / 全民K歌 / 全外部播放器全部享用）、纯透明底直叠 OBS、零第三方进程注入与双生态通吃的压倒性优势，已于 `v0.5.0` 全量完成并实机验收。
 
-### 5.1 网易云音乐 v3 CDP 监控 + WebGL 特效歌词纯层镜像（`players/cloudmusic.rs`）
+### 5.1 独立特效字幕舞台（`/effect.html` · 物理隔离于轻量歌词源）
+- [x] **许可证合规**：Workspace 全面升级为 **AGPL-3.0-only**，补齐 `LICENSE`、`NOTICE.md`、`nebbiaRaindrop.LICENSE.txt`（MIT）。
+- [x] **音频真频谱与节拍引擎（`firefly-audiocap`）**：新增 5 感知频段（`bass/low_mid/mid/vocal/treble`）、Spectral Flux 节拍/重拍/人声起始检测与 512 线性频段 `LinearAudioFrame`。
+- [x] **18 套全量特效引擎 + 6 套动态背景**：DOM 极速（6 套）+ Canvas 2D（4 套）+ PixiJS 8（4 套：`sonnet`/`tempera`/`lumiere`/`hanabi`）+ Raw WebGL（`nebbia`）+ Three.js 3D（3 套：`metaphor`/`machi`/`diorama`）；`scripts/verify-effect-bundle-isolation.mjs` 自动守卫确保主控台、点歌板与轻量歌词源零包体积污染。
+- [x] **OBS WebSocket v5 第 5 独立源**：一键加源与缓存刷新原生支持 `萤幕 · 特效字幕源`（`/effect.html`）。
 
-1. **防误杀、防 UIPI 的安全启动器（`launch.rs`）**：
-   - 检测路径是否位于 `WindowsApps`（微软商店沙盒版不支持调试端口），若命中直接提示并提供官网安装指引；
-   - 需要重启网易云以注入 `--remote-debugging-port=9222` 及 4 个防后台节流/防遮挡参数时，经 `cmd /c start` 脱离父进程树（防 OBS Autostarter 退出连带强杀网易云），若主程序当前为管理员权限则优先经 Explorer Token 降权拉起网易云，保持拖拽本地歌可用。
-2. **只读纯层 WebGL 镜像管线**：
-   - 基于现有 `tokio-tungstenite` 实现 `cdp.rs`（含 **`compactJS()` ≤ 4096 字节压缩器**，规避网易云 Chromium 91 单条 CDP 超 4KB 断连）；
-   - **`glShimJS`**：在 `Page.addScriptToEvaluateOnNewDocument` 早期 Hook `HTMLCanvasElement.prototype.getContext`，强制给 `webgl*` 注入 `preserveDrawingBuffer: true`（无需 `Page.reload`）；
-   - **`captureInjectJS`**：30fps `rAF` 节流从 `#lyric-effect-canvas-id` 拷贝至 3 块内部画布池（超大窗口仅对快照画布降采样至宽 1920，绝不碰源 Canvas）；内置 **120ms `toBlob` 主线程饥饿检测**，超时自动以独立画布同步 `toDataURL('image/jpeg', q)` 10fps 兜底，帧序号 `seq > sentSeq` 丢弃迟到旧帧；
-   - **20ms 防穿帮门控**：持续轮询 `getComputedStyle(#vinyl-page-container).transform` 的 `ty`，一旦 `|ty| > 3px` 立即停发帧并冻结在最后一张干净帧，绝不闪出网易云主页；
-   - **Win10 / Win11 自适应保活**：检测 Windows Build 号——Win10 支持可选屏外泊车 `park`（窗口坐标落盘防崩溃丢失），**Win11（Build ≥ 22000，含 24H2）自动禁用 `park` 强制走 `fadeout`**（规避 Win11 DWM 暂停屏外 Chromium 合成的坑）。
-3. **安全零背压传输与 OBS 一键集成**：
-   - `firefly-server` 每次启动生成 32 字节 CSPRNG `ingestToken`，`WS /ws/effect-ingest?t=<token>` 在 Upgrade 前常量时间校验防伪造；
-   - `WS /ws/effect` 采用 **Drop-Oldest 丢最旧帧** 向 OBS 广播二进制 JPEG 帧；
-   - `/overlay.html?widget=effect` 独立渲染网易云原生特效镜像，**支持“智能双轨切换”模式**：网易云切入特效页时出官方 WebGL 镜像，切到点歌队列或全民K歌时自动无缝切回萤幕 60fps 自研透明逐字特效字幕，且全部接入 OBS WS v5 一键加源！
+### 5.2 纯 Rust 独立 PlayerCap v4 兼容服务（`127.0.0.1:8765`，零 Node 依赖）
+- [x] `crates/firefly-server/src/playercap.rs`：独立监听、支持热启停与端口热切换，兼容 HTTP（`/health-check` / `/service-status` / `/status` / `/song_info` / `/all_lyrics` / `/lyric`）、`/ws`、`/sse`、分播放器路由 `/{player}/*` 及字节级精确 `WATV` v1 二进制 `/audio-ws`（48B 头 + 512 × `f32` 频段 + UTF-8 播放器名）。
+- [x] 在「OBS 视觉工坊」与「规则与引擎」均提供实时状态面板（运行态 / 端口冲突提示 / 客户端计数 / 映射源 / 一键复制端点）。
 
-### 5.2 可选 PlayerCap 协议兼容层（反向生态通吃）
+### 5.3 本地浏览器沙盒第三方特效模组系统（兼容 Folium 1.x / 2.x ZIP）
+- [x] `crates/firefly-core/src/effect_mods.rs` + `/api/effects/mods/*` + `/effects/{mod_id}/{*path}`：纯 Rust 安全解压（防 Zip Slip、禁符号链接、流式防炸弹、后缀白名单、硬拦截含 Node `main` 字段模组）。
+- [x] `apps/desktop/src/folia-effect/mods/foliumModHost.tsx`：浏览器端完整 `FoliumStageContext` 宿主与动态参数面板，已使用上游真实 `visualizer52hz.zip`（16 文件，含 `vendor/pixi.min.mjs`）与定制 PixiJS 8 `blue-morpho` 模组端到端透明渲染验收通过。
+- [x] **v0.5.0 正式版地毯式稳定性封版**：完成全画幅多比例特效适配（16:9 / 16:10 / 21:9 / 32:9 / 4:3 / 1:1 / 9:16 及一键匹配屏幕/OBS 画布）、B 站 BV 全模式免歌词与倍速隔离、内外播放器音画同步（含 GSMTC 暂停恢复零跳变）与桌面悬浮提词窗独立解耦，通过全量单测与实机 Computer-Use 验收。
 
-- 在 `RulesPanel` 提供可选开关「开启 PlayerCap 兼容协议」（默认关闭，按需开启）；
-- 开启后 `firefly-server` 额外挂载 `/playercap/ws`、`/playercap/audio-ws`、`/cloudmusicv3/effect-ws`（按上游 `openapi.yaml` 映射字段），主播此前购买或微调过的第三方 PlayerCap 歌词皮肤可直接指向萤幕端口零成本复用。
-
-### 5.3 明确放进「按需插件池」的远期项（不阻塞 v0.3 ~ v0.5 主线）
+### 5.4 明确放进「按需插件池」的远期项（不阻塞主线）
 以下高维护成本模块在有真实高频用户反馈后再按需接入，绝不在主线里过早背债：
-- 汽水音乐 CDP / Spotify CDP 深度适配器（GSMTC + 萤幕查词已覆盖 90% 体验）；
+- 网易云音乐 v3 / 汽水音乐 / Spotify CDP 深度适配器（GSMTC + 萤幕内置查词 + 自研 18 套文字 PV 已覆盖绝大多数直播场景）；
 - QQ 音乐 / 酷狗音乐离线内存偏移与 `signatures.json` 云端热更新系统；
 - 多直播平台弹幕源（抖音 / 快手 / 虎牙 / YouTube）。
 

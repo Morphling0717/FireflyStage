@@ -333,6 +333,7 @@ async fn mpv_ipc_loop(
     let mut target_vol_pct: f32 = 75.0;
     let mut current_vol_pct: f32 = 75.0;
     let mut is_paused = false;
+    let mut current_pos_secs: f64 = 0.0;
     let mut active_fade: Option<MpvFadeState> = None;
     let mut pending_loads: usize = 0;
     let mut fade_ticker = tokio::time::interval(Duration::from_millis(20));
@@ -370,6 +371,13 @@ async fn mpv_ipc_loop(
                             let _ = send_ipc_json(&mut writer, serde_json::json!({
                                 "command": ["set_property", "pause", true]
                             })).await;
+                            // Emit exact resting position after fade-out completes so resume stays synced
+                            if let Some(tid) = current_track_id.clone() {
+                                let _ = event_tx.send(PlayerBackendEvent::Position {
+                                    track_id: tid,
+                                    position_secs: current_pos_secs,
+                                });
+                            }
                         } else {
                             current_vol_pct = target_vol_pct;
                         }
@@ -382,6 +390,7 @@ async fn mpv_ipc_loop(
                         active_fade = None;
                         current_track_id = Some(track_id);
                         current_duration = None;
+                        current_pos_secs = 0.0;
                         pending_loads = pending_loads.saturating_add(1);
                         target_vol_pct = (volume * 100.0).clamp(0.0, 150.0);
                         current_vol_pct = if start_paused { 0.0 } else { target_vol_pct };
@@ -479,6 +488,8 @@ async fn mpv_ipc_loop(
                         }
                     }
                     Some(MpvCommand::Seek(pos)) => {
+                        current_pos_secs = pos.as_secs_f64();
+                        last_pos_emit = Instant::now() - Duration::from_millis(250);
                         let _ = send_ipc_json(&mut writer, serde_json::json!({
                             "command": ["seek", pos.as_secs_f64(), "absolute"]
                         })).await;
@@ -534,6 +545,9 @@ async fn mpv_ipc_loop(
                                         }
                                     } else if name == "time-pos" {
                                         if let Some(pos) = json["data"].as_f64().filter(|&v| v >= 0.0 && v.is_finite()) {
+                                            if pending_loads == 0 {
+                                                current_pos_secs = pos;
+                                            }
                                             if pending_loads == 0
                                                 && !is_paused
                                                 && !active_fade.as_ref().is_some_and(|f| f.is_out)

@@ -18,8 +18,10 @@
   - 观众发送 `点歌 夜曲` / `点w歌 ...` / `点q歌 ...` / `点b歌 BV...` 走点歌音频 + 60fps 逐字卡拉 OK 歌词；
   - 观众发送 `点视频 BV1xxxxxxxxx` 直接在 OBS 浏览器源中无缝切出视频画面，支持拖动进度、0.5x~2.0x 倍速与 360P~1080P 画质热切换；
   - 主播可在舞台总控**一键全局开关 BV 视频画面**、开启**桌面悬浮透明穿透提词窗**，或在**后台静音审片窗**随时改播纯音频、紧急切歌或一键拉黑 BV。
-- **OBS 视觉工坊（独立四源所见即所得 + 一键自动加源）**
-  - 点歌板源（`?widget=board`，6 套皮肤 + 封面动态流光）、独立视频源（`?widget=video`）、60fps 特效歌词源（`?widget=lyrics`，5 套卡拉 OK 动效）、真音频频谱源（`?widget=spectrum`，4 套波形形态）各自独立配置字体、字号、配色与缩放，并支持自动贴合画布防叠加。
+- **OBS 视觉工坊（独立五源所见即所得 + 一键自动加源）**
+  - 点歌板源（`?widget=board`，6 套皮肤 + 封面动态流光）、独立视频源（`?widget=video`）、轻量 60fps 歌词源（`?widget=lyrics`，5 套卡拉 OK 动效）、真音频频谱源（`?widget=spectrum`，4 套波形形态）与 **第 5 独立特效字幕源（`/effect.html`，18 套文字 PV 动效 + 6 套动态背景 + 全画幅多比例 presets / 一键匹配本机屏幕与 OBS 画布 + 第三方 Folium / PixiJS 8 沙盒模组导入）** 各自独立配置并物理隔离打包。
+- **纯 Rust PlayerCap v4 兼容服务（`127.0.0.1:8765`）与解耦悬浮提词窗**
+  - 按需开启纯 Rust PlayerCap v4 HTTP / WS / SSE 与 `WATV` v1 二进制 `/audio-ws`（512 点线性频段 + 5 感知频段与节拍检测），兼容外部挂件生态；桌面透明穿透提词窗独立于 OBS 歌词设置，始终支持预览下 1~2 句歌词与时间微调。
 
 ---
 
@@ -76,6 +78,8 @@ pnpm tauri build
 
 ## 致谢与许可
 
-本项目架构设计与多音源抽象深受开源项目 [AynaLivePlayer](https://github.com/AynaLivePlayer/AynaLivePlayer) 与 [miaosic](https://github.com/AynaLivePlayer/miaosic)（MIT License）启发，外源采集与频谱视觉归一化思路致谢 [VTB-LINK/Metabox-Nexus-PlayerCap](https://github.com/VTB-LINK/Metabox-Nexus-PlayerCap)（MIT License），核心功能均以原生 Rust 完全重写并扩展。
+- 本项目架构设计与多音源抽象深受开源项目 [AynaLivePlayer](https://github.com/AynaLivePlayer/AynaLivePlayer) 与 [miaosic](https://github.com/AynaLivePlayer/miaosic)（MIT License）启发，核心功能均以原生 Rust 完全重写并扩展。
+- 外源采集、频谱视觉归一化与兼容协议设计致谢 [VTB-LINK/Metabox-Nexus-PlayerCap](https://github.com/VTB-LINK/Metabox-Nexus-PlayerCap)（MIT License）。
+- 独立「特效字幕源（`/effect.html`）」文字 PV 歌词动画引擎移植并适配自 [chthollyphile/folia-major](https://github.com/chthollyphile/folia-major)（GNU AGPL-3.0），部分雨滴法线素材致谢 SardineFish（MIT License）。
 
-采用 [MIT License](./LICENSE) 开源。
+自 `v0.5.0` 起，本项目基于 [GNU Affero General Public License v3.0 (AGPL-3.0)](./LICENSE) 开源（历史 `v0.4.0` 及更早版本保持发布当时的 MIT License）。

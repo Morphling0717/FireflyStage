@@ -105,10 +105,11 @@ pub fn evaluate_volume_command_with_privilege(
             .split('|')
             .any(|c| c.trim().eq_ignore_ascii_case(head))
     {
+        let has_pct = arg.ends_with('%');
         let cleaned = arg.trim_end_matches('%');
         if let Ok(val) = cleaned.parse::<f32>() {
             if val.is_finite() && val >= 0.0 {
-                let normalized = if val > 1.0 { val / 100.0 } else { val };
+                let normalized = if has_pct || val > 1.0 { val / 100.0 } else { val };
                 let next = normalized.clamp(min_v, max_v);
                 return VolumeDecision::SetVolume {
                     new_volume: next,
@@ -163,6 +164,17 @@ mod tests {
                 assert!((new_volume - 0.85).abs() < 1e-4);
             }
             _ => panic!("expected SetVolume"),
+        }
+
+        // `音量 1%` must map to 1% (clamped to min_volume 0.05), NEVER 100%!
+        match evaluate_volume_command(&cfg, "音量 1%", &admin, 0.5) {
+            VolumeDecision::SetVolume { new_volume, .. } => {
+                assert!(
+                    (new_volume - cfg.min_volume).abs() < 1e-4,
+                    "音量 1% must not become 100%, got {new_volume}"
+                );
+            }
+            _ => panic!("expected SetVolume for 音量 1%"),
         }
 
         // Clamped to max_volume

@@ -136,6 +136,9 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const lastExternalPosRef = useRef<number>(-1);
   const lastExternalAdvancePerfRef = useRef<number>(performance.now());
   const lastOwnFallbackPosRef = useRef<number>(-1);
+  const [volumeDraft, setVolumeDraft] = useState<number | null>(null);
+  const volumeTimerRef = useRef<number | null>(null);
+  const pendingVolumeRef = useRef<number | null>(null);
   const draggingSeekRef = useRef<number | null>(null);
   draggingSeekRef.current = draggingSeek;
 
@@ -211,7 +214,36 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     const order: PlayOrderMode[] = ["sequential", "shuffle", "repeat_one"];
     const idx = order.indexOf(snapshot.config.play_order_mode);
     const next = order[(idx + 1) % order.length];
-    fireflyApi.setPlayOrderMode(next);
+    fireflyApi.setPlayOrderMode(next).catch(() => {});
+  };
+
+  const flushPendingVolume = () => {
+    if (volumeTimerRef.current !== null) {
+      window.clearTimeout(volumeTimerRef.current);
+      volumeTimerRef.current = null;
+    }
+    const v = pendingVolumeRef.current;
+    pendingVolumeRef.current = null;
+    setVolumeDraft(null);
+    if (v !== null) {
+      fireflyApi.setVolume(v).catch(() => {});
+    }
+  };
+
+  const scheduleVolume = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    setVolumeDraft(clamped);
+    pendingVolumeRef.current = clamped;
+    if (volumeTimerRef.current !== null) return;
+    volumeTimerRef.current = window.setTimeout(() => {
+      volumeTimerRef.current = null;
+      const v = pendingVolumeRef.current;
+      pendingVolumeRef.current = null;
+      if (v !== null) {
+        fireflyApi.setVolume(v).catch(() => {});
+      }
+      setVolumeDraft(null);
+    }, 80);
   };
 
   const np = snapshot.now_playing;
@@ -232,6 +264,15 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
     return () => {
       if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
       if (endedFallbackTimerRef.current) window.clearTimeout(endedFallbackTimerRef.current);
+      if (volumeTimerRef.current !== null) {
+        window.clearTimeout(volumeTimerRef.current);
+        volumeTimerRef.current = null;
+      }
+      if (pendingVolumeRef.current !== null) {
+        const v = pendingVolumeRef.current;
+        pendingVolumeRef.current = null;
+        fireflyApi.setVolume(v).catch(() => {});
+      }
       fadeCtrlRef.current.cancel();
     };
   }, []);
@@ -266,7 +307,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
   const commitSeek = (target: number) => {
     draggingSeekRef.current = null;
     setDraggingSeek(null);
-    fireflyApi.seekPlayback(target);
+    fireflyApi.seekPlayback(target).catch(() => {});
   };
 
   // Guarantee scrubber drag releases even if pointer is released outside the range input
@@ -1266,6 +1307,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 value={shownPos}
                 onChange={(e) => {
                   const next = Number(e.target.value);
+                  draggingSeekRef.current = next;
                   setDraggingSeek(next);
                   // Also immediately seek preview video for ultra-snappy scrubbing
                   if (isVideoActive && previewVideoRef.current) {
@@ -1313,9 +1355,10 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
               <div className="flex flex-wrap items-center gap-2.5">
                 <button
                   onClick={() =>
-                    np && snapshot.status !== "error"
+                    (np && snapshot.status !== "error"
                       ? fireflyApi.togglePause()
                       : fireflyApi.playNext()
+                    ).catch(() => {})
                   }
                   className={`relative flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-amber-300 to-amber-500 text-slate-950 shadow-[0_6px_22px_rgba(245,185,95,0.35)] transition-transform hover:scale-105 active:scale-95 ${
                     snapshot.capture?.internal_ducked_by_external ||
@@ -1339,13 +1382,13 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   )}
                 </button>
                 <button
-                  onClick={() => fireflyApi.playNext()}
+                  onClick={() => fireflyApi.playNext().catch(() => {})}
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3.5 text-sm font-medium text-slate-200 hover:border-amber-300/30 hover:bg-white/10"
                 >
                   <SkipForward className="h-4 w-4" /> 切下一首
                 </button>
                 <button
-                  onClick={() => fireflyApi.stopPlayback()}
+                  onClick={() => fireflyApi.stopPlayback().catch(() => {})}
                   className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-400 hover:border-rose-400/30 hover:text-rose-300"
                   title="停止播放"
                 >
@@ -1379,7 +1422,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   <select
                     value={snapshot.config.audio_output_device ?? ""}
                     onChange={(e) =>
-                      fireflyApi.setAudioOutputDevice(e.target.value || null)
+                      fireflyApi.setAudioOutputDevice(e.target.value || null).catch(() => {})
                     }
                     className="max-w-[175px] bg-transparent text-xs text-slate-200 outline-none"
                     title="选择独立音频输出设备（如 VB-Cable 虚拟声卡分轨进 OBS）"
@@ -1414,10 +1457,10 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => fireflyApi.setMuted(!snapshot.config.muted)}
+                    onClick={() => fireflyApi.setMuted(!snapshot.config.muted).catch(() => {})}
                     className="rounded-lg p-1.5 text-slate-400 hover:bg-white/5 hover:text-white"
                   >
-                    {snapshot.config.muted || snapshot.config.volume === 0 ? (
+                    {snapshot.config.muted || (volumeDraft ?? snapshot.config.volume) === 0 ? (
                       <VolumeX className="h-4 w-4 text-rose-400" />
                     ) : (
                       <Volume2 className="h-4 w-4 text-amber-300" />
@@ -1428,12 +1471,17 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     min={0}
                     max={1}
                     step={0.01}
-                    value={snapshot.config.muted ? 0 : snapshot.config.volume}
-                    onChange={(e) => fireflyApi.setVolume(Number(e.target.value))}
+                    value={snapshot.config.muted ? 0 : volumeDraft ?? snapshot.config.volume}
+                    onChange={(e) => scheduleVolume(Number(e.target.value))}
+                    onPointerUp={flushPendingVolume}
+                    onBlur={flushPendingVolume}
                     className="h-1.5 w-24 cursor-pointer appearance-none rounded-full bg-white/10 accent-amber-400"
                   />
                   <span className="w-9 font-mono text-xs tabular-nums text-slate-400">
-                    {Math.round((snapshot.config.muted ? 0 : snapshot.config.volume) * 100)}%
+                    {Math.round(
+                      (snapshot.config.muted ? 0 : volumeDraft ?? snapshot.config.volume) * 100,
+                    )}
+                    %
                   </span>
                 </div>
               </div>
@@ -1458,10 +1506,14 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                 </div>
                 <button
                   onClick={() =>
-                    fireflyApi.updateConfig({
-                      ...snapshot.config,
-                      video_audio_output: desktopOutputsVideoAudio ? "obs_overlay" : "desktop_preview",
-                    })
+                    fireflyApi
+                      .updateConfig({
+                        ...snapshot.config,
+                        video_audio_output: desktopOutputsVideoAudio
+                          ? "obs_overlay"
+                          : "desktop_preview",
+                      })
+                      .catch(() => {})
                   }
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                     desktopOutputsVideoAudio
@@ -1491,7 +1543,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   onLoadedMetadata={(e) => {
                     const v = e.currentTarget;
                     v.playbackRate = videoPlaybackRate;
-                    const initSeek = np.initial_seek_secs ?? 0;
+                    const initSeek = Math.max(np.initial_seek_secs ?? 0, np.position_secs ?? 0);
                     const seekKey = `${np.item.id}-${resolvedProxyUrl ?? ""}`;
                     if (initSeek > 0.8 && appliedInitialSeekRef.current !== seekKey) {
                       appliedInitialSeekRef.current = seekKey;
@@ -1510,6 +1562,13 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     if (Math.abs(v.playbackRate - videoPlaybackRate) > 0.01) {
                       v.playbackRate = videoPlaybackRate;
                     }
+                    if (
+                      snapshot.status === "playing" &&
+                      v.paused &&
+                      !fadeCtrlRef.current.isFadingOut()
+                    ) {
+                      v.play().catch(() => {});
+                    }
                   }}
                   onTimeUpdate={(e) => {
                     if (draggingSeek !== null || fadeCtrlRef.current.isFadingOut()) return;
@@ -1518,7 +1577,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                     const safeDur =
                       Number.isFinite(v.duration) && v.duration > 0 ? v.duration : np.duration_secs;
                     if (desktopOutputsVideoAudio) {
-                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur);
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur).catch(() => {});
                     } else if (
                       performance.now() - lastExternalAdvancePerfRef.current > 3000 &&
                       performance.now() - lastFallbackProgressRef.current > 450
@@ -1527,7 +1586,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                       // (prevents OBS <-> Backstage progress tug-of-war while keeping scrubber alive if OBS is closed!)
                       lastFallbackProgressRef.current = performance.now();
                       lastOwnFallbackPosRef.current = v.currentTime;
-                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur);
+                      fireflyApi.reportVideoProgress(np.item.id, v.currentTime, safeDur).catch(() => {});
                     }
                   }}
                   onEnded={() => {
@@ -1538,12 +1597,15 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                       endedFallbackTimerRef.current = null;
                     }
                     if (desktopOutputsVideoAudio) {
-                      fireflyApi.reportVideoEnded(endedId);
+                      fireflyApi.reportVideoEnded(endedId).catch(() => {});
                     } else {
-                      // Give OBS overlay priority if open; fallback after 1.5s so playback never stalls if OBS isn't open
+                      // Give OBS overlay priority when OBS is actively reporting progress;
+                      // only emit fallback ended if OBS has been silent for >3s (e.g. OBS closed).
                       endedFallbackTimerRef.current = window.setTimeout(() => {
                         endedFallbackTimerRef.current = null;
-                        fireflyApi.reportVideoEnded(endedId);
+                        if (performance.now() - lastExternalAdvancePerfRef.current > 3000) {
+                          fireflyApi.reportVideoEnded(endedId).catch(() => {});
+                        }
                       }, 1500);
                     }
                   }}
@@ -1564,7 +1626,7 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                       return (
                         <button
                           key={rate}
-                          onClick={() => fireflyApi.setVideoPlaybackRate(rate)}
+                          onClick={() => fireflyApi.setVideoPlaybackRate(rate).catch(() => {})}
                           className={`rounded-lg border px-2 py-0.5 font-mono transition-colors ${
                             active
                               ? "border-sky-400/50 bg-sky-400/20 font-semibold text-sky-200"
@@ -1932,16 +1994,22 @@ export const StageDashboard: React.FC<StageDashboardProps> = ({
                   {preset}
                 </button>
               ))}
-              <button
-                onClick={() => {
-                  setMockText("点歌 晴天");
-                  sendMock("点歌 晴天", Math.max(30, Number(mockScPrice) || 50));
-                }}
-                className="rounded-lg border border-amber-300/45 bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
-                title="模拟发送一条达标 SC 点歌插队"
-              >
-                SC ¥{Math.max(30, Number(mockScPrice) || 50)} 点歌插队
-              </button>
+              {(() => {
+                const scMin = Math.max(0, snapshot.config.diange.sc_min_price_cny ?? 30);
+                const scAmt = Math.max(scMin, Number(mockScPrice) || scMin || 50);
+                return (
+                  <button
+                    onClick={() => {
+                      setMockText("点歌 晴天");
+                      sendMock("点歌 晴天", scAmt);
+                    }}
+                    className="rounded-lg border border-amber-300/45 bg-amber-500/20 px-2 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                    title="模拟发送一条达标 SC 点歌插队"
+                  >
+                    SC ¥{scAmt} 点歌插队
+                  </button>
+                );
+              })()}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <input

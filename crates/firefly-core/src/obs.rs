@@ -24,6 +24,7 @@ pub const SOURCE_NAME_BOARD: &str = "萤幕 · 点歌板";
 pub const SOURCE_NAME_VIDEO: &str = "萤幕 · 独立视频源";
 pub const SOURCE_NAME_LYRICS: &str = "萤幕 · 独立歌词源";
 pub const SOURCE_NAME_SPECTRUM: &str = "萤幕 · 音频频谱";
+pub const SOURCE_NAME_EFFECT: &str = "萤幕 · 特效字幕源";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ObsProbeStatus {
@@ -37,6 +38,12 @@ pub struct ObsProbeStatus {
     pub current_scene: Option<String>,
     pub scenes: Vec<String>,
     pub existing_firefly_sources: Vec<String>,
+    /// OBS canvas base width reported by `GetVideoSettings` (e.g. 2560, 1920, 1080)
+    #[serde(default)]
+    pub canvas_width: Option<u32>,
+    /// OBS canvas base height reported by `GetVideoSettings` (e.g. 1600, 1080, 1920)
+    #[serde(default)]
+    pub canvas_height: Option<u32>,
     pub message: String,
 }
 
@@ -372,10 +379,22 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
                                 || name == SOURCE_NAME_VIDEO
                                 || name == SOURCE_NAME_LYRICS
                                 || name == SOURCE_NAME_SPECTRUM
+                                || name == SOURCE_NAME_EFFECT
                         })
                         .collect()
                 })
                 .unwrap_or_default();
+
+            let (canvas_width, canvas_height) = client
+                .call("GetVideoSettings", None)
+                .await
+                .ok()
+                .and_then(|v| {
+                    let w = v["baseWidth"].as_u64()? as u32;
+                    let h = v["baseHeight"].as_u64()? as u32;
+                    (w >= 360 && h >= 360).then_some((Some(w), Some(h)))
+                })
+                .unwrap_or((None, None));
 
             let ws_ver = client.obs_ws_version.clone();
             let auth_req = client.auth_required;
@@ -396,6 +415,8 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
                 current_scene: current_scene.clone(),
                 scenes,
                 existing_firefly_sources,
+                canvas_width,
+                canvas_height,
                 message: format!(
                     "已连接 {ver_label}（当前场景：{}）",
                     current_scene.as_deref().unwrap_or("默认")
@@ -416,6 +437,8 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
             current_scene: None,
             scenes: Vec::new(),
             existing_firefly_sources: Vec::new(),
+            canvas_width: None,
+            canvas_height: None,
             message: reason,
         },
         Err(ConnectError::Unreachable(_)) => {
@@ -437,6 +460,8 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
                 current_scene: None,
                 scenes: Vec::new(),
                 existing_firefly_sources: Vec::new(),
+                canvas_width: None,
+                canvas_height: None,
                 message: msg,
             }
         }
@@ -451,6 +476,8 @@ pub async fn probe_obs_status(host: &str, port: u16, password: &str) -> ObsProbe
             current_scene: None,
             scenes: Vec::new(),
             existing_firefly_sources: Vec::new(),
+            canvas_width: None,
+            canvas_height: None,
             message: err,
         },
     }
@@ -465,6 +492,7 @@ struct PlannedSource {
     reroute_audio: bool,
     pos_x: f64,
     pos_y: f64,
+    fit_canvas_bounds: bool,
 }
 
 /// Choose the best FireflyStage HTTP host to inject into OBS Browser Sources:
@@ -559,20 +587,25 @@ pub async fn inject_firefly_sources(
         })
         .unwrap_or_default();
 
-    let scene_item_names: std::collections::HashSet<String> = client
+    let scene_item_ids: std::collections::HashMap<String, i64> = client
         .call("GetSceneItemList", Some(json!({ "sceneName": target_scene })))
         .await
         .ok()
         .and_then(|v| v["sceneItems"].as_array().cloned())
         .map(|arr| {
             arr.into_iter()
-                .filter_map(|i| i["sourceName"].as_str().map(|s| s.to_string()))
+                .filter_map(|i| {
+                    let name = i["sourceName"].as_str()?.to_string();
+                    let id = i["sceneItemId"].as_i64()?;
+                    Some((name, id))
+                })
                 .collect()
         })
         .unwrap_or_default();
 
     let overlay_host = resolve_overlay_host_for_obs(host, port, cfg.allow_lan_remote);
     let base_url = format!("http://{overlay_host}:{}/overlay.html", cfg.server_port);
+    let effect_base_url = format!("http://{overlay_host}:{}/effect.html", cfg.server_port);
     let explicit_source: Option<&str> = source_opt
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -630,6 +663,7 @@ pub async fn inject_firefly_sources(
                     reroute_audio: false,
                     pos_x: 36.0,
                     pos_y: 36.0,
+                    fit_canvas_bounds: false,
                 });
             }
             "video" => {
@@ -652,6 +686,7 @@ pub async fn inject_firefly_sources(
                     reroute_audio: cfg.video_audio_output == VideoAudioOutput::ObsOverlay,
                     pos_x: ((base_w - vw as f64) / 2.0).max(0.0),
                     pos_y: ((base_h - vh as f64) / 2.0).max(0.0),
+                    fit_canvas_bounds: false,
                 });
             }
             "lyrics" => {
@@ -687,6 +722,7 @@ pub async fn inject_firefly_sources(
                     reroute_audio: false,
                     pos_x: ((base_w - lw as f64) / 2.0).max(0.0),
                     pos_y: (base_h - lh as f64 - 140.0).max(36.0),
+                    fit_canvas_bounds: false,
                 });
             }
             "spectrum" => {
@@ -708,6 +744,23 @@ pub async fn inject_firefly_sources(
                     reroute_audio: false,
                     pos_x: ((base_w - sw as f64) / 2.0).max(0.0),
                     pos_y: (base_h - sh as f64 - 28.0).max(28.0),
+                    fit_canvas_bounds: false,
+                });
+            }
+            "effect" => {
+                let ef = &cfg.overlay.effect;
+                let ew = (ef.width as u32).clamp(360, 5120);
+                let eh = (ef.height as u32).clamp(360, 3840);
+                planned.push(PlannedSource {
+                    input_name: SOURCE_NAME_EFFECT,
+                    url: append_source(effect_base_url.clone(), explicit_source),
+                    width: ew,
+                    height: eh,
+                    fps: 60,
+                    reroute_audio: false,
+                    pos_x: 0.0,
+                    pos_y: 0.0,
+                    fit_canvas_bounds: true,
                 });
             }
             _ => {}
@@ -757,6 +810,25 @@ pub async fn inject_firefly_sources(
             "reroute_audio": src.reroute_audio,
         });
 
+        let build_transform = |s: &PlannedSource| {
+            if s.fit_canvas_bounds {
+                json!({
+                    "positionX": 0.0,
+                    "positionY": 0.0,
+                    "alignment": 5,
+                    "boundsType": "OBS_BOUNDS_SCALE_INNER",
+                    "boundsAlignment": 0,
+                    "boundsWidth": base_w,
+                    "boundsHeight": base_h,
+                })
+            } else {
+                json!({
+                    "positionX": s.pos_x,
+                    "positionY": s.pos_y,
+                })
+            }
+        };
+
         if !existing_inputs.contains(src.input_name) {
             let res = client
                 .call(
@@ -777,10 +849,7 @@ pub async fn inject_firefly_sources(
                         Some(json!({
                             "sceneName": target_scene,
                             "sceneItemId": item_id,
-                            "sceneItemTransform": {
-                                "positionX": src.pos_x,
-                                "positionY": src.pos_y,
-                            }
+                            "sceneItemTransform": build_transform(&src),
                         })),
                     )
                     .await;
@@ -798,7 +867,20 @@ pub async fn inject_firefly_sources(
                 )
                 .await?;
 
-            if !scene_item_names.contains(src.input_name) {
+            if let Some(&existing_item_id) = scene_item_ids.get(src.input_name) {
+                if src.fit_canvas_bounds {
+                    let _ = client
+                        .call(
+                            "SetSceneItemTransform",
+                            Some(json!({
+                                "sceneName": target_scene,
+                                "sceneItemId": existing_item_id,
+                                "sceneItemTransform": build_transform(&src),
+                            })),
+                        )
+                        .await;
+                }
+            } else {
                 let res = client
                     .call(
                         "CreateSceneItem",
@@ -816,10 +898,7 @@ pub async fn inject_firefly_sources(
                             Some(json!({
                                 "sceneName": target_scene,
                                 "sceneItemId": item_id,
-                                "sceneItemTransform": {
-                                    "positionX": src.pos_x,
-                                    "positionY": src.pos_y,
-                                }
+                                "sceneItemTransform": build_transform(&src),
                             })),
                         )
                         .await;
@@ -913,6 +992,7 @@ pub async fn refresh_firefly_sources(
         .unwrap_or_default();
 
     let port_needle = format!(":{server_port}/overlay");
+    let effect_needle = format!(":{server_port}/effect");
     let mut refreshed = Vec::new();
     for inp in inputs {
         let Some(name) = inp["inputName"].as_str() else {
@@ -921,7 +1001,8 @@ pub async fn refresh_firefly_sources(
         let is_named = name == SOURCE_NAME_BOARD
             || name == SOURCE_NAME_VIDEO
             || name == SOURCE_NAME_LYRICS
-            || name == SOURCE_NAME_SPECTRUM;
+            || name == SOURCE_NAME_SPECTRUM
+            || name == SOURCE_NAME_EFFECT;
         let mut is_firefly_url = false;
         if !is_named {
             if let Ok(settings) = client
@@ -929,7 +1010,7 @@ pub async fn refresh_firefly_sources(
                 .await
             {
                 if let Some(u) = settings["inputSettings"]["url"].as_str() {
-                    if u.contains(&port_needle) {
+                    if u.contains(&port_needle) || u.contains(&effect_needle) {
                         is_firefly_url = true;
                     }
                 }
@@ -1108,7 +1189,7 @@ mod tests {
         assert_eq!(status.current_scene.as_deref(), Some("直播主场景"));
         assert_eq!(status.scenes, vec!["直播主场景", "休息场景"]);
 
-        // 2. Inject all 4 FireflyStage sources (including Audio Spectrum!)
+        // 2. Inject all 5 FireflyStage sources (including standalone Effect Lyrics!)
         let cfg = AppConfig::default();
         let res = inject_firefly_sources(
             &cfg,
@@ -1121,17 +1202,19 @@ mod tests {
                 "video".into(),
                 "lyrics".into(),
                 "spectrum".into(),
+                "effect".into(),
             ],
             Some("auto"),
         )
         .await
         .expect("inject sources");
         assert_eq!(res.scene_name, "直播主场景");
-        assert_eq!(res.created.len(), 4);
+        assert_eq!(res.created.len(), 5);
         assert!(res.created.contains(&SOURCE_NAME_BOARD.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_VIDEO.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_LYRICS.to_string()));
         assert!(res.created.contains(&SOURCE_NAME_SPECTRUM.to_string()));
+        assert!(res.created.contains(&SOURCE_NAME_EFFECT.to_string()));
         assert_eq!(
             *monitor_calls.lock(),
             vec![(
@@ -1140,11 +1223,11 @@ mod tests {
             )]
         );
 
-        // 3. Refresh all 4 FireflyStage sources
+        // 3. Refresh all 5 FireflyStage sources
         let refreshed = refresh_firefly_sources(cfg.server_port, "127.0.0.1", port, expected_pw)
             .await
             .expect("refresh sources");
-        assert_eq!(refreshed.len(), 4);
+        assert_eq!(refreshed.len(), 5);
 
         let _ = server_task.await;
     }

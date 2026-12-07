@@ -367,9 +367,12 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
         setVideoRetry((n) => (n < 4 ? n + 1 : n));
         return;
       }
+      if (el.paused && el.readyState >= 2) {
+        el.play().catch(() => {});
+      }
       const notAdvancing =
         el.readyState < 2 ||
-        (lastTime >= 0 && Math.abs(el.currentTime - lastTime) < 0.05 && !el.paused);
+        (lastTime >= 0 && Math.abs(el.currentTime - lastTime) < 0.05);
       lastTime = el.currentTime;
       if (notAdvancing) {
         stuckTicks += 1;
@@ -1200,11 +1203,6 @@ export const ObsOverlayView: React.FC<ObsOverlayViewProps> = ({
             >
               {nowPlaying.lyric_now.now.text || "♪ 间奏中 ♪"}
             </div>
-            {lyricsCfg.show_roma !== false && nowPlaying.lyric_now.now.text.trim() && nowPlaying.lyric_roma?.text && (
-              <div className="mt-0.5 truncate text-slate-300/80" style={{ fontSize: fs(12) }}>
-                {nowPlaying.lyric_roma.text}
-              </div>
-            )}
             {overlay.show_translation && nowPlaying.lyric_now.now.text.trim() && nowPlaying.lyric_trans?.text && (
               <div className="mt-1 text-slate-200/85" style={{ fontSize: fs(14) }}>
                 {nowPlaying.lyric_trans.text}

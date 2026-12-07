@@ -1295,6 +1295,8 @@ fn audio_thread_loop(
             Ok(AudioCommand::Seek(pos)) => {
                 if let Some(s) = sink.as_ref() {
                     let _ = s.try_seek(pos);
+                    // Force immediate post-seek position emission on next poll iteration
+                    last_tick = Instant::now() - Duration::from_millis(250);
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1305,13 +1307,23 @@ fn audio_thread_loop(
         if fading_to_pause {
             let timed_out = fade_deadline.is_some_and(|dl| Instant::now() >= dl);
             if fade_ctrl.is_fade_out_completed() || timed_out {
-                if let Some(s) = sink.as_ref() {
+                let final_pos = if let Some(s) = sink.as_ref() {
                     s.pause();
-                }
+                    Some(s.get_pos().as_secs_f64())
+                } else {
+                    None
+                };
                 paused = true;
                 fading_to_pause = false;
                 fade_deadline = None;
                 spectrum_hub.reset_silence();
+                // Report exact resting position after fade-out so resume never lags by fade_ms!
+                if let (Some(pos), Some(tid)) = (final_pos, current_track_id.clone()) {
+                    let _ = event_tx.send(PlayerBackendEvent::Position {
+                        track_id: tid,
+                        position_secs: pos,
+                    });
+                }
             }
         }
 

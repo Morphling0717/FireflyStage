@@ -203,7 +203,10 @@ impl BilibiliVideoProvider {
                 .map(|u| u.to_string())
                 .unwrap_or_else(|| loc.to_string());
             last_target = Some(next.clone());
-            if bv_regex().is_match(&next) || av_regex().is_match(&next) {
+            if bv_regex().is_match(&next)
+                || av_regex().is_match(&next)
+                || self.match_playlist(&next).is_some()
+            {
                 return Ok(last_target);
             }
             if !crate::url_host_matches(&next, &["b23.tv", "bilibili.com", "bili2233.cn"]) {
@@ -734,14 +737,8 @@ impl MediaProvider for BilibiliVideoProvider {
         let Some(m) = b23_regex().find(input) else {
             return Ok(None);
         };
-        let resp = match self.no_redirect_client.get(m.as_str()).send().await {
-            Ok(r) => r,
-            Err(_) => return Ok(None),
-        };
-        if let Some(loc) = resp.headers().get(reqwest::header::LOCATION) {
-            if let Ok(target) = loc.to_str() {
-                return Ok(self.match_playlist(target));
-            }
+        if let Ok(Some(target)) = self.expand_b23_short_link(m.as_str()).await {
+            return Ok(self.match_playlist(&target));
         }
         Ok(None)
     }

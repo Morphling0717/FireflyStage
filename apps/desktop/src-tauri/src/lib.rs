@@ -80,12 +80,21 @@ pub fn run() {
             let snap = engine.snapshot();
             let dist_dir = locate_overlay_dist_dir(app);
             let server_engine = Arc::clone(&engine);
+            let playercap_rt =
+                firefly_server::playercap::PlayerCapRuntime::new(Arc::clone(&engine));
+            let server_pc_rt = Arc::clone(&playercap_rt);
             let port = snap.config.server_port;
             engine.set_runtime_port(port);
             let allow_lan = snap.config.allow_lan_remote;
 
             tauri::async_runtime::spawn(async move {
-                firefly_server::spawn_server(server_engine, port, allow_lan, dist_dir);
+                firefly_server::spawn_server_with_playercap(
+                    server_engine,
+                    port,
+                    allow_lan,
+                    dist_dir,
+                    server_pc_rt,
+                );
             });
 
             // Forward core EngineEvents directly to the Tauri frontend window
@@ -262,6 +271,7 @@ pub fn run() {
             let taken_guard = single_instance_slot.lock().ok().and_then(|mut g| g.take());
             app.manage(AppState {
                 engine,
+                playercap_rt,
                 desktop_lyrics_click_through,
                 desktop_lyrics_lock,
                 single_instance: parking_lot::Mutex::new(taken_guard),
@@ -365,6 +375,11 @@ pub fn run() {
             commands::set_desktop_lyrics_click_through,
             commands::get_desktop_lyrics_state,
             commands::restart_as_admin,
+            commands::get_playercap_status,
+            commands::list_effect_mods,
+            commands::import_effect_mod_zip,
+            commands::toggle_effect_mod,
+            commands::delete_effect_mod,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FireflyStage desktop application")
